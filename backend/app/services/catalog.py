@@ -1,0 +1,320 @@
+import re
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from fastapi import HTTPException
+from app.api.schemas import RecordPatch, RecordRead, RecordWrite
+from app.core.security import Principal, encrypt
+from app.models import central as c, tenant as t
+from app.services.cache import cache
+from app.services.tenants import provision_database, tenant_db
+
+
+CENTRAL_MODELS = {"applications": c.Application, "identity-providers": c.IdentityProvider, "integrations": c.IntegrationConfig}
+TENANT_MODELS = {"users": t.User, "groups": t.Group, "roles": t.Role, "permissions": t.Permission, "resources": t.Resource, "scopes": t.Scope, "policies": t.Policy}
+ALL_KINDS = set(CENTRAL_MODELS) | set(TENANT_MODELS)
+
+
+def serialize(item, app_id: str) -> RecordRead:
+    config = {k: v for k, v in (item.config or {}).items() if "secret" not in k.lower() and "password" not in k.lower()}
+    return RecordRead(id=item.id, name=item.name, description=item.description, status=item.status, type=item.type, detail=item.detail, appId=app_id, updatedAt=item.updated_at, config=config, tags=item.tags or [], owner=config.get("owner"), count=0)
+
+
+def _model(kind: str):
+    if kind not in ALL_KINDS:
+        raise HTTPException(status_code=404, detail="Unknown collection")
+    return CENTRAL_MODELS.get(kind) or TENANT_MODELS[kind]
+
+
+def _safe_config(config: dict) -> tuple[dict, str | None]:
+    clean, secret = {}, None
+    for key, value in config.items():
+        if key.lower() in {"secret", "clientsecret", "client_secret", "password", "bindpassword"}:
+            if value:
+                secret = encrypt(str(value))
+        else:
+            clean[key] = value
+    return clean, secret
+
+
+def list_records(kind: str, app_id: str | None, central: Session, page: int, page_size: int, search: str | None, status: str | None, sort: str) -> tuple[list[RecordRead], int]:
+    model = _model(kind)
+    if kind in CENTRAL_MODELS:
+        stmt = select(model)
+        if kind == "integrations" and app_id and app_id != "global":
+            stmt = stmt.where(model.application_id == app_id)
+        if search:
+            stmt = stmt.where(model.name.ilike(f"%{search}%"))
+        if status:
+            stmt = stmt.where(model.status == status)
+        stmt = stmt.order_by(model.name if sort == "name" else model.updated_at.desc())
+        total = central.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+        rows = central.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).all()
+        return [serialize(row, row.id if kind == "applications" else getattr(row, "application_id", "global")) for row in rows], total
+    if not app_id or app_id == "global":
+        results: list[RecordRead] = []
+        for app in central.scalars(select(c.Application).where(c.Application.status.in_(["Active", "Draft"]))).all():
+            with tenant_db(app.id, central) as db:
+                stmt = select(model)
+                if search:
+                    stmt = stmt.where(model.name.ilike(f"%{search}%"))
+                if status:
+                    stmt = stmt.where(model.status == status)
+                results.extend(serialize(row, app.id) for row in db.scalars(stmt.limit(100)).all())
+        results.sort(key=lambda row: row.name.lower() if sort == "name" else row.updatedAt, reverse=sort != "name")
+        return results[(page - 1) * page_size:page * page_size], len(results)
+    with tenant_db(app_id, central) as db:
+        stmt = select(model)
+        if search:
+            stmt = stmt.where(model.name.ilike(f"%{search}%"))
+        if status:
+            stmt = stmt.where(model.status == status)
+        stmt = stmt.order_by(model.name if sort == "name" else model.updated_at.desc())
+        total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+        rows = db.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).all()
+        return [serialize(row, app_id) for row in rows], total
+
+
+def _apply(item, data: dict) -> None:
+    for key in ("name", "description", "status", "type", "detail", "tags"):
+        if key in data and data[key] is not None:
+            setattr(item, key, data[key])
+    if "config" in data and data["config"] is not None:
+        clean, secret = _safe_config(data["config"])
+        item.config = {**(item.config or {}), **clean}
+        if secret and hasattr(item, "encrypted_secret"):
+            item.encrypted_secret = secret
+    if data.get("owner"):
+        item.config = {**(item.config or {}), "owner": data["owner"]}
+
+
+def _sync_resource_actions(db: Session, resource: t.Resource, tags: list[str]) -> None:
+    existing = db.scalars(select(t.ResourceAction).where(t.ResourceAction.resource_id == resource.id)).all()
+    for link in existing:
+        action = db.get(t.Action, link.action_id)
+        if action and action.name not in tags:
+            db.delete(link)
+    db.flush()
+    for name in tags:
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name):
+            raise HTTPException(status_code=422, detail=f"Invalid action: {name}")
+        action = db.scalar(select(t.Action).where(t.Action.name == name))
+        if not action:
+            action = t.Action(name=name, description=f"{name} action", status="Active", type="Action")
+            db.add(action)
+            db.flush()
+        link = db.scalar(select(t.ResourceAction).where(t.ResourceAction.resource_id == resource.id, t.ResourceAction.action_id == action.id))
+        if not link:
+            link = t.ResourceAction(resource_id=resource.id, action_id=action.id)
+            db.add(link)
+            db.flush()
+        permission_name = f"{resource.name.lower()}:{name}"
+        if not db.scalar(select(t.Permission).where(t.Permission.resource_action_id == link.id)):
+            db.add(t.Permission(name=permission_name, description=f"{name} {resource.name}", status="Active", type="Resource action", resource_action_id=link.id))
+
+
+def _sync_role_grants(db: Session, role: t.Role, tags: list[str]) -> None:
+    db.query(t.RolePermission).filter(t.RolePermission.role_id == role.id).delete()
+    for name in tags:
+        permission = db.scalar(select(t.Permission).where(t.Permission.name == name, t.Permission.status == "Active"))
+        if not permission:
+            raise HTTPException(status_code=422, detail=f"Unknown permission: {name}")
+        db.add(t.RolePermission(role_id=role.id, permission_id=permission.id))
+
+
+def _sync_permission(db: Session, permission: t.Permission) -> None:
+    resource_name = (permission.config or {}).get("mapping")
+    action_name = permission.detail
+    resource = db.scalar(select(t.Resource).where(t.Resource.name == resource_name)) if resource_name else None
+    action = db.scalar(select(t.Action).where(t.Action.name == action_name)) if action_name else None
+    if not resource or not action:
+        raise HTTPException(status_code=422, detail="Choose an existing resource and action")
+    link = db.scalar(select(t.ResourceAction).where(t.ResourceAction.resource_id == resource.id, t.ResourceAction.action_id == action.id))
+    if not link:
+        raise HTTPException(status_code=422, detail="Action is not available on this resource")
+    permission.resource_action_id = link.id
+
+
+def _sync_group_mapping(db: Session, group: t.Group) -> None:
+    role_name = (group.config or {}).get("owner")
+    if not role_name:
+        return
+    role = db.scalar(select(t.Role).where(t.Role.name == role_name))
+    if not role or role.type == "System" or role.status != "Active":
+        raise HTTPException(status_code=422, detail="Mapped role does not exist")
+    if not db.scalar(select(t.GroupRoleMapping).where(t.GroupRoleMapping.group_id == group.id, t.GroupRoleMapping.role_id == role.id)):
+        db.add(t.GroupRoleMapping(group_id=group.id, role_id=role.id))
+
+
+def _sync_user_role(db: Session, user: t.User, actor: Principal) -> None:
+    role_name = (user.config or {}).get("owner")
+    if not role_name:
+        return
+    role = db.scalar(select(t.Role).where(t.Role.name == role_name, t.Role.status == "Active"))
+    if not role or role.type == "System":
+        raise HTTPException(status_code=422, detail="Choose an active custom role")
+    if user.subject == actor.subject:
+        raise HTTPException(status_code=403, detail="Self-assignment is not allowed")
+    db.query(t.UserRole).filter(t.UserRole.user_id == user.id).delete()
+    db.add(t.UserRole(user_id=user.id, role_id=role.id, assigned_by=actor.subject))
+
+
+def _sync_policy(db: Session, policy: t.Policy) -> None:
+    effect = (policy.config or {}).get("effect", "Deny")
+    if effect not in {"Allow", "Deny"}:
+        raise HTTPException(status_code=422, detail="Invalid policy effect")
+    policy.effect = effect
+    resource_name = (policy.config or {}).get("mapping")
+    if resource_name:
+        resource = db.scalar(select(t.Resource).where(t.Resource.name == resource_name))
+        if not resource:
+            raise HTTPException(status_code=422, detail="Policy resource does not exist")
+        policy.resource_id = resource.id
+    db.query(t.PolicyCondition).filter(t.PolicyCondition.policy_id == policy.id).delete()
+    if not policy.detail:
+        raise HTTPException(status_code=422, detail="A policy condition is required")
+    pattern = re.compile(r"^\s*([a-zA-Z][\w.]*)\s*(>=|<=|!=|=|>|<)\s*([a-zA-Z][\w.]*|\d+(?:\.\d+)?|'[^']*'|\"[^\"]*\")\s*$")
+    operators = {"=": "eq", "!=": "ne", ">": "gt", ">=": "gte", "<": "lt", "<=": "lte"}
+    for expression in re.split(r"\s+AND\s+", policy.detail, flags=re.IGNORECASE):
+        match = pattern.fullmatch(expression)
+        if not match:
+            raise HTTPException(status_code=422, detail=f"Unsupported condition: {expression}")
+        attribute, operator, value = match.groups()
+        if not attribute.startswith(("user.", "resource.", "request.")):
+            attribute = f"request.{attribute}"
+        db.add(t.PolicyCondition(policy_id=policy.id, attribute=attribute, operator=operators[operator], expected_value=value))
+
+
+def create_record(kind: str, body: RecordWrite, central: Session, actor: Principal) -> RecordRead:
+    model = _model(kind)
+    data = body.model_dump()
+    app_id = body.appId or "global"
+    if kind == "applications":
+        slug = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-")[:90]
+        item = c.Application(slug=slug, owner_subject=actor.subject)
+        _apply(item, data)
+        central.add(item)
+        try:
+            central.flush()
+            provision_database(item, central)
+            central.add(c.PlatformAuditLog(actor_subject=actor.subject, action="application:create", target=item.id, result="Changed"))
+            central.commit()
+        except Exception:
+            central.rollback()
+            raise
+        return serialize(item, item.id)
+    if kind in CENTRAL_MODELS:
+        if kind == "integrations" and app_id == "global":
+            raise HTTPException(status_code=400, detail="Select an application workspace")
+        item = model()
+        if kind == "identity-providers":
+            item.alias = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-")[:110]
+        if kind == "integrations":
+            item.application_id = app_id
+        _apply(item, data)
+        central.add(item)
+        central.add(c.PlatformAuditLog(actor_subject=actor.subject, action=f"{kind}:create", target=body.name, result="Changed"))
+        try:
+            central.commit()
+        except IntegrityError as exc:
+            central.rollback()
+            raise HTTPException(status_code=409, detail="Record already exists") from exc
+        return serialize(item, app_id)
+    if app_id == "global":
+        raise HTTPException(status_code=400, detail="Select an application workspace")
+    with tenant_db(app_id, central) as db:
+        item = model()
+        _apply(item, data)
+        if kind == "users":
+            item.subject = str(body.config.get("subject") or body.description)
+            item.email = body.description if "@" in body.description else None
+        if kind == "groups":
+            item.external_id = body.config.get("mapping") or None
+        if kind == "policies":
+            item.effect = body.config.get("effect") or "Deny"
+        db.add(item)
+        try:
+            db.flush()
+            if kind == "resources":
+                _sync_resource_actions(db, item, body.tags)
+            if kind == "roles":
+                _sync_role_grants(db, item, body.tags)
+            if kind == "permissions":
+                _sync_permission(db, item)
+            if kind == "users":
+                _sync_user_role(db, item, actor)
+            if kind == "groups":
+                _sync_group_mapping(db, item)
+            if kind == "policies":
+                _sync_policy(db, item)
+            db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:create", target=item.id, result="Changed", source="Admin API"))
+            cache.invalidate_app(app_id)
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Record already exists") from exc
+        return serialize(item, app_id)
+
+
+def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, central: Session, actor: Principal) -> RecordRead:
+    model = _model(kind)
+    data = body.model_dump(exclude_unset=True)
+    if kind in CENTRAL_MODELS:
+        item = central.get(model, id)
+        if not item or (kind == "integrations" and app_id not in (None, "global", item.application_id)):
+            raise HTTPException(status_code=404, detail="Record not found")
+        _apply(item, data)
+        central.add(c.PlatformAuditLog(actor_subject=actor.subject, action=f"{kind}:update", target=id, result="Changed"))
+        central.commit()
+        return serialize(item, id if kind == "applications" else getattr(item, "application_id", "global"))
+    if not app_id or app_id == "global":
+        raise HTTPException(status_code=400, detail="Select an application workspace")
+    with tenant_db(app_id, central) as db:
+        item = db.get(model, id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Record not found")
+        if kind == "roles" and item.type == "System":
+            raise HTTPException(status_code=403, detail="System roles cannot be changed")
+        _apply(item, data)
+        if kind == "resources" and "tags" in data:
+            _sync_resource_actions(db, item, data["tags"])
+        if kind == "roles" and "tags" in data:
+            _sync_role_grants(db, item, data["tags"])
+        if kind == "permissions" and ("config" in data or "detail" in data):
+            _sync_permission(db, item)
+        if kind == "users" and ("config" in data or "owner" in data):
+            _sync_user_role(db, item, actor)
+        if kind == "groups" and ("config" in data or "owner" in data):
+            _sync_group_mapping(db, item)
+        if kind == "policies":
+            _sync_policy(db, item)
+        db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:update", target=id, result="Changed", source="Admin API"))
+        cache.invalidate_app(app_id)
+        db.commit()
+        return serialize(item, app_id)
+
+
+def delete_record(kind: str, id: str, app_id: str | None, central: Session, actor: Principal) -> None:
+    model = _model(kind)
+    if kind == "applications":
+        raise HTTPException(status_code=405, detail="Application deletion requires an explicit deprovisioning workflow")
+    if kind in CENTRAL_MODELS:
+        item = central.get(model, id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Record not found")
+        central.delete(item)
+        central.add(c.PlatformAuditLog(actor_subject=actor.subject, action=f"{kind}:delete", target=id, result="Changed"))
+        central.commit()
+        return
+    if not app_id or app_id == "global":
+        raise HTTPException(status_code=400, detail="Select an application workspace")
+    with tenant_db(app_id, central) as db:
+        item = db.get(model, id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Record not found")
+        if kind == "roles" and item.type == "System":
+            raise HTTPException(status_code=403, detail="System roles cannot be deleted")
+        db.delete(item)
+        db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:delete", target=id, result="Changed", source="Admin API"))
+        cache.invalidate_app(app_id)
+        db.commit()

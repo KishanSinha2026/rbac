@@ -1,0 +1,12 @@
+{
+  "clientId": "nexyom-access-api",
+  "name": "Nexyom Access API audience",
+  "enabled": true,
+  "protocol": "openid-connect",
+  "publicClient": false,
+  "bearerOnly": true,
+  "standardFlowEnabled": false,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": false,
+  "serviceAccountsEnabled": false
+}

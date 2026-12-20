@@ -1,0 +1,92 @@
+import { http, HttpResponse, delay } from 'msw'
+import { initialEndpoints, initialEvents, initialRecords } from './data'
+import type { Endpoint, EntityKind, RecordItem, SimulatorInput, SimulatorResult } from '../lib/types'
+
+const records = structuredClone(initialRecords)
+const endpoints = structuredClone(initialEndpoints)
+const events = structuredClone(initialEvents)
+const validKinds = Object.keys(records) as EntityKind[]
+const wait = () => delay(180)
+
+export const handlers = [
+  http.get('/api/records/:kind', async ({ params, request }) => {
+    await wait()
+    const kind = params.kind as EntityKind
+    if (!validKinds.includes(kind)) return HttpResponse.json({ message:'Unknown collection' }, { status:404 })
+    const appId = new URL(request.url).searchParams.get('appId')
+    return HttpResponse.json(records[kind].filter(item => !appId || appId === 'global' || item.appId === appId || item.appId === 'global'))
+  }),
+  http.post('/api/records/:kind', async ({ params, request }) => {
+    await wait()
+    const kind = params.kind as EntityKind
+    if (!validKinds.includes(kind)) return HttpResponse.json({ message:'Unknown collection' }, { status:404 })
+    const body = await request.json() as Partial<RecordItem>
+    if (!body.name?.trim()) return HttpResponse.json({ message:'Name is required' }, { status:400 })
+    const item: RecordItem = { id:crypto.randomUUID(), name:body.name.trim(), description:body.description || '', status:body.status || 'Draft', appId:body.appId || 'global', updatedAt:new Date().toISOString(), type:body.type || 'Custom', detail:body.detail, owner:body.owner, config:body.config, tags:body.tags, count:0 }
+    records[kind].unshift(item)
+    return HttpResponse.json(item, { status:201 })
+  }),
+  http.patch('/api/records/:kind/:id', async ({ params, request }) => {
+    await wait()
+    const kind = params.kind as EntityKind
+    if (!validKinds.includes(kind)) return HttpResponse.json({ message:'Unknown collection' }, { status:404 })
+    const item = records[kind].find(record => record.id === params.id)
+    if (!item) return HttpResponse.json({ message:'Record not found' }, { status:404 })
+    Object.assign(item, await request.json(), { updatedAt:new Date().toISOString() })
+    return HttpResponse.json(item)
+  }),
+  http.delete('/api/records/:kind/:id', async ({ params }) => {
+    await wait()
+    const kind = params.kind as EntityKind
+    if (!validKinds.includes(kind)) return HttpResponse.json({ message:'Unknown collection' }, { status:404 })
+    const index = records[kind].findIndex(item => item.id === params.id)
+    if (index < 0) return HttpResponse.json({ message:'Record not found' }, { status:404 })
+    records[kind].splice(index, 1)
+    return HttpResponse.json({ success:true })
+  }),
+  http.get('/api/endpoints', async () => { await wait(); return HttpResponse.json(endpoints) }),
+  http.post('/api/endpoints', async ({ request }) => {
+    await wait()
+    const body = await request.json() as Partial<Endpoint>
+    if (!body.path?.startsWith('/')) return HttpResponse.json({ message:'Path must start with /' }, { status:400 })
+    const endpoint: Endpoint = { id:crypto.randomUUID(), method:body.method || 'GET', path:body.path, operation:body.operation || 'Untitled operation', resource:body.resource || '', action:body.action || '', status:body.resource && body.action ? 'Mapped' : 'Unmapped' }
+    endpoints.push(endpoint)
+    return HttpResponse.json(endpoint, { status:201 })
+  }),
+  http.patch('/api/endpoints/:id', async ({ params, request }) => {
+    await wait()
+    const endpoint = endpoints.find(item => item.id === params.id)
+    if (!endpoint) return HttpResponse.json({ message:'Endpoint not found' }, { status:404 })
+    Object.assign(endpoint, await request.json())
+    endpoint.status = endpoint.resource && endpoint.action ? 'Mapped' : 'Unmapped'
+    return HttpResponse.json(endpoint)
+  }),
+  http.get('/api/audit', async () => { await wait(); return HttpResponse.json(events) }),
+  http.get('/api/metrics', async () => {
+    await wait()
+    const decisions = events.filter(event => event.result === 'Allowed' || event.result === 'Denied')
+    const buckets = new Map<string, { label:string; allow:number; deny:number }>()
+    for (const event of decisions) {
+      const label = new Date(event.time).toISOString().slice(0, 13) + ':00'
+      const bucket = buckets.get(label) || { label, allow:0, deny:0 }
+      if (event.result === 'Allowed') bucket.allow += 1
+      else bucket.deny += 1
+      buckets.set(label, bucket)
+    }
+    return HttpResponse.json([...buckets.values()].sort((a,b) => a.label.localeCompare(b.label)))
+  }),
+  http.post('/api/simulate', async ({ request }) => {
+    await delay(380)
+    const input = await request.json() as SimulatorInput
+    const app = records.applications.find(item => item.name === input.application)
+    const user = records.users.find(item => item.appId === app?.id && (item.name === input.principal || item.description === input.principal))
+    const resource = records.resources.find(item => item.appId === app?.id && item.name === input.resource)
+    const role = records.roles.find(item => item.appId === app?.id && item.name === user?.owner && item.status === 'Active')
+    const permission = `${input.resource.toLowerCase()}:${input.action}`
+    const allowed = !!app && user?.status === 'Active' && resource?.status === 'Active' && resource.tags?.includes(input.action) && role?.tags?.includes(permission)
+    const reason = !app ? 'Application is not registered.' : !user ? 'Principal is not assigned to this application.' : user.status !== 'Active' ? 'Principal is not active.' : !resource || !resource.tags?.includes(input.action) ? 'Resource action is not configured.' : !role?.tags?.includes(permission) ? 'No assigned role grants this permission.' : 'An active role grants the selected resource action.'
+    const result: SimulatorResult = { decision:allowed ? 'ALLOW' : 'DENY', reason, matchedPolicy:allowed ? 'Role permission grant' : 'Default deny', trace:[`Application: ${app?.name || 'not found'}`, `Principal: ${user?.name || 'not found'}`, `Role: ${role?.name || 'none'}`, `Permission: ${permission}`, `Decision: ${allowed ? 'allow' : 'deny'}`] }
+    events.unshift({ id:crypto.randomUUID(), time:new Date().toISOString(), actor:user?.name || input.principal, action:permission, target:input.scope, application:input.application, result:allowed ? 'Allowed' : 'Denied', source:'Policy simulator' })
+    return HttpResponse.json(result)
+  }),
+]

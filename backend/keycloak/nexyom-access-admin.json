@@ -1,0 +1,11 @@
+{
+  "clientId": "nexyom-access-admin",
+  "name": "Nexyom directory reader",
+  "enabled": true,
+  "protocol": "openid-connect",
+  "publicClient": false,
+  "standardFlowEnabled": false,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": false,
+  "serviceAccountsEnabled": true
+}
