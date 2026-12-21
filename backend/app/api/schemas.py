@@ -36,7 +36,7 @@ class RecordRead(BaseModel):
     appId: str
     updatedAt: datetime
     owner: str | None = None
-    count: int = 0
+    count: int | None = None
     config: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
 

@@ -10,9 +10,11 @@ Centralized, multi-application authorization control plane. Keycloak authenticat
 
 ## Keycloak setup
 
-In the selected realm, create a public OIDC client `nexyom-access-ui` with standard authorization-code flow and PKCE S256, and a confidential service client `nexyom-access-admin` with service-account access to Keycloak Admin REST. Set valid redirect URI `http://localhost:3000/*` (and `http://localhost:5173/*` for Vite), and web origins for those origins. Add an audience mapper so UI and service tokens contain `nexyom-access-api` in `aud`. Grant the platform operators a realm or API-client role named `nexyom-platform-admin`. Application service tokens need an `application_id` claim equal to their registered application ID; a decision-service token may additionally set `service_account=true` to evaluate another principal. Keep Keycloak's issuer URL stable across browser and API networks.
+In the selected realm, create a public OIDC client `nexyom-access-ui` with standard authorization-code flow and PKCE S256, and a confidential service client `nexyom-access-admin` with service-account access to Keycloak Admin REST. Attach the built-in `kc-admin-api` client scope as a **Default** scope to `nexyom-access-admin` (alongside `roles`); Keycloak 26.8.2 rejects Admin REST tokens without it. Grant that service account `view-users` and `query-groups` for directory sync, plus `view-identity-providers` and `manage-identity-providers` if admins should connect external providers through the Nexyom UI. Set valid redirect URI `http://localhost:3000/*` (and `http://localhost:5173/*` for Vite), and web origins for those origins. Add an audience mapper so UI tokens contain `nexyom-access-api` in `aud`. Grant the platform operators a realm or API-client role named `nexyom-platform-admin`. Application service tokens need an `application_id` claim equal to their registered application ID; a decision-service token may additionally set `service_account=true` to evaluate another principal. Keep Keycloak's issuer URL stable across browser and API networks.
 
-The existing Keycloak container is **not** recreated by Compose. The current local instance exposes the `master` realm; `backend/.env` and the Compose frontend default use that realm for local integration. The API reaches Keycloak via `host.docker.internal:8080`, while JWT issuer validation uses `localhost:8080` to match browser-issued tokens. For AWS, use a dedicated realm and set both URLs to the deployed HTTPS Keycloak origin.
+For an external OIDC provider such as Microsoft Entra ID, enter its tenant-specific issuer URL, client ID, and secret in the Nexyom Identity Providers screen. The backend registers it in Keycloak; it does not duplicate authentication. Add the displayed `https://<keycloak-host>/realms/<realm>/broker/<alias>/endpoint` callback URI to the provider's application registration before testing login. Credentials are stored encrypted and are not returned to the UI.
+
+The existing Keycloak container is **not** recreated by Compose. The local Nexyom application uses its dedicated `nexyom` realm; `master` remains for Keycloak server administration. The API reaches Keycloak via `host.docker.internal:8080`, while JWT issuer validation uses `localhost:8080` to match browser-issued tokens. For AWS, set both URLs to the deployed HTTPS Keycloak origin.
 
 ## Run with Docker
 
@@ -37,7 +39,7 @@ uvicorn app.main:app --reload
 ```bash
 cd frontend
 npm install
-VITE_USE_MOCK_API=false VITE_KEYCLOAK_REALM=master VITE_API_BASE_URL=http://localhost:8000/api/v1 npm run dev
+VITE_USE_MOCK_API=false VITE_KEYCLOAK_REALM=nexyom VITE_API_BASE_URL=http://localhost:8000/api/v1 npm run dev
 ```
 
 Without `VITE_USE_MOCK_API=false`, the frontend uses MSW and needs no backend. Set `VITE_KEYCLOAK_URL`, `VITE_KEYCLOAK_REALM`, and `VITE_KEYCLOAK_CLIENT_ID` when they differ from the defaults. For PowerShell, set the same variables with `$env:NAME="value"` before `npm.cmd run dev`.

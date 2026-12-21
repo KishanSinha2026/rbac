@@ -7,5 +7,6 @@
   "standardFlowEnabled": false,
   "implicitFlowEnabled": false,
   "directAccessGrantsEnabled": false,
-  "serviceAccountsEnabled": true
+  "serviceAccountsEnabled": true,
+  "defaultClientScopes": ["roles", "kc-admin-api"]
 }

@@ -2,7 +2,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from uuid import uuid4
 from sqlalchemy import create_engine, select, text
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session, sessionmaker
 from alembic import command
 from alembic.config import Config
@@ -56,7 +56,12 @@ def tenant_db(app_id: str, central: Session):
     if not database:
         raise HTTPException(status_code=503, detail="Application database unavailable")
     try:
-        url = decrypt(database.encrypted_url)
+        stored_url = make_url(decrypt(database.encrypted_url))
+        if database.database_name != stored_url.database:
+            raise HTTPException(status_code=503, detail="Application database configuration invalid")
+        # Managed tenant databases use the current deployment's network address.
+        # A URL created from localhost on a developer machine is not reachable inside Docker.
+        url = tenant_url(database.database_name)
         with tenant_session_factory(url)() as session:
             yield session
     except HTTPException:

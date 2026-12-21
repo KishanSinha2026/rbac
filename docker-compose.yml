@@ -41,7 +41,7 @@ services:
       context: ./frontend
       args:
         VITE_KEYCLOAK_URL: ${VITE_KEYCLOAK_URL:-http://localhost:8080}
-        VITE_KEYCLOAK_REALM: ${VITE_KEYCLOAK_REALM:-master}
+        VITE_KEYCLOAK_REALM: ${VITE_KEYCLOAK_REALM:-nexyom}
         VITE_KEYCLOAK_CLIENT_ID: ${VITE_KEYCLOAK_CLIENT_ID:-nexyom-access-ui}
         VITE_USE_MOCK_API: ${VITE_USE_MOCK_API:-false}
     depends_on:

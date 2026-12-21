@@ -4,9 +4,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from fastapi import HTTPException
 from app.api.schemas import RecordPatch, RecordRead, RecordWrite
-from app.core.security import Principal, encrypt
+from app.core.security import Principal, decrypt, encrypt
 from app.models import central as c, tenant as t
 from app.services.cache import cache
+from app.services.identity_brokering import IdentityBroker
 from app.services.tenants import provision_database, tenant_db
 
 
@@ -17,7 +18,7 @@ ALL_KINDS = set(CENTRAL_MODELS) | set(TENANT_MODELS)
 
 def serialize(item, app_id: str) -> RecordRead:
     config = {k: v for k, v in (item.config or {}).items() if "secret" not in k.lower() and "password" not in k.lower()}
-    return RecordRead(id=item.id, name=item.name, description=item.description, status=item.status, type=item.type, detail=item.detail, appId=app_id, updatedAt=item.updated_at, config=config, tags=item.tags or [], owner=config.get("owner"), count=0)
+    return RecordRead(id=item.id, name=item.name, description=item.description, status=item.status, type=item.type, detail=item.detail, appId=app_id, updatedAt=item.updated_at, config=config, tags=item.tags or [], owner=config.get("owner"))
 
 
 def _model(kind: str):
@@ -207,18 +208,36 @@ def create_record(kind: str, body: RecordWrite, central: Session, actor: Princip
         if kind == "integrations" and app_id == "global":
             raise HTTPException(status_code=400, detail="Select an application workspace")
         item = model()
+        broker = None
+        representation = None
         if kind == "identity-providers":
             item.alias = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-")[:110]
+            broker = IdentityBroker()
+            representation, issuer, callback = broker.prepare(item.alias, body.name, body.type, body.config, str(body.config.get("clientSecret") or ""), body.status)
         if kind == "integrations":
             item.application_id = app_id
         _apply(item, data)
+        if kind == "identity-providers":
+            item.config = {**item.config, "url": issuer, "brokerCallbackUrl": callback}
         central.add(item)
         central.add(c.PlatformAuditLog(actor_subject=actor.subject, action=f"{kind}:create", target=body.name, result="Changed"))
+        broker_created = False
         try:
+            central.flush()
+            if broker and representation:
+                broker.create(representation)
+                broker_created = True
             central.commit()
         except IntegrityError as exc:
             central.rollback()
+            if broker_created:
+                broker.delete(item.alias)
             raise HTTPException(status_code=409, detail="Record already exists") from exc
+        except Exception:
+            central.rollback()
+            if broker_created:
+                broker.delete(item.alias)
+            raise
         return serialize(item, app_id)
     if app_id == "global":
         raise HTTPException(status_code=400, detail="Select an application workspace")
@@ -263,7 +282,15 @@ def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, cen
         item = central.get(model, id)
         if not item or (kind == "integrations" and app_id not in (None, "global", item.application_id)):
             raise HTTPException(status_code=404, detail="Record not found")
+        if kind == "identity-providers":
+            config = {**(item.config or {}), **(body.config or {})}
+            secret = str((body.config or {}).get("clientSecret") or (decrypt(item.encrypted_secret) if item.encrypted_secret else ""))
+            broker = IdentityBroker()
+            representation, issuer, callback = broker.prepare(item.alias, body.name or item.name, body.type or item.type, config, secret, body.status or item.status)
+            broker.update(item.alias, representation)
         _apply(item, data)
+        if kind == "identity-providers":
+            item.config = {**item.config, "url": issuer, "brokerCallbackUrl": callback}
         central.add(c.PlatformAuditLog(actor_subject=actor.subject, action=f"{kind}:update", target=id, result="Changed"))
         central.commit()
         return serialize(item, id if kind == "applications" else getattr(item, "application_id", "global"))
@@ -302,6 +329,8 @@ def delete_record(kind: str, id: str, app_id: str | None, central: Session, acto
         item = central.get(model, id)
         if not item:
             raise HTTPException(status_code=404, detail="Record not found")
+        if kind == "identity-providers":
+            IdentityBroker().delete(item.alias)
         central.delete(item)
         central.add(c.PlatformAuditLog(actor_subject=actor.subject, action=f"{kind}:delete", target=id, result="Changed"))
         central.commit()

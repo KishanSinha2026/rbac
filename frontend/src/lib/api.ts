@@ -6,7 +6,7 @@ const base=auth.live?(import.meta.env.VITE_API_BASE_URL||'http://localhost:8000/
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${base}${path}`, { ...init, headers:{ 'Content-Type':'application/json', ...(auth.token?{Authorization:`Bearer ${auth.token}`}:{ }), ...init?.headers } })
   if(response.status===401&&auth.live){sessionStorage.removeItem('nexyom-access-token');location.reload();throw new Error('Session expired')}
-  if (!response.ok) { const error = await response.json().catch(() => ({ message:'Request failed' })); throw new Error(error.message || 'Request failed') }
+  if (!response.ok) { const error = await response.json().catch(() => ({ message:'Request failed' })) as {message?:string;detail?:string|Array<{msg:string}>}; throw new Error(typeof error.detail==='string'?error.detail:Array.isArray(error.detail)?error.detail.map(item=>item.msg).join('; '):error.message||'Request failed') }
   return response.json() as Promise<T>
 }
 const json = (value: unknown) => JSON.stringify(value)
