@@ -9,6 +9,11 @@ class Application(DisplayMixin, CentralBase):
     __tablename__ = "applications"
     slug: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     owner_subject: Mapped[str] = mapped_column(String(180), nullable=False, index=True)
+    is_primary: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    enforcement_mode: Mapped[str] = mapped_column(String(24), default="Disabled", nullable=False)
+    last_validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_validation_status: Mapped[str | None] = mapped_column(String(24))
+    last_validation_message: Mapped[str | None] = mapped_column(Text)
 
 
 class ApplicationDatabase(IdMixin, TimestampMixin, CentralBase):
@@ -43,7 +48,15 @@ class PlatformRoleAssignment(IdMixin, TimestampMixin, CentralBase):
 class IdentityProvider(DisplayMixin, CentralBase):
     __tablename__ = "identity_providers"
     alias: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    protocol: Mapped[str] = mapped_column(String(32), default="OIDC", nullable=False)
+    deployment_mode: Mapped[str] = mapped_column(String(24), default="local", nullable=False)
+    is_primary: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     encrypted_secret: Mapped[str | None] = mapped_column(Text)
+    encrypted_bind_password: Mapped[str | None] = mapped_column(Text)
+    encrypted_api_token: Mapped[str | None] = mapped_column(Text)
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_test_status: Mapped[str | None] = mapped_column(String(24))
+    last_test_message: Mapped[str | None] = mapped_column(Text)
 
 
 class ApplicationIdentityProvider(IdMixin, TimestampMixin, CentralBase):
@@ -74,3 +87,27 @@ class PlatformAuditLog(IdMixin, CentralBase):
     target: Mapped[str] = mapped_column(String(180), nullable=False)
     result: Mapped[str] = mapped_column(String(30), nullable=False)
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+
+
+class AuthSecurityPolicy(IdMixin, TimestampMixin, CentralBase):
+    __tablename__ = "auth_security_policies"
+    key: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, default="default")
+    deployment_mode: Mapped[str] = mapped_column(String(24), default="local", nullable=False)
+    ad_managed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    policy_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_sync_status: Mapped[str | None] = mapped_column(String(24))
+    last_sync_message: Mapped[str | None] = mapped_column(Text)
+
+
+class GatewayConnectorConfig(IdMixin, TimestampMixin, CentralBase):
+    __tablename__ = "gateway_connector_configs"
+    connector_type: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, default="apisix")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    base_url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    encrypted_api_key: Mapped[str | None] = mapped_column(Text)
+    verify_tls: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_test_status: Mapped[str | None] = mapped_column(String(24))
+    last_test_message: Mapped[str | None] = mapped_column(Text)

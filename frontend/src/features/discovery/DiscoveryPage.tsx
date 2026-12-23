@@ -1,58 +1,272 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, FileJson, Link2, Plus, Search, UploadCloud } from 'lucide-react'
+import { Check, FileJson, History, Link2, Plus, RefreshCw, Search, Server, Trash2, UploadCloud } from 'lucide-react'
 import { api } from '../../lib/api'
 import type { Endpoint } from '../../lib/types'
 import { Badge, Button, Dialog, EmptyState, ErrorState, Field, Loading, PageHeading, statusTone } from '../../components/ui'
 import { useUI } from '../../app/store'
 
-type Modal = 'import'|'manual'|'map'|'bulk'|null
+type Modal = 'import'|'manual'|'map'|'bulk'|'bulkJson'|null
+type Tab = 'endpoints'|'apisix'|'history'
 
 export function DiscoveryPage() {
-  const {showToast,appId}=useUI(), qc=useQueryClient()
-  const query=useQuery({queryKey:['endpoints',appId],queryFn:()=>api.endpoints(appId),enabled:appId!=='global'})
-  const resources=useQuery({queryKey:['records','resources',appId],queryFn:()=>api.list('resources',appId),enabled:appId!=='global'})
-  const [search,setSearch]=useState(''), [filter,setFilter]=useState('Mappable endpoints'), [open,setOpen]=useState<Modal>(null)
-  const [selected,setSelected]=useState<Endpoint|null>(null), [selectedIds,setSelectedIds]=useState<string[]>([])
-  const [method,setMethod]=useState('GET'), [path,setPath]=useState(''), [operation,setOperation]=useState('')
-  const [resource,setResource]=useState(''), [action,setAction]=useState(''), [bulkResource,setBulkResource]=useState(''), [bulkAction,setBulkAction]=useState(''), [spec,setSpec]=useState('')
+  const { showToast } = useUI()
+  const qc = useQueryClient()
+  const appId = 'primary'
+  const [tab, setTab] = useState<Tab>('endpoints')
+  const query = useQuery({ queryKey: ['endpoints', appId], queryFn: () => api.endpoints(appId) })
+  const resources = useQuery({ queryKey: ['records', 'resources'], queryFn: () => api.list('resources') })
+  const apisixQ = useQuery({ queryKey: ['apisix-config'], queryFn: api.apisixConfig })
+  const historyQ = useQuery({ queryKey: ['discovery-history'], queryFn: api.discoveryHistory })
 
-  useEffect(()=>{setSelectedIds([]);setOpen(null)},[appId])
-  useEffect(()=>{if(query.data)setSelectedIds(ids=>ids.filter(id=>query.data!.some(item=>item.id===id&&item.status!=='Excluded')))},[query.data])
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState('Mappable endpoints')
+  const [open, setOpen] = useState<Modal>(null)
+  const [selected, setSelected] = useState<Endpoint | null>(null)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [method, setMethod] = useState('GET')
+  const [path, setPath] = useState('')
+  const [operation, setOperation] = useState('')
+  const [resource, setResource] = useState('')
+  const [action, setAction] = useState('')
+  const [bulkResource, setBulkResource] = useState('')
+  const [bulkAction, setBulkAction] = useState('')
+  const [spec, setSpec] = useState('')
+  const [bulkJson, setBulkJson] = useState('')
 
-  const invalidate=()=>qc.invalidateQueries({queryKey:['endpoints',appId]})
-  const create=useMutation({mutationFn:api.createEndpoint,onSuccess:()=>{invalidate();setOpen(null);setPath('');setOperation('');showToast('Endpoint registered')},onError:(error:Error)=>showToast(error.message)})
-  const map=useMutation({mutationFn:()=>api.updateEndpoint(selected!.id,{resource,action},appId),onSuccess:()=>{invalidate();setOpen(null);showToast('Endpoint mapping saved')},onError:(error:Error)=>showToast(error.message)})
-  const bulk=useMutation({mutationFn:()=>api.bulkMapEndpoints({appId,ids:selectedIds,resource:bulkResource,action:bulkAction}),onSuccess:result=>{invalidate();setOpen(null);setSelectedIds([]);showToast(`${result.mapped} endpoints mapped`)},onError:(error:Error)=>showToast(error.message)})
-  const importSpec=useMutation({mutationFn:async()=>{const parsed=JSON.parse(spec) as {paths?:Record<string,Record<string,{summary?:string;operationId?:string}>>};if(!parsed.paths)throw Error('OpenAPI document must contain paths');if(import.meta.env.VITE_USE_MOCK_API==='false'){const result=await api.importOpenAPI(appId,parsed);return result.imported}let count=0;for(const [url,methods] of Object.entries(parsed.paths)){for(const [verb,details] of Object.entries(methods)){if(!['get','post','put','patch','delete'].includes(verb))continue;await api.createEndpoint({appId,method:verb.toUpperCase(),path:url,operation:details.summary||details.operationId||`${verb.toUpperCase()} ${url}`});count++}}return count},onSuccess:count=>{invalidate();setOpen(null);setSpec('');showToast(`Imported ${count} endpoints`)},onError:(error:Error)=>showToast(error.message)})
+  // APISIX state
+  const [apisixEnabled, setApisixEnabled] = useState(false)
+  const [apisixUrl, setApisixUrl] = useState('')
+  const [apisixKey, setApisixKey] = useState('')
+  const [apisixVerifyTls, setApisixVerifyTls] = useState(true)
+  const [apisixTestResult, setApisixTestResult] = useState<{ success: boolean; message: string } | null>(null)
 
-  const visible=useMemo(()=>query.data?.filter(item=>(filter==='All endpoints'||(filter==='Mappable endpoints'?item.status!=='Excluded':item.status===filter))&&`${item.method} ${item.path} ${item.operation} ${item.resource}`.toLowerCase().includes(search.toLowerCase()))||[],[query.data,search,filter])
-  const selectableVisible=visible.filter(item=>item.status!=='Excluded')
-  const unmapped=query.data?.filter(item=>item.status==='Unmapped').length||0
-  const excluded=query.data?.filter(item=>item.status==='Excluded').length||0
-  const selectedRows=query.data?.filter(item=>selectedIds.includes(item.id))||[]
-  const allVisibleSelected=selectableVisible.length>0&&selectableVisible.every(item=>selectedIds.includes(item.id))
-  const bulkActions=resources.data?.find(item=>item.name===bulkResource)?.tags||[]
-  const mappingActions=resources.data?.find(item=>item.name===resource)?.tags||[]
+  useEffect(() => {
+    if (apisixQ.data) {
+      setApisixEnabled(apisixQ.data.enabled)
+      setApisixUrl(apisixQ.data.baseUrl || '')
+      setApisixVerifyTls(apisixQ.data.verifyTls)
+    }
+  }, [apisixQ.data])
 
-  function toggleOne(id:string){setSelectedIds(ids=>ids.includes(id)?ids.filter(item=>item!==id):[...ids,id])}
-  function toggleVisible(){setSelectedIds(ids=>allVisibleSelected?ids.filter(id=>!selectableVisible.some(item=>item.id===id)):[...new Set([...ids,...selectableVisible.map(item=>item.id)])])}
-  function startMap(item:Endpoint){setSelected(item);setResource(item.resource);setAction(item.action);setOpen('map')}
-  function startBulk(){setBulkResource('');setBulkAction('');setOpen('bulk')}
+  useEffect(() => {
+    if (query.data) setSelectedIds(ids => ids.filter(id => query.data!.some(item => item.id === id && item.status !== 'Excluded')))
+  }, [query.data])
 
-  return <>
-    <PageHeading eyebrow="Developer tools" title="API Discovery" description="Import OpenAPI contracts and map protected operations. Authentication routes are excluded from RBAC mapping." action={<><Button onClick={()=>setOpen('manual')} disabled={appId==='global'}><Plus size={15}/>Add endpoint</Button><Button variant="primary" onClick={()=>setOpen('import')} disabled={appId==='global'}><UploadCloud size={15}/>Import OpenAPI</Button></>}/>
-    {appId==='global'&&<div className="mb-5 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">Select an application in the header to manage its API endpoints.</div>}
-    <div className="mb-5 flex flex-wrap items-center gap-3 rounded-lg border border-blue-100 bg-blue-50/60 px-5 py-4 dark:border-blue-500/20 dark:bg-blue-500/10"><FileJson size={20} className="text-blue-600"/><div><p className="text-sm font-semibold">API coverage</p><p className="text-xs muted">{query.data?.length||0} discovered endpoints · {unmapped} need mapping · {excluded} authentication endpoints excluded</p></div><div className="ml-auto"><Badge tone={unmapped?'warning':'success'}>{unmapped?'Mapping required':'Fully mapped'}</Badge></div></div>
-    <div className="surface overflow-hidden rounded-lg">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-700"><div className="flex flex-wrap gap-2"><div className="relative"><Search size={15} className="absolute left-3 top-2.5 text-slate-400"/><input className="field w-64 pl-9" placeholder="Search paths and operations" value={search} onChange={event=>setSearch(event.target.value)}/></div><select className="field w-48" value={filter} onChange={event=>setFilter(event.target.value)}><option>Mappable endpoints</option><option>All endpoints</option><option>Mapped</option><option>Unmapped</option><option>Excluded</option></select></div><div className="flex items-center gap-2">{selectedIds.length>0&&<span className="text-xs muted">{selectedIds.length} selected</span>}<Button size="sm" variant="primary" disabled={selectedIds.length===0||selectedIds.length>100} onClick={startBulk}><Link2 size={14}/>Map selected</Button></div></div>
-      {query.isLoading?<div className="p-5"><Loading/></div>:query.isError?<ErrorState message={query.error.message} retry={()=>query.refetch()}/>:visible.length===0?<EmptyState icon={Search} title="No endpoints found" description={filter==='Mappable endpoints'&&excluded>0?'Authentication endpoints are excluded from mapping. Use the Excluded filter to inspect them.':'Try another filter or import an OpenAPI document.'}/>:<div className="overflow-x-auto">
-        <table className="w-full min-w-[780px]"><thead className="bg-slate-50 dark:bg-[#14233a]"><tr><th className="px-4 py-3 text-left"><input type="checkbox" className="accent-blue-600" aria-label="Select all visible mappable endpoints" checked={allVisibleSelected} disabled={selectableVisible.length===0} onChange={toggleVisible}/></th>{['Method','Endpoint','Operation','Resource → action','Status',''].map(label=><th key={label} className="table-head px-4 py-3">{label}</th>)}</tr></thead><tbody>{visible.map(item=><tr key={item.id} className="border-t border-slate-100 dark:border-slate-700"><td className="px-4 py-3">{item.status==='Excluded'?<span className="text-xs muted" title={item.exclusionReason}>—</span>:<input type="checkbox" className="accent-blue-600" aria-label={`Select ${item.method} ${item.path}`} checked={selectedIds.includes(item.id)} onChange={()=>toggleOne(item.id)}/>}</td><td className="px-4 py-3"><span className={`rounded px-2 py-1 font-mono text-[11px] font-bold ${item.method==='GET'?'bg-blue-50 text-blue-700':item.method==='DELETE'?'bg-red-50 text-red-700':'bg-cyan-50 text-cyan-700'}`}>{item.method}</span></td><td className="px-4 py-3 font-mono text-xs">{item.path}</td><td className="px-4 py-3 text-xs muted">{item.operation}</td><td className="px-4 py-3 text-xs">{item.resource?`${item.resource} → ${item.action}`:'—'}</td><td className="px-4 py-3"><Badge tone={statusTone(item.status)}>{item.status}</Badge></td><td className="px-4 py-3 text-right">{item.status==='Excluded'?<span className="text-xs muted">Not mappable</span>:<Button size="sm" onClick={()=>startMap(item)}><Link2 size={14}/>{item.status==='Mapped'?'Edit mapping':'Map endpoint'}</Button>}</td></tr>)}</tbody></table>
-      </div>}
-    </div>
-    <Dialog open={open==='manual'} onOpenChange={()=>setOpen(null)} title="Register endpoint" description="Add an operation manually when no OpenAPI contract is available."><form className="space-y-4" onSubmit={event=>{event.preventDefault();create.mutate({appId,method,path,operation})}}><div className="grid grid-cols-[110px_1fr] gap-3"><Field label="Method"><select className="field" value={method} onChange={event=>setMethod(event.target.value)}>{['GET','POST','PUT','PATCH','DELETE'].map(item=><option key={item}>{item}</option>)}</select></Field><Field label="Path"><input required pattern="/.*" title="Path must start with /" className="field" placeholder="/v1/invoices/{id}" value={path} onChange={event=>setPath(event.target.value)}/></Field></div><Field label="Operation name"><input required className="field" placeholder="View invoice" value={operation} onChange={event=>setOperation(event.target.value)}/></Field><div className="flex justify-end gap-2 pt-2"><Button type="button" onClick={()=>setOpen(null)}>Cancel</Button><Button type="submit" variant="primary" disabled={create.isPending}>Register endpoint</Button></div></form></Dialog>
-    <Dialog open={open==='import'} onOpenChange={()=>setOpen(null)} title="Import OpenAPI contract" description="Paste an OpenAPI or Swagger JSON document. Its paths become unmapped operations."><div className="space-y-4"><Field label="OpenAPI JSON"><textarea className="textarea min-h-48 font-mono text-xs" placeholder={'{"openapi":"3.0.0","paths":{"/v1/items":{"get":{"summary":"List items"}}}}'} value={spec} onChange={event=>setSpec(event.target.value)}/></Field><div className="flex justify-end gap-2"><Button onClick={()=>setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!spec.trim()||importSpec.isPending} onClick={()=>importSpec.mutate()}>Import endpoints</Button></div></div></Dialog>
-    <Dialog open={open==='map'} onOpenChange={()=>setOpen(null)} title="Map endpoint" description={selected?`${selected.method} ${selected.path} · ${selected.operation}`:undefined}><div className="space-y-4"><Field label="Resource"><select className="field" value={resource} onChange={event=>{setResource(event.target.value);setAction('')}}><option value="">Choose a resource</option>{resources.data?.map(item=><option key={item.id}>{item.name}</option>)}</select></Field><Field label="Action"><select className="field" value={action} onChange={event=>setAction(event.target.value)} disabled={!resource}><option value="">Choose an action</option>{mappingActions.map(item=><option key={item}>{item}</option>)}</select></Field><p className="text-xs muted">Map this operation to a configured resource action.</p><div className="flex justify-end gap-2"><Button onClick={()=>setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!resource||!action||map.isPending} onClick={()=>map.mutate()}><Check size={15}/>Save mapping</Button></div></div></Dialog>
-    <Dialog open={open==='bulk'} onOpenChange={()=>setOpen(null)} title={`Map ${selectedIds.length} endpoints`} description="Apply one resource-action mapping to all selected endpoints in this application." wide><div className="space-y-4"><div className="max-h-32 overflow-y-auto rounded-md border border-slate-200 p-3 text-xs dark:border-slate-700">{selectedRows.map(item=><div key={item.id} className="py-1 font-mono">{item.method} {item.path}</div>)}</div><div className="grid gap-4 sm:grid-cols-2"><Field label="Resource"><select className="field" value={bulkResource} onChange={event=>{setBulkResource(event.target.value);setBulkAction('')}}><option value="">Choose a resource</option>{resources.data?.map(item=><option key={item.id}>{item.name}</option>)}</select></Field><Field label="Action"><select className="field" value={bulkAction} onChange={event=>setBulkAction(event.target.value)} disabled={!bulkResource}><option value="">Choose an action</option>{bulkActions.map(item=><option key={item}>{item}</option>)}</select></Field></div><p className="text-xs muted">Existing mappings on selected endpoints will be replaced. The operation succeeds for all selected endpoints or none.</p><div className="flex justify-end gap-2"><Button onClick={()=>setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!bulkResource||!bulkAction||bulk.isPending} onClick={()=>bulk.mutate()}><Check size={15}/>{bulk.isPending?'Mapping...':`Map ${selectedIds.length} endpoints`}</Button></div></div></Dialog>
-  </>
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ['endpoints', appId] })
+    qc.invalidateQueries({ queryKey: ['discovery-history'] })
+    qc.invalidateQueries({ queryKey: ['setup-status'] })
+  }
+
+  const create = useMutation({ mutationFn: api.createEndpoint, onSuccess: () => { invalidate(); setOpen(null); setPath(''); setOperation(''); showToast('Endpoint registered') }, onError: (error: Error) => showToast(error.message) })
+  const map = useMutation({ mutationFn: () => api.updateEndpoint(selected!.id, { resource, action }, appId), onSuccess: () => { invalidate(); setOpen(null); showToast('Endpoint mapping saved') }, onError: (error: Error) => showToast(error.message) })
+  const bulk = useMutation({ mutationFn: () => api.bulkMapEndpoints({ appId, ids: selectedIds, resource: bulkResource, action: bulkAction }), onSuccess: result => { invalidate(); setOpen(null); setSelectedIds([]); showToast(`${result.mapped} endpoints mapped`) }, onError: (error: Error) => showToast(error.message) })
+  const importSpec = useMutation({
+    mutationFn: async () => {
+      const parsed = JSON.parse(spec) as { paths?: Record<string, unknown> }
+      if (!parsed.paths) throw Error('OpenAPI document must contain paths')
+      const result = await api.importOpenAPI(appId, parsed)
+      return result.imported
+    },
+    onSuccess: count => { invalidate(); setOpen(null); setSpec(''); showToast(`Imported ${count} new endpoints`) },
+    onError: (error: Error) => showToast(error.message),
+  })
+  const importBulkJson = useMutation({
+    mutationFn: async () => {
+      const list = JSON.parse(bulkJson) as { method: string; path: string; operation?: string; serviceName?: string }[]
+      if (!Array.isArray(list)) throw Error('Expected a JSON array of endpoints')
+      return api.bulkImportEndpoints({ endpoints: list, source: 'bulk-import' })
+    },
+    onSuccess: res => { invalidate(); setOpen(null); setBulkJson(''); showToast(`Bulk import complete: ${res.created ?? 0} created, ${res.updated ?? 0} updated`) },
+    onError: (error: Error) => showToast(error.message),
+  })
+  const saveApisix = useMutation({ mutationFn: () => api.saveApisixConfig({ enabled: apisixEnabled, baseUrl: apisixUrl, apiKey: apisixKey || undefined, verifyTls: apisixVerifyTls }), onSuccess: () => { qc.invalidateQueries({ queryKey: ['apisix-config'] }); setApisixKey(''); showToast('APISIX configuration saved') }, onError: (err: Error) => showToast(err.message) })
+  const testApisix = useMutation({ mutationFn: api.testApisix, onSuccess: res => { setApisixTestResult(res); showToast(res.message) }, onError: (err: Error) => showToast(err.message) })
+  const syncApisix = useMutation({ mutationFn: api.syncApisix, onSuccess: res => { invalidate(); showToast(`APISIX sync: ${res.created ?? 0} created, ${res.updated ?? 0} updated, ${res.deprecated ?? 0} deprecated`) }, onError: (err: Error) => showToast(err.message) })
+  const reconcile = useMutation({ mutationFn: (action: 'prune_deprecated'|'restore_deprecated') => api.reconcileEndpoints(action), onSuccess: res => { invalidate(); showToast(`Reconciled ${res.affected} deprecated endpoint(s)`) }, onError: (err: Error) => showToast(err.message) })
+
+  const visible = useMemo(() => query.data?.filter(item => (filter === 'All endpoints' || (filter === 'Mappable endpoints' ? item.status !== 'Excluded' : filter === 'Deprecated' ? item.syncStatus === 'Deprecated' : item.status === filter)) && `${item.method} ${item.path} ${item.operation} ${item.resource} ${item.source || ''}`.toLowerCase().includes(search.toLowerCase())) || [], [query.data, search, filter])
+  const selectableVisible = visible.filter(item => item.status !== 'Excluded')
+  const unmapped = query.data?.filter(item => item.status === 'Unmapped').length || 0
+  const deprecated = query.data?.filter(item => item.syncStatus === 'Deprecated').length || 0
+  const selectedRows = query.data?.filter(item => selectedIds.includes(item.id)) || []
+  const allVisibleSelected = selectableVisible.length > 0 && selectableVisible.every(item => selectedIds.includes(item.id))
+  const bulkActions = resources.data?.find(item => item.name === bulkResource)?.tags || []
+  const mappingActions = resources.data?.find(item => item.name === resource)?.tags || []
+
+  function toggleOne(id: string) { setSelectedIds(ids => ids.includes(id) ? ids.filter(item => item !== id) : [...ids, id]) }
+  function toggleVisible() { setSelectedIds(ids => allVisibleSelected ? ids.filter(id => !selectableVisible.some(item => item.id === id)) : [...new Set([...ids, ...selectableVisible.map(item => item.id)])]) }
+
+  return (
+    <>
+      <PageHeading
+        eyebrow="Hybrid resource discovery"
+        title="API Discovery"
+        description="Discover routes via optional Apache APISIX Admin API, OpenAPI/Swagger, manual entry, or bulk import. Normalize, deduplicate, reconcile, and map to resource actions."
+        action={
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => setOpen('manual')}><Plus size={15} />Add endpoint</Button>
+            <Button onClick={() => setOpen('bulkJson')}><FileJson size={15} />Bulk import</Button>
+            <Button variant="primary" onClick={() => setOpen('import')}><UploadCloud size={15} />Import OpenAPI</Button>
+          </div>
+        }
+      />
+
+      <div className="mb-5 flex gap-2 border-b border-slate-200 dark:border-slate-700">
+        {([['endpoints', 'Endpoints & Mapping'], ['apisix', 'Apache APISIX (Optional)'], ['history', 'Sync History']] as [Tab, string][]).map(([id, label]) => (
+          <button key={id} onClick={() => setTab(id)} className={`border-b-2 px-4 py-2.5 text-xs font-semibold transition ${tab === id ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'}`}>{label}</button>
+        ))}
+      </div>
+
+      {tab === 'endpoints' && (
+        <>
+          <div className="mb-5 flex flex-wrap items-center gap-3 rounded-lg border border-blue-100 bg-blue-50/60 px-5 py-4 dark:border-blue-500/20 dark:bg-blue-500/10">
+            <FileJson size={20} className="text-blue-600" />
+            <div>
+              <p className="text-sm font-semibold">API coverage</p>
+              <p className="text-xs muted">{query.data?.length || 0} discovered · {unmapped} unmapped · {deprecated} deprecated</p>
+            </div>
+            <div className="ml-auto flex gap-2">
+              {deprecated > 0 && <Button size="sm" variant="danger" onClick={() => reconcile.mutate('prune_deprecated')}><Trash2 size={13} />Prune {deprecated} deprecated</Button>}
+              <Badge tone={unmapped ? 'warning' : 'success'}>{unmapped ? 'Mapping required' : 'Fully mapped'}</Badge>
+            </div>
+          </div>
+
+          <div className="surface overflow-hidden rounded-lg">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-700">
+              <div className="flex flex-wrap gap-2">
+                <div className="relative"><Search size={15} className="absolute left-3 top-2.5 text-slate-400" /><input className="field w-64 pl-9" placeholder="Search paths, source, service" value={search} onChange={e => setSearch(e.target.value)} /></div>
+                <select className="field w-48" value={filter} onChange={e => setFilter(e.target.value)}>
+                  <option>Mappable endpoints</option><option>All endpoints</option><option>Mapped</option><option>Unmapped</option><option>Deprecated</option><option>Excluded</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                {selectedIds.length > 0 && <span className="text-xs muted">{selectedIds.length} selected</span>}
+                <Button size="sm" variant="primary" disabled={!selectedIds.length} onClick={() => { setBulkResource(''); setBulkAction(''); setOpen('bulk') }}><Link2 size={14} />Map selected</Button>
+              </div>
+            </div>
+            {query.isLoading ? <div className="p-5"><Loading /></div> : query.isError ? <ErrorState message={query.error.message} retry={() => query.refetch()} /> : visible.length === 0 ? <EmptyState icon={Search} title="No endpoints found" description="Import an OpenAPI contract, sync APISIX routes, or register endpoints manually." /> : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[820px]">
+                  <thead className="bg-slate-50 dark:bg-[#14233a]">
+                    <tr>
+                      <th className="px-4 py-3 text-left"><input type="checkbox" className="accent-blue-600" checked={allVisibleSelected} disabled={!selectableVisible.length} onChange={toggleVisible} /></th>
+                      {['Method', 'Endpoint', 'Source', 'Resource → Action', 'Status', ''].map(label => <th key={label} className="table-head px-4 py-3">{label}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visible.map(item => (
+                      <tr key={item.id} className="border-t border-slate-100 dark:border-slate-700">
+                        <td className="px-4 py-3">{item.status === 'Excluded' ? '—' : <input type="checkbox" className="accent-blue-600" checked={selectedIds.includes(item.id)} onChange={() => toggleOne(item.id)} />}</td>
+                        <td className="px-4 py-3"><span className={`rounded px-2 py-1 font-mono text-[11px] font-bold ${item.method === 'GET' ? 'bg-blue-50 text-blue-700' : item.method === 'DELETE' ? 'bg-red-50 text-red-700' : 'bg-cyan-50 text-cyan-700'}`}>{item.method}</span></td>
+                        <td className="px-4 py-3"><span className="block font-mono text-xs">{item.path}</span><span className="block text-[11px] muted">{item.operation}</span></td>
+                        <td className="px-4 py-3 text-xs"><Badge tone="info">{item.source || 'manual'}</Badge></td>
+                        <td className="px-4 py-3 text-xs">{item.resource ? `${item.resource} → ${item.action}` : '—'}</td>
+                        <td className="px-4 py-3"><div className="flex gap-1"><Badge tone={statusTone(item.status)}>{item.status}</Badge>{item.syncStatus === 'Deprecated' && <Badge tone="danger">Deprecated</Badge>}</div></td>
+                        <td className="px-4 py-3 text-right">{item.status === 'Excluded' ? <span className="text-xs muted">Excluded</span> : <Button size="sm" onClick={() => { setSelected(item); setResource(item.resource); setAction(item.action); setOpen('map') }}><Link2 size={14} />{item.status === 'Mapped' ? 'Edit' : 'Map'}</Button>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {tab === 'apisix' && (
+        <div className="surface max-w-2xl space-y-5 rounded-lg p-6">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-bold"><Server size={17} className="text-blue-600" />Apache APISIX Admin API (Optional)</div>
+            <Badge tone={apisixEnabled ? 'success' : 'neutral'}>{apisixEnabled ? 'Enabled' : 'Disabled'}</Badge>
+          </div>
+          <p className="text-xs muted">Connect APISIX to discover routes, services, and HTTP methods automatically. This integration is optional; OpenAPI and manual registration work independently.</p>
+          <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" className="accent-blue-600" checked={apisixEnabled} onChange={e => setApisixEnabled(e.target.checked)} />Enable APISIX Route Discovery</label>
+          <Field label="APISIX Admin URL"><input className="field" placeholder="http://apisix:9180" value={apisixUrl} onChange={e => setApisixUrl(e.target.value)} /></Field>
+          <Field label="Admin API Key (encrypted at rest)"><input type="password" autoComplete="new-password" className="field" placeholder={apisixQ.data?.hasApiKey ? 'Leave blank to keep existing key' : 'X-API-KEY'} value={apisixKey} onChange={e => setApisixKey(e.target.value)} /></Field>
+          <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" className="accent-blue-600" checked={apisixVerifyTls} onChange={e => setApisixVerifyTls(e.target.checked)} />Verify TLS certificates</label>
+          {apisixTestResult && <p className={`text-xs font-medium ${apisixTestResult.success ? 'text-emerald-700' : 'text-red-700'}`}>{apisixTestResult.message}</p>}
+          <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-4 dark:border-slate-700">
+            <Button variant="primary" onClick={() => saveApisix.mutate()} disabled={saveApisix.isPending}>Save Config</Button>
+            <Button onClick={() => testApisix.mutate()} disabled={testApisix.isPending}>Test Connection</Button>
+            <Button onClick={() => syncApisix.mutate()} disabled={syncApisix.isPending}><RefreshCw size={14} className={syncApisix.isPending ? 'animate-spin' : ''} />Sync Routes Now</Button>
+          </div>
+        </div>
+      )}
+
+      {tab === 'history' && (
+        <div className="surface overflow-hidden rounded-lg">
+          <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-4 text-sm font-bold dark:border-slate-700"><History size={16} className="text-blue-600" />Discovery Synchronization History</div>
+          {!historyQ.data?.length ? <p className="p-6 text-center text-xs muted">No discovery runs recorded yet.</p> : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[680px]">
+                <thead className="bg-slate-50 dark:bg-[#14233a]">
+                  <tr>{['Time', 'Source', 'Status', 'Discovered', 'Created', 'Updated', 'Deprecated', 'Duration'].map(h => <th key={h} className="table-head px-4 py-3">{h}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {historyQ.data.map(r => (
+                    <tr key={r.id} className="border-t border-slate-100 text-xs dark:border-slate-700">
+                      <td className="px-4 py-3 muted">{new Date(r.createdAt).toLocaleString()}</td>
+                      <td className="px-4 py-3 font-semibold uppercase">{r.source}</td>
+                      <td className="px-4 py-3"><Badge tone={r.status === 'Success' ? 'success' : 'danger'}>{r.status}</Badge></td>
+                      <td className="px-4 py-3 tabular-nums">{r.discovered}</td>
+                      <td className="px-4 py-3 tabular-nums text-emerald-700">{r.created}</td>
+                      <td className="px-4 py-3 tabular-nums text-blue-700">{r.updated}</td>
+                      <td className="px-4 py-3 tabular-nums text-amber-700">{r.deprecated}</td>
+                      <td className="px-4 py-3 muted">{r.durationMs} ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      <Dialog open={open === 'manual'} onOpenChange={() => setOpen(null)} title="Register endpoint" description="Add an operation manually.">
+        <form className="space-y-4" onSubmit={e => { e.preventDefault(); create.mutate({ appId, method, path, operation }) }}>
+          <div className="grid grid-cols-[110px_1fr] gap-3">
+            <Field label="Method"><select className="field" value={method} onChange={e => setMethod(e.target.value)}>{['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map(m => <option key={m}>{m}</option>)}</select></Field>
+            <Field label="Path"><input required pattern="/.*" className="field" placeholder="/v1/invoices/{id}" value={path} onChange={e => setPath(e.target.value)} /></Field>
+          </div>
+          <Field label="Operation name"><input required className="field" placeholder="View invoice" value={operation} onChange={e => setOperation(e.target.value)} /></Field>
+          <div className="flex justify-end gap-2"><Button type="button" onClick={() => setOpen(null)}>Cancel</Button><Button type="submit" variant="primary" disabled={create.isPending}>Register</Button></div>
+        </form>
+      </Dialog>
+
+      <Dialog open={open === 'import'} onOpenChange={() => setOpen(null)} title="Import OpenAPI contract" description="Paste an OpenAPI or Swagger JSON document.">
+        <div className="space-y-4">
+          <Field label="OpenAPI JSON"><textarea className="textarea min-h-48 font-mono text-xs" placeholder='{"openapi":"3.0.0","paths":{"/v1/items":{"get":{"summary":"List items"}}}}' value={spec} onChange={e => setSpec(e.target.value)} /></Field>
+          <div className="flex justify-end gap-2"><Button onClick={() => setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!spec.trim() || importSpec.isPending} onClick={() => importSpec.mutate()}>Import endpoints</Button></div>
+        </div>
+      </Dialog>
+
+      <Dialog open={open === 'bulkJson'} onOpenChange={() => setOpen(null)} title="Bulk Endpoint Import" description="Paste a JSON array of endpoints to normalize, deduplicate, and import.">
+        <div className="space-y-4">
+          <Field label="Endpoints JSON"><textarea className="textarea min-h-44 font-mono text-xs" placeholder='[{"method":"GET","path":"/v1/orders","operation":"List orders","serviceName":"orders"}]' value={bulkJson} onChange={e => setBulkJson(e.target.value)} /></Field>
+          <div className="flex justify-end gap-2"><Button onClick={() => setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!bulkJson.trim() || importBulkJson.isPending} onClick={() => importBulkJson.mutate()}>Bulk Import</Button></div>
+        </div>
+      </Dialog>
+
+      <Dialog open={open === 'map'} onOpenChange={() => setOpen(null)} title="Map endpoint" description={selected ? `${selected.method} ${selected.path}` : undefined}>
+        <div className="space-y-4">
+          <Field label="Resource"><select className="field" value={resource} onChange={e => { setResource(e.target.value); setAction('') }}><option value="">Choose a resource</option>{resources.data?.map(item => <option key={item.id}>{item.name}</option>)}</select></Field>
+          <Field label="Action"><select className="field" value={action} onChange={e => setAction(e.target.value)} disabled={!resource}><option value="">Choose an action</option>{mappingActions.map(item => <option key={item}>{item}</option>)}</select></Field>
+          <div className="flex justify-end gap-2"><Button onClick={() => setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!resource || !action || map.isPending} onClick={() => map.mutate()}><Check size={15} />Save mapping</Button></div>
+        </div>
+      </Dialog>
+
+      <Dialog open={open === 'bulk'} onOpenChange={() => setOpen(null)} title={`Map ${selectedIds.length} endpoints`} description="Atomically assign one resource-action pair to all selected endpoints." wide>
+        <div className="space-y-4">
+          <div className="max-h-32 overflow-y-auto rounded-md border border-slate-200 p-3 text-xs dark:border-slate-700">{selectedRows.map(item => <div key={item.id} className="py-1 font-mono">{item.method} {item.path}</div>)}</div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Resource"><select className="field" value={bulkResource} onChange={e => { setBulkResource(e.target.value); setBulkAction('') }}><option value="">Choose a resource</option>{resources.data?.map(item => <option key={item.id}>{item.name}</option>)}</select></Field>
+            <Field label="Action"><select className="field" value={bulkAction} onChange={e => setBulkAction(e.target.value)} disabled={!bulkResource}><option value="">Choose an action</option>{bulkActions.map(item => <option key={item}>{item}</option>)}</select></Field>
+          </div>
+          <div className="flex justify-end gap-2"><Button onClick={() => setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!bulkResource || !bulkAction || bulk.isPending} onClick={() => bulk.mutate()}><Check size={15} />Map {selectedIds.length} endpoints</Button></div>
+        </div>
+      </Dialog>
+    </>
+  )
 }

@@ -1,32 +1,38 @@
 import ipaddress
 import re
 from urllib.parse import urlparse
+import xml.etree.ElementTree as ET
 import httpx
 from fastapi import HTTPException
 from app.core.config import get_settings
 from app.services.keycloak import KeycloakAdminClient
 
 
-OIDC_TYPES = {"Keycloak", "Microsoft Entra ID", "Okta", "Google", "Other OIDC"}
+OIDC_TYPES = {"Keycloak", "Microsoft Entra ID", "Okta", "Google", "Google Workspace", "Other OIDC"}
+SAML_TYPES = {"Other SAML", "SAML 2.0", "SAML"}
+LDAP_TYPES = {"LDAP", "Active Directory", "AD / LDAP / LDAPS"}
+ALL_PROVIDER_TYPES = OIDC_TYPES | SAML_TYPES | LDAP_TYPES
 
 
-def _https_url(value: str) -> str:
+def _https_url(value: str, allow_local: bool = False) -> str:
     parsed = urlparse(value)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+    allowed_schemes = {"https", "http"} if allow_local else {"https"}
+    if parsed.scheme not in allowed_schemes or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
         raise HTTPException(status_code=422, detail="OIDC discovery and endpoints must use HTTPS URLs")
-    if parsed.hostname in {"localhost", "host.docker.internal"} or parsed.hostname.endswith((".local", ".internal")):
-        raise HTTPException(status_code=422, detail="Private OIDC endpoints are not allowed")
-    try:
-        address = ipaddress.ip_address(parsed.hostname)
-    except ValueError:
-        return value
-    if not address.is_global:
-        raise HTTPException(status_code=422, detail="Private OIDC endpoints are not allowed")
+    if not allow_local:
+        if parsed.hostname in {"localhost", "host.docker.internal"} or parsed.hostname.endswith((".local", ".internal")):
+            raise HTTPException(status_code=422, detail="Private OIDC endpoints are not allowed")
+        try:
+            address = ipaddress.ip_address(parsed.hostname)
+            if not address.is_global:
+                raise HTTPException(status_code=422, detail="Private OIDC endpoints are not allowed")
+        except ValueError:
+            pass
     return value
 
 
-def _issuer_url(raw: str, provider_type: str) -> str:
-    issuer = _https_url(raw.strip().rstrip("/"))
+def _issuer_url(raw: str, provider_type: str, allow_local: bool = False) -> str:
+    issuer = _https_url(raw.strip().rstrip("/"), allow_local=allow_local)
     if issuer.endswith("/.well-known/openid-configuration"):
         issuer = issuer.removesuffix("/.well-known/openid-configuration")
     parsed = urlparse(issuer)
@@ -39,7 +45,7 @@ def _issuer_url(raw: str, provider_type: str) -> str:
     return issuer
 
 
-def _discovery(issuer: str) -> dict:
+def _discovery(issuer: str, allow_local: bool = False) -> dict:
     try:
         response = httpx.get(f"{issuer}/.well-known/openid-configuration", timeout=8, follow_redirects=False)
     except httpx.HTTPError as exc:
@@ -55,10 +61,69 @@ def _discovery(issuer: str) -> dict:
     for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
         if not metadata.get(key):
             raise HTTPException(status_code=422, detail=f"OIDC discovery is missing {key}")
-        _https_url(metadata[key])
+        _https_url(metadata[key], allow_local=allow_local)
     if metadata.get("userinfo_endpoint"):
-        _https_url(metadata["userinfo_endpoint"])
+        _https_url(metadata["userinfo_endpoint"], allow_local=allow_local)
     return metadata
+
+
+def test_oidc_provider(provider_type: str, config: dict) -> dict:
+    allow_local = provider_type == "Keycloak" and get_settings().environment != "production"
+    raw_url = str(config.get("issuerUrl") or config.get("url") or "").strip()
+    if not raw_url:
+        return {"success": False, "message": "Issuer URL is required"}
+    try:
+        issuer = _issuer_url(raw_url, provider_type, allow_local=allow_local)
+        metadata = _discovery(issuer, allow_local=allow_local)
+        jwks_uri = metadata.get("jwks_uri", "")
+        jwks_resp = httpx.get(jwks_uri, timeout=6, follow_redirects=False)
+        if jwks_resp.status_code != 200 or not isinstance(jwks_resp.json().get("keys"), list):
+            return {"success": False, "message": "JWKS endpoint did not return signing keys"}
+        return {
+            "success": True,
+            "message": f"OIDC discovery & JWKS validated ({len(jwks_resp.json()['keys'])} keys found)",
+            "issuer": issuer,
+            "authorizationEndpoint": metadata.get("authorization_endpoint"),
+            "tokenEndpoint": metadata.get("token_endpoint"),
+            "jwksUri": jwks_uri,
+        }
+    except HTTPException as exc:
+        return {"success": False, "message": str(exc.detail)}
+    except Exception:
+        return {"success": False, "message": "Unable to validate OIDC discovery endpoint"}
+
+
+def test_saml_provider(config: dict) -> dict:
+    metadata_url = str(config.get("metadataUrl") or config.get("url") or "").strip()
+    entity_id = str(config.get("entityId") or "").strip()
+    sso_url = str(config.get("ssoUrl") or "").strip()
+    idp_cert = str(config.get("idpCert") or "").strip()
+
+    if metadata_url:
+        try:
+            _https_url(metadata_url, allow_local=get_settings().environment != "production")
+            resp = httpx.get(metadata_url, timeout=8, follow_redirects=False)
+            if resp.status_code != 200:
+                return {"success": False, "message": f"SAML metadata URL returned HTTP {resp.status_code}"}
+            root = ET.fromstring(resp.text)
+            found_entity = root.attrib.get("entityID") or entity_id
+            if not found_entity:
+                return {"success": False, "message": "SAML metadata XML is missing entityID"}
+            return {"success": True, "message": f"SAML 2.0 metadata validated (entityID: {found_entity})", "entityId": found_entity}
+        except ET.ParseError:
+            return {"success": False, "message": "SAML metadata response is not valid XML"}
+        except HTTPException as exc:
+            return {"success": False, "message": str(exc.detail)}
+        except httpx.HTTPError:
+            return {"success": False, "message": "Unable to reach SAML metadata URL"}
+
+    if not entity_id or not sso_url:
+        return {"success": False, "message": "Provide either a SAML Metadata URL or both Entity ID and SSO URL"}
+    if not sso_url.startswith("https://"):
+        return {"success": False, "message": "SAML SSO URL must use HTTPS"}
+    if not idp_cert:
+        return {"success": False, "message": "IdP X.509 signing certificate is required when not using Metadata URL"}
+    return {"success": True, "message": "SAML 2.0 manual configuration validated", "entityId": entity_id}
 
 
 class IdentityBroker:
@@ -83,12 +148,21 @@ class IdentityBroker:
             "userInfoUrl": metadata.get("userinfo_endpoint", ""),
             "clientId": str(config["clientId"]),
             "clientSecret": secret,
-            "defaultScope": "openid profile email",
+            "defaultScope": str(config.get("scopes") or "openid profile email"),
             "validateSignature": "true",
             "useJwksUrl": "true",
+            "pkceEnabled": "true" if config.get("pkceEnabled", True) else "false",
             "syncMode": "IMPORT",
         }
-        representation = {"alias": alias, "displayName": name, "providerId": "oidc", "enabled": status == "Active", "trustEmail": False, "storeToken": False, "config": broker_config}
+        representation = {
+            "alias": alias,
+            "displayName": name,
+            "providerId": "oidc",
+            "enabled": status == "Active",
+            "trustEmail": False,
+            "storeToken": False,
+            "config": broker_config,
+        }
         callback = f"{self.settings.issuer}/broker/{alias}/endpoint"
         return representation, issuer, callback
 
@@ -116,7 +190,16 @@ class IdentityBroker:
         result = self._request("GET", "")
         if not isinstance(result, list):
             raise HTTPException(status_code=502, detail="Keycloak returned an invalid provider list")
-        return [{"alias": item.get("alias", ""), "name": item.get("displayName") or item.get("alias", ""), "type": item.get("providerId", ""), "enabled": bool(item.get("enabled", False))} for item in result if item.get("alias")]
+        return [
+            {
+                "alias": item.get("alias", ""),
+                "name": item.get("displayName") or item.get("alias", ""),
+                "type": item.get("providerId", ""),
+                "enabled": bool(item.get("enabled", False)),
+            }
+            for item in result
+            if item.get("alias")
+        ]
 
     def create(self, representation: dict) -> None:
         self._request("POST", "", representation)

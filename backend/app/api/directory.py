@@ -1,20 +1,25 @@
+from datetime import datetime, timezone
+import time
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from app.core.config import get_settings
 from app.core.db import get_central_db
-from app.core.security import Principal, require_admin
+from app.core.security import Principal, decrypt, require_admin
+from app.models.central import IdentityProvider
 from app.models.tenant import AuditEvent, DirectoryConnection, Group, GroupRoleMapping, Role, SyncRun, User, UserGroup
 from app.services.cache import cache
 from app.services.keycloak import KeycloakAdminClient
-from app.services.tenants import tenant_db
+from app.services.ldap_connector import LDAPConnector
+from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db
 
 
-router = APIRouter(prefix="/apps/{app_id}/directory", tags=["Directory synchronization"])
+router = APIRouter(tags=["Directory synchronization"])
 
 
 class ImportGroups(BaseModel):
-    groupIds: list[str] = Field(min_length=1, max_length=100)
+    groupIds: list[str] = Field(min_length=1, max_length=200)
     roleId: str | None = None
 
     @field_validator("groupIds")
@@ -25,22 +30,41 @@ class ImportGroups(BaseModel):
         return value
 
 
+class DirectorySyncRequest(BaseModel):
+    source: str = "auto"  # "auto" | "keycloak" | "ldap"
+    incremental: bool = False
+    reconcileDeleted: bool = True
+
+
 def keycloak_groups(client: KeycloakAdminClient) -> dict[str, dict]:
     return {item["id"]: item for item in client.list_items("groups") if item.get("id")}
 
 
-def sync_selected_groups(db: Session, sources: list[dict], memberships: dict[str, list[dict]]) -> tuple[int, int]:
+def sync_selected_groups(db: Session, sources: list[dict], memberships: dict[str, list[dict]], source_name: str = "keycloak") -> tuple[int, int]:
+    now = datetime.now(timezone.utc)
     user_count = 0
     for source in sources:
         external_id = source["id"]
         group = db.scalar(select(Group).where(Group.external_id == external_id))
         if not group:
-            group = Group(external_id=external_id, name=source.get("name", external_id), description="Synced from Keycloak", type="Synced", status="Active")
+            group = Group(
+                external_id=external_id,
+                name=source.get("name", external_id),
+                description=source.get("description") or f"Synced from {source_name}",
+                type="Synced",
+                status="Active",
+                external_source=source_name,
+                last_synced_at=now,
+                deleted_in_source=False,
+            )
             db.add(group)
             db.flush()
         else:
             group.name = source.get("name", group.name)
             group.status = "Active"
+            group.external_source = source_name
+            group.last_synced_at = now
+            group.deleted_in_source = False
         member_ids: set[str] = set()
         for source_user in memberships.get(external_id, []):
             subject = source_user.get("id")
@@ -50,12 +74,15 @@ def sync_selected_groups(db: Session, sources: list[dict], memberships: dict[str
             if not user and source_user.get("email"):
                 user = db.scalar(select(User).where(User.email == source_user["email"]))
             if not user:
-                name = (f"{source_user.get('firstName', '')} {source_user.get('lastName', '')}").strip() or source_user.get("username") or subject
-                user = User(subject=subject, name=name, description=source_user.get("email") or "", type="Human")
+                name = (f"{source_user.get('firstName', '')} {source_user.get('lastName', '')}").strip() or source_user.get("name") or source_user.get("username") or subject
+                user = User(subject=subject, name=name, description=source_user.get("email") or "", type="Human", external_source=source_name)
                 db.add(user)
             else:
                 user.subject = subject
             user.email = source_user.get("email")
+            user.external_source = source_name
+            user.last_synced_at = now
+            user.deleted_in_source = False
             user.status = "Active" if source_user.get("enabled", True) else "Paused"
             db.flush()
             member_ids.add(user.id)
@@ -68,60 +95,188 @@ def sync_selected_groups(db: Session, sources: list[dict], memberships: dict[str
     return len(sources), user_count
 
 
-def record_sync(db: Session, actor: Principal, app_id: str, group_count: int, user_count: int, action: str) -> None:
-    connection = db.scalar(select(DirectoryConnection).where(DirectoryConnection.provider_alias == "keycloak"))
+def _reconcile_deleted_users(db: Session, source_name: str, seen_subjects: set[str]) -> int:
+    disabled = 0
+    existing_users = db.scalars(select(User).where(User.external_source == source_name, User.deleted_in_source.is_(False))).all()
+    for user in existing_users:
+        if user.subject not in seen_subjects:
+            user.status = "Paused"
+            user.deleted_in_source = True
+            disabled += 1
+    return disabled
+
+
+def record_sync(
+    db: Session,
+    actor: Principal,
+    app_id: str,
+    group_count: int,
+    user_count: int,
+    action: str,
+    provider_alias: str = "keycloak",
+    sync_mode: str = "full",
+    created: int = 0,
+    updated: int = 0,
+    disabled: int = 0,
+    deleted: int = 0,
+    duration_ms: int = 0,
+    cursor: str | None = None,
+) -> SyncRun:
+    connection = db.scalar(select(DirectoryConnection).where(DirectoryConnection.provider_alias == provider_alias))
     if not connection:
-        connection = DirectoryConnection(name="Keycloak realm", description="Brokered directory", status="Active", type="Keycloak", provider_alias="keycloak")
+        connection = DirectoryConnection(name=f"{provider_alias.upper()} Directory", description="Synchronized enterprise directory", status="Active", type=provider_alias.upper(), provider_alias=provider_alias)
         db.add(connection)
         db.flush()
-    db.add(SyncRun(connection_id=connection.id, status="Success", imported=group_count + user_count))
-    db.add(AuditEvent(actor=actor.subject, action=action, target=connection.id, result="Changed", source="Keycloak Admin API", metadata_json={"groups": group_count, "users": user_count}))
+    run = SyncRun(
+        connection_id=connection.id,
+        status="Success",
+        sync_mode=sync_mode,
+        imported=group_count + user_count,
+        created_count=created,
+        updated_count=updated,
+        disabled_count=disabled,
+        deleted_count=deleted,
+        duration_ms=duration_ms,
+        cursor=cursor,
+    )
+    db.add(run)
+    db.add(AuditEvent(
+        actor=actor.subject,
+        action=action,
+        target=connection.id,
+        result="Changed",
+        source=f"Directory ({provider_alias})",
+        category="DirectorySync",
+        duration_ms=duration_ms,
+        metadata_json={"groups": group_count, "users": user_count, "disabled": disabled, "deleted": deleted, "mode": sync_mode},
+    ))
     cache.invalidate_app(app_id)
     db.commit()
+    return run
 
 
-@router.get("/available-groups")
-def available_groups(app_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    with tenant_db(app_id, central) as db:
+@router.get("/directory/sync-history")
+@router.get("/apps/{app_id}/directory/sync-history")
+def sync_history(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    resolved = resolve_app_id(app_id, central)
+    with tenant_db(resolved, central) as db:
+        runs = db.scalars(select(SyncRun).order_by(SyncRun.created_at.desc()).limit(50)).all()
+        return [
+            {
+                "id": r.id,
+                "status": r.status,
+                "syncMode": r.sync_mode,
+                "imported": r.imported,
+                "created": r.created_count,
+                "updated": r.updated_count,
+                "disabled": r.disabled_count,
+                "deleted": r.deleted_count,
+                "durationMs": r.duration_ms,
+                "cursor": r.cursor,
+                "createdAt": r.created_at,
+            }
+            for r in runs
+        ]
+
+
+@router.get("/directory/available-groups")
+@router.get("/apps/{app_id}/directory/available-groups")
+def available_groups(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    resolved = resolve_app_id(app_id, central)
+    with tenant_db(resolved, central) as db:
         selected = {group.external_id for group in db.scalars(select(Group).where(Group.external_id.is_not(None))).all()}
     return [{"id": group_id, "name": source.get("name", group_id), "selected": group_id in selected} for group_id, source in keycloak_groups(KeycloakAdminClient()).items()]
 
 
-@router.post("/import-groups")
-def import_groups(app_id: str, body: ImportGroups, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+@router.post("/directory/import-groups")
+@router.post("/apps/{app_id}/directory/import-groups")
+def import_groups(body: ImportGroups, app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    started = time.monotonic()
+    resolved = resolve_app_id(app_id, central)
     client = KeycloakAdminClient()
     inventory = keycloak_groups(client)
     if any(group_id not in inventory for group_id in body.groupIds):
         raise HTTPException(status_code=422, detail="One or more Keycloak groups do not exist")
     sources = [inventory[group_id] for group_id in body.groupIds]
     memberships = {group_id: client.group_members(group_id) for group_id in body.groupIds}
-    with tenant_db(app_id, central) as db:
+    with tenant_db(resolved, central) as db:
         role = db.get(Role, body.roleId) if body.roleId else None
         if body.roleId and (not role or role.status != "Active" or role.type == "System"):
             raise HTTPException(status_code=422, detail="Choose an active custom role in this application")
-        group_count, user_count = sync_selected_groups(db, sources, memberships)
+        group_count, user_count = sync_selected_groups(db, sources, memberships, source_name="keycloak")
         if role:
             for group_id in body.groupIds:
                 group = db.scalar(select(Group).where(Group.external_id == group_id))
                 if not db.scalar(select(GroupRoleMapping).where(GroupRoleMapping.group_id == group.id, GroupRoleMapping.role_id == role.id)):
                     db.add(GroupRoleMapping(group_id=group.id, role_id=role.id))
-        record_sync(db, actor, app_id, group_count, user_count, "directory:import-groups")
+        record_sync(db, actor, resolved, group_count, user_count, "directory:import-groups", provider_alias="keycloak", duration_ms=int((time.monotonic() - started) * 1000))
     return {"status": "Success", "groups": group_count, "users": user_count}
 
 
-@router.post("/sync")
-def sync_directory(app_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    with tenant_db(app_id, central) as db:
-        selected_ids = [group.external_id for group in db.scalars(select(Group).where(Group.external_id.is_not(None))).all()]
-    if not selected_ids:
-        raise HTTPException(status_code=400, detail="Select Keycloak groups for this application before syncing")
+@router.post("/directory/sync")
+@router.post("/apps/{app_id}/directory/sync")
+def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    started = time.monotonic()
+    opts = body or DirectorySyncRequest()
+    settings = get_settings()
+    resolved = resolve_app_id(app_id, central)
+    use_ldap = opts.source == "ldap" or (opts.source == "auto" and settings.is_on_premises)
+
+    if use_ldap:
+        idp = central.scalar(select(IdentityProvider).where(IdentityProvider.protocol == "LDAP").order_by(IdentityProvider.is_primary.desc()))
+        cfg = idp.config if idp else None
+        bind_pwd = decrypt(idp.encrypted_bind_password) if (idp and idp.encrypted_bind_password) else None
+        with tenant_db(resolved, central) as db:
+            last_cursor = None
+            if opts.incremental:
+                last_run = db.scalar(select(SyncRun).where(SyncRun.status == "Success", SyncRun.cursor.is_not(None)).order_by(SyncRun.created_at.desc()))
+                last_cursor = last_run.cursor if last_run else None
+        directory_data = LDAPConnector(config=cfg, bind_password=bind_pwd).fetch_directory(since_cursor=last_cursor)
+        with tenant_db(resolved, central) as db:
+            group_count, user_count = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name="ldap")
+            seen_subjects = {u["id"] for u in directory_data["users"]}
+            disabled = _reconcile_deleted_users(db, "ldap", seen_subjects) if (opts.reconcileDeleted and not opts.incremental) else 0
+            record_sync(
+                db,
+                actor,
+                resolved,
+                group_count,
+                user_count,
+                "directory:ldap-sync",
+                provider_alias="ldap",
+                sync_mode="incremental" if opts.incremental else "full",
+                disabled=disabled,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                cursor=directory_data.get("cursor"),
+            )
+        return {"status": "Success", "source": "ldap", "groups": group_count, "users": user_count, "disabled": disabled, "imported": group_count + user_count}
+
+    # Keycloak sync
+    with tenant_db(resolved, central) as db:
+        selected_ids = [group.external_id for group in db.scalars(select(Group).where(Group.external_id.is_not(None), Group.external_source.in_(["keycloak", None]))).all()]
     client = KeycloakAdminClient()
     inventory = keycloak_groups(client)
-    if any(group_id not in inventory for group_id in selected_ids):
-        raise HTTPException(status_code=422, detail="A selected Keycloak group no longer exists")
-    sources = [inventory[group_id] for group_id in selected_ids]
-    memberships = {group_id: client.group_members(group_id) for group_id in selected_ids}
-    with tenant_db(app_id, central) as db:
-        group_count, user_count = sync_selected_groups(db, sources, memberships)
-        record_sync(db, actor, app_id, group_count, user_count, "directory:sync")
-    return {"status": "Success", "groups": group_count, "users": user_count, "imported": group_count + user_count}
+    # If no groups were explicitly imported yet, sync all realm groups automatically for seamless UX.
+    if not selected_ids:
+        selected_ids = list(inventory.keys())
+    sources = [inventory[gid] for gid in selected_ids if gid in inventory]
+    deleted_groups = len(set(selected_ids) - set(inventory.keys()))
+    memberships = {src["id"]: client.group_members(src["id"]) for src in sources}
+    seen_subjects = {u["id"] for users_list in memberships.values() for u in users_list if u.get("id")}
+    with tenant_db(resolved, central) as db:
+        group_count, user_count = sync_selected_groups(db, sources, memberships, source_name="keycloak")
+        disabled = _reconcile_deleted_users(db, "keycloak", seen_subjects) if opts.reconcileDeleted else 0
+        record_sync(
+            db,
+            actor,
+            resolved,
+            group_count,
+            user_count,
+            "directory:sync",
+            provider_alias="keycloak",
+            sync_mode="incremental" if opts.incremental else "full",
+            disabled=disabled,
+            deleted=deleted_groups,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+    return {"status": "Success", "source": "keycloak", "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": deleted_groups, "imported": group_count + user_count}

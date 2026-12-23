@@ -10,7 +10,8 @@ dependencies = [
   "fastapi>=0.115,<1", "uvicorn[standard]>=0.34,<1", "sqlalchemy>=2.0,<3",
   "psycopg[binary]>=3.2,<4", "alembic>=1.14,<2", "pydantic-settings>=2.7,<3",
   "pyjwt[crypto]>=2.10,<3", "cryptography>=44,<47", "redis>=5.2,<7",
-  "httpx>=0.28,<1", "orjson>=3.10,<4", "python-multipart>=0.0.20,<1"
+  "httpx>=0.28,<1", "orjson>=3.10,<4", "python-multipart>=0.0.20,<1",
+  "ldap3>=2.9,<3"
 ]
 
 [project.optional-dependencies]

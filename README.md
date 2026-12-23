@@ -1,6 +1,22 @@
-# Nexyom Access
+# Nexyom Access — Enterprise Single-Application RBAC & Policy Platform
 
-Centralized, multi-application authorization control plane. Keycloak authenticates and issues JWTs; the FastAPI service owns authorization, application isolation, RBAC, scopes, policies, discovery, and audit. The React console can run against the real API or an empty in-memory MSW store for frontend development.
+Enterprise-grade, single-application RBAC and conditional policy management platform. Switch between SaaS (**Keycloak**) and On-Premises (**AD/LDAP/LDAPS, Entra ID, Okta, Google Workspace, OIDC, SAML 2.0**) with a single line in `backend/.env`:
+
+```env
+RBAC=local         # Local / SaaS Keycloak
+# RBAC=on-premises # Enterprise AD/LDAP/LDAPS & federated IdPs
+```
+
+## Key Enterprise Capabilities
+
+- **Single-Application Architecture**: Unified PostgreSQL schema (dynamic per-application `CREATE DATABASE` disabled by default via `ALLOW_DYNAMIC_TENANT_PROVISIONING=false`), singleton configuration & health validation, safe Alembic migrations (`central_0002`, `tenant_0002`).
+- **Identity & Authentication (`RBAC=local | on-premises`)**: Configurable Keycloak, Active Directory / LDAP / LDAPS, Microsoft Entra ID, Okta, Google Workspace, Generic OIDC, and SAML 2.0. Fernet-encrypted credentials, live connection tests, paginated/incremental directory sync, deleted-user reconciliation, and AD-managed read-only security policies.
+- **Hybrid Resource Discovery**: Optional Apache APISIX Admin API connector (routes/services/methods), OpenAPI/Swagger import, manual entry, bulk JSON import, path normalization, deduplication, sync history, and deprecated endpoint reconciliation.
+- **Authorization Discovery**: Scans Keycloak realm roles, client roles, and Authorization Services resources/scopes/permissions/policies (plus connector JSON bundles) into a review queue. Never silently imports unsupported policy conditions or overwrites existing configs.
+- **Dynamic RBAC & Policy Engine**: Zero hardcoded roles/resources/actions/scope types, scope hierarchy with configurable inheritance, user & group scoped role assignments, scope-level permission toggles, unconditional Deny policies, priority ordering, deny-overrides, and tamper-proof trusted attribute isolation.
+- **Enforcement & Audit**: Automatic HTTP method+path resolution, reusable FastAPI `NexyomEnforcementMiddleware`, optional Apache APISIX forward-auth (`/api/v1/gateway/apisix/authorize`), policy-aware O(1) versioned Redis caching, fail-closed security, secret-redacted continuous audit logging, and a live 13-step Setup Workflow (`/setup`).
+
+---
 
 ## Local prerequisites
 

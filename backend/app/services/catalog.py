@@ -7,12 +7,13 @@ from sqlalchemy.orm import Session
 from fastapi import HTTPException
 from pydantic import ValidationError
 from app.api.schemas import ApplicationIntegrationConfig, RecordPatch, RecordRead, RecordWrite
+from app.core.audit import redact_sensitive
 from app.core.config import get_settings
 from app.core.security import Principal, decrypt, encrypt
 from app.models import central as c, tenant as t
 from app.services.cache import cache
 from app.services.identity_brokering import IdentityBroker
-from app.services.tenants import provision_database, tenant_db
+from app.services.tenants import ensure_primary_application, provision_database, resolve_app_id, tenant_db
 
 
 CENTRAL_MODELS = {"applications": c.Application, "identity-providers": c.IdentityProvider, "integrations": c.IntegrationConfig}
@@ -33,9 +34,18 @@ def check_application_connection(app_id: str, central: Session) -> dict:
         base = urlsplit(base_url)
         target_url = urljoin(base_url.rstrip("/") + "/", health_path)
         target = urlsplit(target_url)
-        valid = (base.scheme in {"http", "https"} and bool(base.hostname) and not base.username and not base.password
-                 and not base.fragment and health_path.startswith("/") and not health_path.startswith("//")
-                 and ".." not in health_path.split("/") and target.scheme == base.scheme and target.netloc == base.netloc)
+        valid = (
+            base.scheme in {"http", "https"}
+            and bool(base.hostname)
+            and not base.username
+            and not base.password
+            and not base.fragment
+            and health_path.startswith("/")
+            and not health_path.startswith("//")
+            and ".." not in health_path.split("/")
+            and target.scheme == base.scheme
+            and target.netloc == base.netloc
+        )
     except ValueError:
         valid = False
     if not valid:
@@ -60,8 +70,28 @@ def _application_config(config: dict) -> dict:
 
 
 def serialize(item, app_id: str) -> RecordRead:
-    config = {k: v for k, v in (item.config or {}).items() if "secret" not in k.lower() and "password" not in k.lower()}
-    return RecordRead(id=item.id, name=item.name, description=item.description, status=item.status, type=item.type, detail=item.detail, appId=app_id, updatedAt=item.updated_at, config=config, tags=item.tags or [], owner=config.get("owner"))
+    config = redact_sensitive({k: v for k, v in (item.config or {}).items() if "secret" not in k.lower() and "password" not in k.lower() and "token" not in k.lower()})
+    if isinstance(item, t.Policy):
+        config = {
+            **config,
+            "effect": item.effect,
+            "priority": str(item.priority),
+            "unconditional": "true" if item.unconditional else "false",
+            "allowWithoutRole": "true" if item.allow_without_role else "false",
+        }
+    return RecordRead(
+        id=item.id,
+        name=item.name,
+        description=item.description,
+        status=item.status,
+        type=item.type,
+        detail=item.detail,
+        appId=app_id,
+        updatedAt=item.updated_at,
+        config=config,
+        tags=item.tags or [],
+        owner=config.get("owner"),
+    )
 
 
 def _model(kind: str):
@@ -73,7 +103,7 @@ def _model(kind: str):
 def _safe_config(config: dict) -> tuple[dict, str | None]:
     clean, secret = {}, None
     for key, value in config.items():
-        if key.lower() in {"secret", "clientsecret", "client_secret", "password", "bindpassword"}:
+        if key.lower() in {"secret", "clientsecret", "client_secret", "password", "bindpassword", "apitoken", "api_token"}:
             if value:
                 secret = encrypt(str(value))
         else:
@@ -81,20 +111,44 @@ def _safe_config(config: dict) -> tuple[dict, str | None]:
     return clean, secret
 
 
+def _effective_app_id(app_id: str | None, central: Session) -> str:
+    if app_id and app_id not in {"global", "default", "primary"}:
+        return app_id
+    if get_settings().single_application_mode:
+        return ensure_primary_application(central).id
+    return "global"
+
+
 def list_records(kind: str, app_id: str | None, central: Session, page: int, page_size: int, search: str | None, status: str | None, sort: str) -> tuple[list[RecordRead], int]:
     model = _model(kind)
     if kind == "identity-providers":
         providers = IdentityBroker().list_existing()
-        rows = [RecordRead(id=item["alias"], name=item["name"], description="Managed in Keycloak", status="Active" if item["enabled"] else "Paused", type=item["type"], appId="global", config={"source":"Keycloak", "alias":item["alias"], "brokerCallbackUrl":f"{get_settings().issuer}/broker/{item['alias']}/endpoint"}) for item in providers]
+        rows = [
+            RecordRead(
+                id=item["alias"],
+                name=item["name"],
+                description="Managed in Keycloak",
+                status="Active" if item["enabled"] else "Paused",
+                type=item["type"],
+                appId="global",
+                config={
+                    "source": "Keycloak",
+                    "alias": item["alias"],
+                    "brokerCallbackUrl": f"{get_settings().issuer}/broker/{item['alias']}/endpoint",
+                },
+            )
+            for item in providers
+        ]
         if search:
             rows = [row for row in rows if search.lower() in f"{row.name} {row.id} {row.type}".lower()]
         if status:
             rows = [row for row in rows if row.status == status]
         rows.sort(key=lambda row: row.name.lower())
         return rows[(page - 1) * page_size:page * page_size], len(rows)
+
     if kind in CENTRAL_MODELS:
         stmt = select(model)
-        if kind == "integrations" and app_id and app_id != "global":
+        if kind == "integrations" and app_id and app_id not in {"global", "default", "primary"}:
             stmt = stmt.where(model.application_id == app_id)
         if search:
             stmt = stmt.where(model.name.ilike(f"%{search}%"))
@@ -104,7 +158,9 @@ def list_records(kind: str, app_id: str | None, central: Session, page: int, pag
         total = central.scalar(select(func.count()).select_from(stmt.subquery())) or 0
         rows = central.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).all()
         return [serialize(row, row.id if kind == "applications" else getattr(row, "application_id", "global")) for row in rows], total
-    if not app_id or app_id == "global":
+
+    target_app_id = _effective_app_id(app_id, central)
+    if target_app_id == "global":
         results: list[RecordRead] = []
         for app in central.scalars(select(c.Application).where(c.Application.status.in_(["Active", "Draft"]))).all():
             with tenant_db(app.id, central) as db:
@@ -116,7 +172,8 @@ def list_records(kind: str, app_id: str | None, central: Session, page: int, pag
                 results.extend(serialize(row, app.id) for row in db.scalars(stmt.limit(100)).all())
         results.sort(key=lambda row: row.name.lower() if sort == "name" else row.updatedAt, reverse=sort != "name")
         return results[(page - 1) * page_size:page * page_size], len(results)
-    with tenant_db(app_id, central) as db:
+
+    with tenant_db(target_app_id, central) as db:
         stmt = select(model)
         if search:
             stmt = stmt.where(model.name.ilike(f"%{search}%"))
@@ -125,7 +182,7 @@ def list_records(kind: str, app_id: str | None, central: Session, page: int, pag
         stmt = stmt.order_by(model.name if sort == "name" else model.updated_at.desc())
         total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
         rows = db.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).all()
-        return [serialize(row, app_id) for row in rows], total
+        return [serialize(row, target_app_id) for row in rows], total
 
 
 def _apply(item, data: dict) -> None:
@@ -213,35 +270,87 @@ def _sync_user_role(db: Session, user: t.User, actor: Principal) -> None:
 
 
 def _sync_policy(db: Session, policy: t.Policy) -> None:
-    effect = (policy.config or {}).get("effect", "Deny")
+    cfg = policy.config or {}
+    effect = cfg.get("effect", "Deny")
     if effect not in {"Allow", "Deny"}:
         raise HTTPException(status_code=422, detail="Invalid policy effect")
     policy.effect = effect
-    resource_name = (policy.config or {}).get("mapping")
+
+    try:
+        policy.priority = max(1, min(int(cfg.get("priority", policy.priority or 100)), 10000))
+    except (ValueError, TypeError):
+        policy.priority = 100
+
+    unconditional = str(cfg.get("unconditional", "false")).lower() == "true" or (policy.type == "Unconditional")
+    policy.unconditional = unconditional
+    policy.allow_without_role = str(cfg.get("allowWithoutRole", "false")).lower() == "true"
+
+    resource_name = cfg.get("mapping")
     if resource_name:
         resource = db.scalar(select(t.Resource).where(t.Resource.name == resource_name))
         if not resource:
             raise HTTPException(status_code=422, detail="Policy resource does not exist")
         policy.resource_id = resource.id
+    else:
+        policy.resource_id = None
+
+    action_name = cfg.get("action")
+    if action_name:
+        action = db.scalar(select(t.Action).where(t.Action.name == action_name))
+        policy.action_id = action.id if action else None
+
+    role_name = cfg.get("role")
+    if role_name:
+        role = db.scalar(select(t.Role).where(t.Role.name == role_name))
+        policy.role_id = role.id if role else None
+
+    group_name = cfg.get("group")
+    if group_name:
+        group = db.scalar(select(t.Group).where(t.Group.name == group_name))
+        policy.group_id = group.id if group else None
+
+    scope_val = cfg.get("scopeInstance")
+    if scope_val:
+        inst = db.scalar(select(t.ScopeInstance).where(t.ScopeInstance.value == scope_val))
+        policy.scope_instance_id = inst.id if inst else None
+
+    policy.subject_id = str(cfg.get("subject") or "").strip() or None
+
     db.query(t.PolicyCondition).filter(t.PolicyCondition.policy_id == policy.id).delete()
+    if unconditional:
+        return
     if not policy.detail:
-        raise HTTPException(status_code=422, detail="A policy condition is required")
-    pattern = re.compile(r"^\s*([a-zA-Z][\w.]*)\s*(>=|<=|!=|=|>|<)\s*([a-zA-Z][\w.]*|\d+(?:\.\d+)?|'[^']*'|\"[^\"]*\")\s*$")
-    operators = {"=": "eq", "!=": "ne", ">": "gt", ">=": "gte", "<": "lt", "<=": "lte"}
+        raise HTTPException(status_code=422, detail="A policy condition is required unless policy is unconditional")
+    pattern = re.compile(
+        r"^\s*([a-zA-Z][\w.]*)\s*(>=|<=|!=|=|>|<|in|not_in|contains|starts_with|exists)\s*(.+?)\s*$",
+        flags=re.IGNORECASE,
+    )
+    operators = {
+        "=": "eq",
+        "!=": "ne",
+        ">": "gt",
+        ">=": "gte",
+        "<": "lt",
+        "<=": "lte",
+        "in": "in",
+        "not_in": "not_in",
+        "contains": "contains",
+        "starts_with": "starts_with",
+        "exists": "exists",
+    }
     for expression in re.split(r"\s+AND\s+", policy.detail, flags=re.IGNORECASE):
         match = pattern.fullmatch(expression)
         if not match:
             raise HTTPException(status_code=422, detail=f"Unsupported condition: {expression}")
         attribute, operator, value = match.groups()
-        if not attribute.startswith(("user.", "resource.", "request.")):
+        if not any(attribute.startswith(f"{p}.") for p in ("user", "resource", "request", "client", "time", "trusted")):
             attribute = f"request.{attribute}"
-        db.add(t.PolicyCondition(policy_id=policy.id, attribute=attribute, operator=operators[operator], expected_value=value))
+        db.add(t.PolicyCondition(policy_id=policy.id, attribute=attribute, operator=operators[operator.lower()], expected_value=value.strip()))
 
 
 def create_record(kind: str, body: RecordWrite, central: Session, actor: Principal) -> RecordRead:
     model = _model(kind)
     data = body.model_dump()
-    app_id = body.appId or "global"
     if kind == "applications":
         data["config"] = _application_config(body.config)
         slug = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-")[:90]
@@ -251,15 +360,15 @@ def create_record(kind: str, body: RecordWrite, central: Session, actor: Princip
         try:
             central.flush()
             provision_database(item, central)
-            central.add(c.PlatformAuditLog(actor_subject=actor.subject, action="application:create", target=item.id, result="Changed"))
+            central.add(c.PlatformAuditLog(actor_subject=actor.subject, action="application:create", target=item.id, result="Changed", metadata_json=redact_sensitive({"name": body.name})))
             central.commit()
         except Exception:
             central.rollback()
             raise
         return serialize(item, item.id)
+
     if kind in CENTRAL_MODELS:
-        if kind == "integrations" and app_id == "global":
-            raise HTTPException(status_code=400, detail="Select an application workspace")
+        app_id = resolve_app_id(body.appId, central) if kind == "integrations" else "global"
         item = model()
         broker = None
         representation = None
@@ -292,6 +401,8 @@ def create_record(kind: str, body: RecordWrite, central: Session, actor: Princip
                 broker.delete(item.alias)
             raise
         return serialize(item, app_id)
+
+    app_id = resolve_app_id(body.appId, central) if get_settings().single_application_mode else (body.appId or "global")
     if app_id == "global":
         raise HTTPException(status_code=400, detail="Select an application workspace")
     with tenant_db(app_id, central) as db:
@@ -319,7 +430,7 @@ def create_record(kind: str, body: RecordWrite, central: Session, actor: Princip
                 _sync_group_mapping(db, item)
             if kind == "policies":
                 _sync_policy(db, item)
-            db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:create", target=item.id, result="Changed", source="Admin API"))
+            db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:create", target=item.id, result="Changed", source="Admin API", category="Configuration", metadata_json=redact_sensitive({"name": item.name})))
             cache.invalidate_app(app_id)
             db.commit()
         except IntegrityError as exc:
@@ -333,7 +444,7 @@ def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, cen
     data = body.model_dump(exclude_unset=True)
     if kind in CENTRAL_MODELS:
         item = central.get(model, id)
-        if not item or (kind == "integrations" and app_id not in (None, "global", item.application_id)):
+        if not item or (kind == "integrations" and app_id not in (None, "global", "primary", "default", item.application_id)):
             raise HTTPException(status_code=404, detail="Record not found")
         if kind == "applications" and "config" in data:
             data["config"] = _application_config({**(item.config or {}), **data["config"]})
@@ -349,9 +460,11 @@ def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, cen
         central.add(c.PlatformAuditLog(actor_subject=actor.subject, action=f"{kind}:update", target=id, result="Changed"))
         central.commit()
         return serialize(item, id if kind == "applications" else getattr(item, "application_id", "global"))
-    if not app_id or app_id == "global":
+
+    target_app_id = _effective_app_id(app_id, central)
+    if target_app_id == "global":
         raise HTTPException(status_code=400, detail="Select an application workspace")
-    with tenant_db(app_id, central) as db:
+    with tenant_db(target_app_id, central) as db:
         item = db.get(model, id)
         if not item:
             raise HTTPException(status_code=404, detail="Record not found")
@@ -370,10 +483,10 @@ def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, cen
             _sync_group_mapping(db, item)
         if kind == "policies":
             _sync_policy(db, item)
-        db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:update", target=id, result="Changed", source="Admin API"))
-        cache.invalidate_app(app_id)
+        db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:update", target=id, result="Changed", source="Admin API", category="Configuration", metadata_json=redact_sensitive({"name": item.name})))
+        cache.invalidate_app(target_app_id)
         db.commit()
-        return serialize(item, app_id)
+        return serialize(item, target_app_id)
 
 
 def delete_record(kind: str, id: str, app_id: str | None, central: Session, actor: Principal) -> None:
@@ -390,15 +503,16 @@ def delete_record(kind: str, id: str, app_id: str | None, central: Session, acto
         central.add(c.PlatformAuditLog(actor_subject=actor.subject, action=f"{kind}:delete", target=id, result="Changed"))
         central.commit()
         return
-    if not app_id or app_id == "global":
+    target_app_id = _effective_app_id(app_id, central)
+    if target_app_id == "global":
         raise HTTPException(status_code=400, detail="Select an application workspace")
-    with tenant_db(app_id, central) as db:
+    with tenant_db(target_app_id, central) as db:
         item = db.get(model, id)
         if not item:
             raise HTTPException(status_code=404, detail="Record not found")
         if kind == "roles" and item.type == "System":
             raise HTTPException(status_code=403, detail="System roles cannot be deleted")
         db.delete(item)
-        db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:delete", target=id, result="Changed", source="Admin API"))
-        cache.invalidate_app(app_id)
+        db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:delete", target=id, result="Changed", source="Admin API", category="Configuration"))
+        cache.invalidate_app(target_app_id)
         db.commit()

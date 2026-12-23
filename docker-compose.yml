@@ -29,6 +29,10 @@ services:
   api:
     build: ./backend
     env_file: ./backend/.env
+    environment:
+      RBAC: ${RBAC:-local}
+      SINGLE_APPLICATION_MODE: ${SINGLE_APPLICATION_MODE:-true}
+      ALLOW_DYNAMIC_TENANT_PROVISIONING: ${ALLOW_DYNAMIC_TENANT_PROVISIONING:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

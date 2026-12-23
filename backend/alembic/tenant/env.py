@@ -1,10 +1,15 @@
 from alembic import context
 from sqlalchemy import engine_from_config, pool
+from app.core.config import get_settings
 from app.core.db import TenantBase
 from app.models import tenant
 
 
 config = context.config
+if not config.get_main_option("sqlalchemy.url") or config.get_main_option("sqlalchemy.url") == "sqlite:///:memory:":
+    settings = get_settings()
+    if settings.single_application_mode:
+        config.set_main_option("sqlalchemy.url", settings.central_database_url.replace("%", "%%"))
 target_metadata = TenantBase.metadata
 
 

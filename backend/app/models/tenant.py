@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.db import TenantBase
 from app.models.common import DisplayMixin, IdMixin, TimestampMixin, utcnow
@@ -10,12 +10,19 @@ class User(DisplayMixin, TenantBase):
     subject: Mapped[str] = mapped_column(String(180), unique=True, nullable=False)
     email: Mapped[str | None] = mapped_column(String(320), index=True)
     provider_id: Mapped[str | None] = mapped_column(String(36))
+    external_source: Mapped[str | None] = mapped_column(String(40), index=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_in_source: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class Group(DisplayMixin, TenantBase):
     __tablename__ = "groups"
     __table_args__ = (UniqueConstraint("name", name="uq_group_name"),)
     external_id: Mapped[str | None] = mapped_column(String(180), index=True)
+    external_source: Mapped[str | None] = mapped_column(String(40), index=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_in_source: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class UserGroup(IdMixin, TimestampMixin, TenantBase):
@@ -28,6 +35,9 @@ class UserGroup(IdMixin, TimestampMixin, TenantBase):
 class Role(DisplayMixin, TenantBase):
     __tablename__ = "roles"
     __table_args__ = (UniqueConstraint("name", name="uq_role_name"),)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    external_source: Mapped[str | None] = mapped_column(String(40))
+    external_id: Mapped[str | None] = mapped_column(String(180), index=True)
 
 
 class Resource(DisplayMixin, TenantBase):
@@ -72,12 +82,16 @@ class ScopeType(DisplayMixin, TenantBase):
     __tablename__ = "scope_types"
     __table_args__ = (UniqueConstraint("name", name="uq_scope_type_name"),)
     resolver_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    parent_id: Mapped[str | None] = mapped_column(ForeignKey("scope_types.id", ondelete="SET NULL"))
+    inherit_permissions: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    hierarchy_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
 
 class Scope(DisplayMixin, TenantBase):
     __tablename__ = "scopes"
     __table_args__ = (UniqueConstraint("name", name="uq_scope_name"),)
     scope_type_id: Mapped[str | None] = mapped_column(ForeignKey("scope_types.id", ondelete="RESTRICT"))
+    inherit_permissions: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
 class ScopeInstance(IdMixin, TimestampMixin, TenantBase):
@@ -85,13 +99,24 @@ class ScopeInstance(IdMixin, TimestampMixin, TenantBase):
     __table_args__ = (UniqueConstraint("scope_id", "value", name="uq_scope_instance"),)
     scope_id: Mapped[str] = mapped_column(ForeignKey("scopes.id", ondelete="CASCADE"), nullable=False, index=True)
     value: Mapped[str] = mapped_column(String(180), nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(180))
     parent_id: Mapped[str | None] = mapped_column(ForeignKey("scope_instances.id", ondelete="SET NULL"))
+    inherit_from_parent: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
 class RoleScopeAssignment(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "role_scope_assignments"
     __table_args__ = (UniqueConstraint("user_id", "role_id", "scope_instance_id", name="uq_role_scope_assignment"),)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False)
+    scope_instance_id: Mapped[str] = mapped_column(ForeignKey("scope_instances.id", ondelete="CASCADE"), nullable=False, index=True)
+
+
+class GroupRoleScopeAssignment(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "group_role_scope_assignments"
+    __table_args__ = (UniqueConstraint("group_id", "role_id", "scope_instance_id", name="uq_group_role_scope_assignment"),)
+    group_id: Mapped[str] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), nullable=False, index=True)
     role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False)
     scope_instance_id: Mapped[str] = mapped_column(ForeignKey("scope_instances.id", ondelete="CASCADE"), nullable=False, index=True)
 
@@ -113,9 +138,16 @@ class GroupRoleMapping(IdMixin, TimestampMixin, TenantBase):
 class Policy(DisplayMixin, TenantBase):
     __tablename__ = "policies"
     effect: Mapped[str] = mapped_column(String(10), default="Deny", nullable=False)
-    priority: Mapped[int] = mapped_column(default=100, nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    unconditional: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    allow_without_role: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     resource_id: Mapped[str | None] = mapped_column(ForeignKey("resources.id", ondelete="CASCADE"))
     action_id: Mapped[str | None] = mapped_column(ForeignKey("actions.id", ondelete="CASCADE"))
+    role_id: Mapped[str | None] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"))
+    group_id: Mapped[str | None] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"))
+    scope_id: Mapped[str | None] = mapped_column(ForeignKey("scopes.id", ondelete="SET NULL"))
+    scope_instance_id: Mapped[str | None] = mapped_column(ForeignKey("scope_instances.id", ondelete="SET NULL"))
+    subject_id: Mapped[str | None] = mapped_column(String(180))
 
 
 class PolicyCondition(IdMixin, TimestampMixin, TenantBase):
@@ -133,6 +165,54 @@ class ResourceEndpoint(IdMixin, TimestampMixin, TenantBase):
     path: Mapped[str] = mapped_column(String(500), nullable=False)
     operation: Mapped[str] = mapped_column(String(180), nullable=False)
     resource_action_id: Mapped[str | None] = mapped_column(ForeignKey("resource_actions.id", ondelete="SET NULL"))
+    source: Mapped[str] = mapped_column(String(32), default="manual", nullable=False, index=True)
+    source_ref: Mapped[str | None] = mapped_column(String(240))
+    service_name: Mapped[str | None] = mapped_column(String(180))
+    sync_status: Mapped[str] = mapped_column(String(24), default="Active", nullable=False, index=True)
+    fingerprint: Mapped[str | None] = mapped_column(String(64))
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+
+
+class DiscoverySyncRun(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "discovery_sync_runs"
+    source: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    discovered: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    deprecated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    unchanged_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    actor: Mapped[str] = mapped_column(String(180), default="system", nullable=False)
+    errors: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+
+
+class AuthzDiscoveryRun(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "authz_discovery_runs"
+    connector: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    source_ref: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="PendingReview", nullable=False)
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    new_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    conflict_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    unsupported_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    imported_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    actor: Mapped[str] = mapped_column(String(180), default="system", nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    errors: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+
+
+class AuthzDiscoveryItem(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "authz_discovery_items"
+    run_id: Mapped[str] = mapped_column(ForeignKey("authz_discovery_runs.id", ondelete="CASCADE"), nullable=False, index=True)
+    item_kind: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    external_id: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    name: Mapped[str] = mapped_column(String(240), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="New", nullable=False)
+    review_action: Mapped[str] = mapped_column(String(30), default="Pending", nullable=False)
+    warning: Mapped[str | None] = mapped_column(Text)
 
 
 class DirectoryConnection(DisplayMixin, TenantBase):
@@ -145,7 +225,14 @@ class SyncRun(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "sync_runs"
     connection_id: Mapped[str] = mapped_column(ForeignKey("directory_connections.id", ondelete="CASCADE"), nullable=False)
     status: Mapped[str] = mapped_column(String(30), nullable=False)
-    imported: Mapped[int] = mapped_column(default=0, nullable=False)
+    sync_mode: Mapped[str] = mapped_column(String(24), default="full", nullable=False)
+    imported: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    disabled_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    deleted_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cursor: Mapped[str | None] = mapped_column(String(240))
     errors: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
@@ -158,6 +245,9 @@ class AuditEvent(IdMixin, TenantBase):
     target: Mapped[str] = mapped_column(String(180), nullable=False)
     result: Mapped[str] = mapped_column(String(24), nullable=False)
     source: Mapped[str] = mapped_column(String(180), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), default="General", nullable=False, index=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    ip_address: Mapped[str | None] = mapped_column(String(64))
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
@@ -169,6 +259,11 @@ class AuthorizationDecision(IdMixin, TenantBase):
     resource: Mapped[str] = mapped_column(String(180), nullable=False)
     action: Mapped[str] = mapped_column(String(180), nullable=False)
     scope: Mapped[str | None] = mapped_column(String(180))
+    method: Mapped[str | None] = mapped_column(String(10))
+    path: Mapped[str | None] = mapped_column(String(500))
     decision: Mapped[str] = mapped_column(String(10), nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     policy_id: Mapped[str | None] = mapped_column(String(36))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    cache_hit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enforcement_mode: Mapped[str] = mapped_column(String(24), default="Enforced", nullable=False)
