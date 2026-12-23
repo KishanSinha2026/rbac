@@ -9,6 +9,11 @@ from app.services import catalog
 router = APIRouter(prefix="/records", tags=["Administration"])
 
 
+@router.post("/applications/{app_id}/connection-check")
+def check_application_connection(app_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    return catalog.check_application_connection(app_id, central)
+
+
 @router.get("/{kind}", response_model=list[RecordRead])
 def list_records(kind: str, response: Response, appId: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=100), search: str | None = None, status: str | None = None, sort: str = "updated", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     items, total = catalog.list_records(kind, appId, central, page, page_size, search, status, sort)

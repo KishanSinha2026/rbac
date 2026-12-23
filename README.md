@@ -12,7 +12,7 @@ Centralized, multi-application authorization control plane. Keycloak authenticat
 
 In the selected realm, create a public OIDC client `nexyom-access-ui` with standard authorization-code flow and PKCE S256, and a confidential service client `nexyom-access-admin` with service-account access to Keycloak Admin REST. Attach the built-in `kc-admin-api` client scope as a **Default** scope to `nexyom-access-admin` (alongside `roles`); Keycloak 26.8.2 rejects Admin REST tokens without it. Grant that service account `view-users` and `query-groups` for directory sync, plus `view-identity-providers` and `manage-identity-providers` if admins should connect external providers through the Nexyom UI. Set valid redirect URI `http://localhost:3000/*` (and `http://localhost:5173/*` for Vite), and web origins for those origins. Add an audience mapper so UI tokens contain `nexyom-access-api` in `aud`. Grant the platform operators a realm or API-client role named `nexyom-platform-admin`. Application service tokens need an `application_id` claim equal to their registered application ID; a decision-service token may additionally set `service_account=true` to evaluate another principal. Keep Keycloak's issuer URL stable across browser and API networks.
 
-For an external OIDC provider such as Microsoft Entra ID, enter its tenant-specific issuer URL, client ID, and secret in the Nexyom Identity Providers screen. The backend registers it in Keycloak; it does not duplicate authentication. Add the displayed `https://<keycloak-host>/realms/<realm>/broker/<alias>/endpoint` callback URI to the provider's application registration before testing login. Credentials are stored encrypted and are not returned to the UI.
+For an external provider already configured in Keycloak, the Nexyom Identity Providers screen reads the `nexyom` realm's provider inventory; it does not ask for the provider's client secret again. Configure new broker connections in Keycloak, or use the protected backend registration API when the service account has `manage-identity-providers`. The external provider application must allow Keycloak's `https://<keycloak-host>/realms/<realm>/broker/<alias>/endpoint` callback URI. Map external groups into Keycloak realm groups, then synchronize users/groups into a selected Nexyom application and assign its RBAC roles in Nexyom's Groups screen.
 
 The existing Keycloak container is **not** recreated by Compose. The local Nexyom application uses its dedicated `nexyom` realm; `master` remains for Keycloak server administration. The API reaches Keycloak via `host.docker.internal:8080`, while JWT issuer validation uses `localhost:8080` to match browser-issued tokens. For AWS, set both URLs to the deployed HTTPS Keycloak origin.
 
@@ -26,6 +26,8 @@ docker compose up --build -d
 ```
 
 The console is at `http://localhost:3000`; FastAPI docs are at `http://localhost:8000/docs`. PostgreSQL and Redis are bound to localhost on host ports 5433 and 6380 by default to avoid colliding with other local services. `docker compose` starts only the API, frontend, PostgreSQL, and Redis. The API migrates the central schema at startup; registering an application creates its isolated PostgreSQL database and runs the tenant migration.
+
+Application registration asks for an optional frontend URL and external client reference, an environment, a required backend base URL and framework, an integration method (SDK, middleware, or gateway), and an optional relative health-check path. Production backend URLs must use HTTPS. Nexyom generates the application ID and tenant database; application roles, groups, and permissions remain configurable afterward.
 
 ## Run services separately
 
@@ -67,6 +69,7 @@ All administration routes require the Keycloak platform-admin role. Decision req
 | `POST /api/v1/decisions` | Enforced allow/deny decision with audit |
 | `POST /api/v1/simulate` | Read-only policy simulation |
 | `POST /api/v1/endpoints/import` | OpenAPI/Swagger JSON import |
+| `POST /api/v1/endpoints/bulk-map` | Atomically map 1–100 endpoints in one application to a resource action |
 | `GET/PUT /api/v1/settings` | Platform defaults |
 
 ## Tests
@@ -77,6 +80,8 @@ pytest tests/test_decisions.py tests/test_contract.py -q
 ```
 
 The focused tests use SQLite for the tenant model and evaluator, plus FastAPI TestClient for route protection. They do not replace PostgreSQL, Redis, or a live Keycloak integration test.
+
+API Discovery defaults to mappable endpoints. Paths under `/auth/` or `/authentication/` are visible under the Excluded filter but cannot be mapped through single or bulk operations; health endpoints remain independent unless the application explicitly models them.
 
 ## AWS deployment notes
 

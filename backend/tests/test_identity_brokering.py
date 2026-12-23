@@ -30,6 +30,24 @@ def test_private_or_insecure_issuer_is_rejected(url):
     assert exc.value.status_code == 422
 
 
+def test_existing_keycloak_provider_is_listed_without_credentials(monkeypatch):
+    broker = IdentityBroker()
+    monkeypatch.setattr(broker, "_request", lambda *args, **kwargs: [{"alias":"oidc", "displayName":"Workforce Entra", "providerId":"oidc", "enabled":True, "config":{"clientSecret":"must-not-leak"}}])
+    inventory = broker.list_existing()
+    assert inventory == [{"alias":"oidc", "name":"Workforce Entra", "type":"oidc", "enabled":True}]
+    assert "must-not-leak" not in str(inventory)
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    CentralBase.metadata.create_all(engine)
+    monkeypatch.setattr(catalog, "IdentityBroker", lambda: broker)
+    with Session(engine) as db:
+        items, total = catalog.list_records("identity-providers", None, db, 1, 100, None, None, "updated")
+    assert total == 1
+    assert items[0].id == "oidc"
+    assert items[0].config["source"] == "Keycloak"
+    assert items[0].updatedAt is None
+
+
 def test_provider_is_committed_only_after_keycloak_accepts_it(monkeypatch):
     engine = create_engine("sqlite+pysqlite:///:memory:")
     CentralBase.metadata.create_all(engine)

@@ -1,0 +1,81 @@
+from contextlib import contextmanager
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+from app.api import discovery
+from app.core.db import TenantBase, get_central_db
+from app.core.security import Principal, require_admin
+from app.main import app
+from app.models.tenant import Action, AuditEvent, Resource, ResourceAction, ResourceEndpoint
+
+
+def test_authentication_paths_are_excluded_without_excluding_business_routes():
+    assert discovery.is_authentication_endpoint("/api/auth/login")
+    assert discovery.is_authentication_endpoint("/api/auth/me")
+    assert discovery.is_authentication_endpoint("/api/auth/signup")
+    assert not discovery.is_authentication_endpoint("/api/health")
+    assert not discovery.is_authentication_endpoint("/api/managers")
+
+
+def test_bulk_mapping_is_atomic_and_application_scoped(monkeypatch):
+    engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(engine)
+    db = Session(engine, expire_on_commit=False)
+    resource = Resource(name="Orders", description="Order data", status="Active", type="API resource")
+    action = Action(name="read", description="Read", status="Active", type="Action")
+    db.add_all([resource, action])
+    db.flush()
+    link = ResourceAction(resource_id=resource.id, action_id=action.id)
+    db.add(link)
+    db.flush()
+    first = ResourceEndpoint(method="GET", path="/orders", operation="List orders")
+    second = ResourceEndpoint(method="GET", path="/orders/{id}", operation="Get order")
+    third = ResourceEndpoint(method="GET", path="/orders/search", operation="Search orders")
+    auth = ResourceEndpoint(method="POST", path="/api/auth/login", operation="Login", resource_action_id=link.id)
+    db.add_all([first, second, third, auth])
+    db.commit()
+    invalidations: list[str] = []
+
+    @contextmanager
+    def scoped_db(app_id, central):
+        assert app_id == "app-a"
+        yield db
+
+    monkeypatch.setattr(discovery, "tenant_db", scoped_db)
+    monkeypatch.setattr(discovery.cache, "invalidate_app", invalidations.append)
+    actor = Principal(subject="admin", email=None, client_id=None, platform_admin=True, claims={})
+    app.dependency_overrides[require_admin] = lambda: actor
+    app.dependency_overrides[get_central_db] = lambda: db
+    try:
+        client = TestClient(app)
+        response = client.post("/api/v1/endpoints/bulk-map", json={"appId":"app-a", "ids":[first.id, second.id], "resource":"Orders", "action":"read"})
+        assert response.status_code == 200, response.text
+        assert response.json()["mapped"] == 2
+        assert db.get(ResourceEndpoint, first.id).resource_action_id == link.id
+        assert db.get(ResourceEndpoint, second.id).resource_action_id == link.id
+        assert invalidations == ["app-a"]
+        assert db.scalar(select(AuditEvent).where(AuditEvent.action == "endpoint:bulk-map")) is not None
+
+        listed = client.get("/api/v1/endpoints", params={"appId":"app-a"})
+        assert listed.status_code == 200
+        login = next(item for item in listed.json() if item["id"] == auth.id)
+        assert login["status"] == "Excluded"
+        assert not login["resource"] and not login["action"]
+
+        missing = client.post("/api/v1/endpoints/bulk-map", json={"appId":"app-a", "ids":[third.id, "other-app-endpoint"], "resource":"Orders", "action":"read"})
+        assert missing.status_code == 404
+        assert db.get(ResourceEndpoint, third.id).resource_action_id is None
+        assert invalidations == ["app-a"]
+
+        excluded = client.post("/api/v1/endpoints/bulk-map", json={"appId":"app-a", "ids":[third.id, auth.id], "resource":"Orders", "action":"read"})
+        assert excluded.status_code == 422
+        assert db.get(ResourceEndpoint, third.id).resource_action_id is None
+        assert client.patch(f"/api/v1/endpoints/{auth.id}", params={"appId":"app-a"}, json={"resource":"Orders", "action":"read"}).status_code == 422
+
+        duplicates = client.post("/api/v1/endpoints/bulk-map", json={"appId":"app-a", "ids":[third.id, third.id], "resource":"Orders", "action":"read"})
+        assert duplicates.status_code == 422
+        assert db.get(ResourceEndpoint, third.id).resource_action_id is None
+    finally:
+        app.dependency_overrides.clear()
+        db.close()

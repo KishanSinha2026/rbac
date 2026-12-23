@@ -7,6 +7,7 @@ const endpoints = structuredClone(initialEndpoints)
 const events = structuredClone(initialEvents)
 const validKinds = Object.keys(records) as EntityKind[]
 const wait = () => delay(180)
+const isAuthenticationEndpoint = (path:string) => /\/(?:auth|authentication)(?:\/|$)/i.test(path)
 
 export const handlers = [
   http.get('/api/records/:kind', async ({ params, request }) => {
@@ -44,12 +45,14 @@ export const handlers = [
     records[kind].splice(index, 1)
     return HttpResponse.json({ success:true })
   }),
-  http.get('/api/endpoints', async () => { await wait(); return HttpResponse.json(endpoints) }),
+  http.get('/api/endpoints', async ({ request }) => { await wait(); const appId=new URL(request.url).searchParams.get('appId'); return HttpResponse.json(endpoints.filter(item=>!appId||item.appId===appId).map(item=>isAuthenticationEndpoint(item.path)?{...item,resource:'',action:'',status:'Excluded',exclusionReason:'Authentication endpoints are not mapped to RBAC permissions'}:item)) }),
   http.post('/api/endpoints', async ({ request }) => {
     await wait()
     const body = await request.json() as Partial<Endpoint>
+    if (!body.appId || body.appId === 'global') return HttpResponse.json({ message:'Select an application workspace' }, { status:400 })
     if (!body.path?.startsWith('/')) return HttpResponse.json({ message:'Path must start with /' }, { status:400 })
-    const endpoint: Endpoint = { id:crypto.randomUUID(), method:body.method || 'GET', path:body.path, operation:body.operation || 'Untitled operation', resource:body.resource || '', action:body.action || '', status:body.resource && body.action ? 'Mapped' : 'Unmapped' }
+    const excluded=isAuthenticationEndpoint(body.path)
+    const endpoint: Endpoint = { id:crypto.randomUUID(), appId:body.appId, method:body.method || 'GET', path:body.path, operation:body.operation || 'Untitled operation', resource:excluded?'':body.resource || '', action:excluded?'':body.action || '', status:excluded?'Excluded':body.resource && body.action ? 'Mapped' : 'Unmapped' }
     endpoints.push(endpoint)
     return HttpResponse.json(endpoint, { status:201 })
   }),
@@ -57,9 +60,24 @@ export const handlers = [
     await wait()
     const endpoint = endpoints.find(item => item.id === params.id)
     if (!endpoint) return HttpResponse.json({ message:'Endpoint not found' }, { status:404 })
+    if (isAuthenticationEndpoint(endpoint.path)) return HttpResponse.json({message:'Authentication endpoints cannot be mapped to RBAC permissions'}, {status:422})
+    const appId=new URL(request.url).searchParams.get('appId')
+    if (appId && endpoint.appId !== appId) return HttpResponse.json({ message:'Endpoint not found in this application' }, { status:404 })
     Object.assign(endpoint, await request.json())
     endpoint.status = endpoint.resource && endpoint.action ? 'Mapped' : 'Unmapped'
     return HttpResponse.json(endpoint)
+  }),
+  http.post('/api/endpoints/bulk-map', async ({ request }) => {
+    await wait()
+    const body=await request.json() as {appId:string;ids:string[];resource:string;action:string}
+    if (!body.appId || !body.ids?.length || body.ids.length>100 || new Set(body.ids).size!==body.ids.length) return HttpResponse.json({message:'Select 1–100 unique endpoints'}, {status:422})
+    const selected=body.ids.map(id=>endpoints.find(item=>item.id===id&&item.appId===body.appId))
+    if (selected.some(item=>!item)) return HttpResponse.json({message:'One or more endpoints do not belong to this application'}, {status:404})
+    if (selected.some(item=>isAuthenticationEndpoint(item!.path))) return HttpResponse.json({message:'Remove authentication endpoints from the bulk selection'}, {status:422})
+    const resource=records.resources.find(item=>item.appId===body.appId&&item.name===body.resource)
+    if (!resource?.tags?.includes(body.action)) return HttpResponse.json({message:'Action is not available on this resource'}, {status:422})
+    for (const endpoint of selected) { endpoint!.resource=body.resource;endpoint!.action=body.action;endpoint!.status='Mapped' }
+    return HttpResponse.json({mapped:selected.length,ids:body.ids,resource:body.resource,action:body.action})
   }),
   http.get('/api/audit', async () => { await wait(); return HttpResponse.json(events) }),
   http.get('/api/metrics', async () => {

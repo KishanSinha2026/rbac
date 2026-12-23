@@ -1,9 +1,13 @@
 import re
+from urllib.parse import urljoin, urlsplit
+import httpx
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from fastapi import HTTPException
-from app.api.schemas import RecordPatch, RecordRead, RecordWrite
+from pydantic import ValidationError
+from app.api.schemas import ApplicationIntegrationConfig, RecordPatch, RecordRead, RecordWrite
+from app.core.config import get_settings
 from app.core.security import Principal, decrypt, encrypt
 from app.models import central as c, tenant as t
 from app.services.cache import cache
@@ -14,6 +18,45 @@ from app.services.tenants import provision_database, tenant_db
 CENTRAL_MODELS = {"applications": c.Application, "identity-providers": c.IdentityProvider, "integrations": c.IntegrationConfig}
 TENANT_MODELS = {"users": t.User, "groups": t.Group, "roles": t.Role, "permissions": t.Permission, "resources": t.Resource, "scopes": t.Scope, "policies": t.Policy}
 ALL_KINDS = set(CENTRAL_MODELS) | set(TENANT_MODELS)
+
+
+def check_application_connection(app_id: str, central: Session) -> dict:
+    app = central.get(c.Application, app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="Application not found")
+    config = app.config or {}
+    base_url = config.get("backendBaseUrl") or ""
+    health_path = config.get("healthCheckEndpoint") or ""
+    if not base_url or not health_path:
+        return {"success": False, "message": "Configure a backend URL and health-check path first", "statusCode": None}
+    try:
+        base = urlsplit(base_url)
+        target_url = urljoin(base_url.rstrip("/") + "/", health_path)
+        target = urlsplit(target_url)
+        valid = (base.scheme in {"http", "https"} and bool(base.hostname) and not base.username and not base.password
+                 and not base.fragment and health_path.startswith("/") and not health_path.startswith("//")
+                 and ".." not in health_path.split("/") and target.scheme == base.scheme and target.netloc == base.netloc)
+    except ValueError:
+        valid = False
+    if not valid:
+        return {"success": False, "message": "Saved backend URL or health-check path is invalid", "statusCode": None}
+    try:
+        with httpx.Client(timeout=3.0, follow_redirects=False, trust_env=False) as client:
+            with client.stream("GET", target_url) as response:
+                status_code = response.status_code
+    except (httpx.RequestError, httpx.InvalidURL):
+        return {"success": False, "message": "Cannot reach the saved backend health endpoint from the RBAC server", "statusCode": None}
+    if 200 <= status_code < 300:
+        return {"success": True, "message": "Connection successful", "statusCode": status_code}
+    return {"success": False, "message": f"Health endpoint returned HTTP {status_code}", "statusCode": status_code}
+
+
+def _application_config(config: dict) -> dict:
+    try:
+        return ApplicationIntegrationConfig.model_validate(config).model_dump()
+    except ValidationError as exc:
+        messages = [f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()]
+        raise HTTPException(status_code=422, detail="; ".join(messages)) from exc
 
 
 def serialize(item, app_id: str) -> RecordRead:
@@ -40,6 +83,15 @@ def _safe_config(config: dict) -> tuple[dict, str | None]:
 
 def list_records(kind: str, app_id: str | None, central: Session, page: int, page_size: int, search: str | None, status: str | None, sort: str) -> tuple[list[RecordRead], int]:
     model = _model(kind)
+    if kind == "identity-providers":
+        providers = IdentityBroker().list_existing()
+        rows = [RecordRead(id=item["alias"], name=item["name"], description="Managed in Keycloak", status="Active" if item["enabled"] else "Paused", type=item["type"], appId="global", config={"source":"Keycloak", "alias":item["alias"], "brokerCallbackUrl":f"{get_settings().issuer}/broker/{item['alias']}/endpoint"}) for item in providers]
+        if search:
+            rows = [row for row in rows if search.lower() in f"{row.name} {row.id} {row.type}".lower()]
+        if status:
+            rows = [row for row in rows if row.status == status]
+        rows.sort(key=lambda row: row.name.lower())
+        return rows[(page - 1) * page_size:page * page_size], len(rows)
     if kind in CENTRAL_MODELS:
         stmt = select(model)
         if kind == "integrations" and app_id and app_id != "global":
@@ -191,6 +243,7 @@ def create_record(kind: str, body: RecordWrite, central: Session, actor: Princip
     data = body.model_dump()
     app_id = body.appId or "global"
     if kind == "applications":
+        data["config"] = _application_config(body.config)
         slug = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-")[:90]
         item = c.Application(slug=slug, owner_subject=actor.subject)
         _apply(item, data)
@@ -282,6 +335,8 @@ def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, cen
         item = central.get(model, id)
         if not item or (kind == "integrations" and app_id not in (None, "global", item.application_id)):
             raise HTTPException(status_code=404, detail="Record not found")
+        if kind == "applications" and "config" in data:
+            data["config"] = _application_config({**(item.config or {}), **data["config"]})
         if kind == "identity-providers":
             config = {**(item.config or {}), **(body.config or {})}
             secret = str((body.config or {}).get("clientSecret") or (decrypt(item.encrypted_secret) if item.encrypted_secret else ""))

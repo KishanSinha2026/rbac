@@ -1,0 +1,134 @@
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from app.api.operations import PlatformResetRequest
+from app.main import app
+from app.api import operations
+from app.core.config import get_settings
+from app.core.security import Principal, require_admin
+from app.models.central import Application, ApplicationDatabase
+from app.services import platform_reset
+
+
+APP_ID = "12345678-1234-1234-1234-123456789abc"
+DB_NAME = "nexyom_app_12345678123412341234123456789abc"
+
+
+class FakeCentral:
+    def __init__(self, database_name=DB_NAME):
+        self.applications = [SimpleNamespace(id=APP_ID)]
+        self.databases = [SimpleNamespace(application_id=APP_ID, database_name=database_name)]
+        self.executed = []
+        self.committed = False
+        self.rolled_back = False
+
+    def execute(self, statement):
+        self.executed.append(str(statement))
+
+    def scalars(self, statement):
+        entity = statement.column_descriptions[0]["entity"]
+        rows = self.applications if entity is Application else self.databases if entity is ApplicationDatabase else []
+        return SimpleNamespace(all=lambda: rows)
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        self.rolled_back = True
+
+
+class FakeAdminEngine:
+    def __init__(self):
+        self.statements = []
+        self.disposed = False
+
+    def connect(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def execute(self, statement):
+        self.statements.append(str(statement))
+
+    def dispose(self):
+        self.disposed = True
+
+
+def test_platform_reset_requires_authentication():
+    assert TestClient(app).post("/api/v1/platform/reset", json={"confirmation": "FORMAT ALL DATA"}).status_code == 401
+
+
+def test_platform_reset_rejects_database_only_admin():
+    app.dependency_overrides[require_admin] = lambda: Principal(subject="admin", email=None, client_id=None, platform_admin=True, claims={})
+    try:
+        response = TestClient(app).post("/api/v1/platform/reset", json={"confirmation": "FORMAT ALL DATA"})
+    finally:
+        app.dependency_overrides.pop(require_admin, None)
+    assert response.status_code == 403
+
+
+def test_platform_reset_accepts_keycloak_bootstrap_admin_without_running_database_reset(monkeypatch):
+    role = get_settings().bootstrap_admin_role
+    actor = Principal(subject="admin", email=None, client_id=None, platform_admin=True, claims={"realm_access": {"roles": [role]}})
+    app.dependency_overrides[require_admin] = lambda: actor
+    monkeypatch.setattr(operations, "reset_platform_data", lambda central, subject: {"applicationsRemoved": 1, "tenantDatabasesRemoved": 1, "actor": subject})
+    try:
+        response = TestClient(app).post("/api/v1/platform/reset", json={"confirmation": "FORMAT ALL DATA"})
+    finally:
+        app.dependency_overrides.pop(require_admin, None)
+    assert response.status_code == 200
+    assert response.json()["actor"] == "admin"
+
+
+def test_platform_reset_requires_exact_confirmation_phrase():
+    with pytest.raises(ValidationError):
+        PlatformResetRequest(confirmation="format all data")
+
+
+def test_platform_reset_drops_registered_database_then_clears_central_tables(monkeypatch):
+    central = FakeCentral()
+    engine = FakeAdminEngine()
+    invalidated = []
+    monkeypatch.setattr(platform_reset.cache, "invalidate_app", invalidated.append)
+    monkeypatch.setattr(platform_reset, "create_engine", lambda *args, **kwargs: engine)
+
+    result = platform_reset.reset_platform_data(central, "admin-subject")
+
+    assert result == {"applicationsRemoved": 1, "tenantDatabasesRemoved": 1}
+    assert invalidated == [APP_ID]
+    assert engine.statements == [f'DROP DATABASE IF EXISTS "{DB_NAME}" WITH (FORCE)']
+    assert engine.disposed and central.committed and not central.rolled_back
+    assert central.executed[0].startswith("LOCK TABLE ")
+    assert len([statement for statement in central.executed if statement.startswith("DELETE FROM ")]) == len(platform_reset.CentralBase.metadata.tables)
+
+
+def test_platform_reset_rejects_unexpected_database_name_before_drop(monkeypatch):
+    central = FakeCentral(database_name="postgres")
+    monkeypatch.setattr(platform_reset, "create_engine", lambda *args, **kwargs: pytest.fail("must not connect to database"))
+
+    with pytest.raises(HTTPException) as error:
+        platform_reset.reset_platform_data(central, "admin-subject")
+
+    assert error.value.status_code == 409
+    assert central.rolled_back and not central.committed
+    assert not any(statement.startswith("DELETE FROM ") for statement in central.executed)
+
+
+def test_platform_reset_stops_before_drop_if_cache_unavailable(monkeypatch):
+    central = FakeCentral()
+    monkeypatch.setattr(platform_reset.cache, "invalidate_app", lambda app_id: (_ for _ in ()).throw(RuntimeError("Redis down")))
+    monkeypatch.setattr(platform_reset, "create_engine", lambda *args, **kwargs: pytest.fail("must not connect to database"))
+
+    with pytest.raises(HTTPException) as error:
+        platform_reset.reset_platform_data(central, "admin-subject")
+
+    assert error.value.status_code == 503
+    assert central.rolled_back and not central.committed

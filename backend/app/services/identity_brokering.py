@@ -92,7 +92,7 @@ class IdentityBroker:
         callback = f"{self.settings.issuer}/broker/{alias}/endpoint"
         return representation, issuer, callback
 
-    def _request(self, method: str, path: str, payload: dict | None = None, allow_missing: bool = False) -> dict | None:
+    def _request(self, method: str, path: str, payload: dict | None = None, allow_missing: bool = False) -> dict | list | None:
         url = f"{self.settings.keycloak_url.rstrip('/')}/admin/realms/{self.settings.keycloak_realm}/identity-provider/instances{path}"
         token = self.admin._token()
         try:
@@ -102,7 +102,8 @@ class IdentityBroker:
         if response.status_code == 404 and allow_missing:
             return None
         if response.status_code == 403:
-            raise HTTPException(status_code=403, detail="Grant nexyom-access-admin the view-identity-providers and manage-identity-providers roles in Keycloak")
+            needed = "view-identity-providers" if method == "GET" else "manage-identity-providers"
+            raise HTTPException(status_code=403, detail=f"Grant nexyom-access-admin the Keycloak {needed} role in this realm")
         if response.status_code == 401:
             raise HTTPException(status_code=503, detail="Keycloak rejected the identity-broker service token")
         if response.status_code == 409:
@@ -110,6 +111,12 @@ class IdentityBroker:
         if response.status_code < 200 or response.status_code >= 300:
             raise HTTPException(status_code=502, detail=f"Keycloak identity provider operation failed ({response.status_code})")
         return response.json() if response.content else None
+
+    def list_existing(self) -> list[dict]:
+        result = self._request("GET", "")
+        if not isinstance(result, list):
+            raise HTTPException(status_code=502, detail="Keycloak returned an invalid provider list")
+        return [{"alias": item.get("alias", ""), "name": item.get("displayName") or item.get("alias", ""), "type": item.get("providerId", ""), "enabled": bool(item.get("enabled", False))} for item in result if item.get("alias")]
 
     def create(self, representation: dict) -> None:
         self._request("POST", "", representation)
