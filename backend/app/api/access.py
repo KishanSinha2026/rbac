@@ -38,12 +38,13 @@ class EndpointSimulationRequest(BaseModel):
 def decide(body: DecisionRequest, request: Request, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     started = time.monotonic()
     app_id = resolve_app_id(body.appId, central)
-    require_tenant_access(body.appId, actor)
+    require_tenant_access(app_id, actor)
     if not actor.platform_admin and actor.subject != body.principal and actor.claims.get("service_account") is not True:
         raise HTTPException(status_code=403, detail="Cannot evaluate another principal")
 
     try:
-        key = cache.key(app_id, body.principal, body.resource, body.action, body.scope)
+        verified_issuer = actor.claims.get("iss") or None
+        key = cache.key(app_id, body.principal, body.resource, body.action, body.scope, extra=verified_issuer or "")
         cached = cache.get(key, app_id=app_id) if not body.context else None
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="Authorization unavailable") from exc
@@ -56,10 +57,12 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
         if cached:
             result = DecisionResponse.model_validate(cached)
         else:
-            result, matched_policy_id = evaluate(db, body, return_policy_id=True)
+            result, matched_policy_id = evaluate(db, body, return_policy_id=True, verified_issuer=verified_issuer)
         duration_ms = int((time.monotonic() - started) * 1000)
         db.add(AuthorizationDecision(
+            actor=actor.subject,
             subject=body.principal,
+            tenant_key=actor.tenant_id,
             resource=body.resource,
             action=body.action,
             scope=body.scope,
@@ -71,7 +74,10 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
             enforcement_mode=enf_mode,
         ))
         db.add(AuditEvent(
-            actor=body.principal,
+            actor=actor.subject,
+            subject=body.principal,
+            tenant_key=actor.tenant_id,
+            policy_id=matched_policy_id,
             action=f"{body.resource}:{body.action}",
             target=body.scope,
             result="Allowed" if result.decision == "ALLOW" else "Denied",
@@ -116,11 +122,54 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
             return result
 
         dec_req = DecisionRequest(appId=app_id, principal=principal_id, resource=resource.name, action=action.name, scope=body.scope, context=body.context)
-        result, policy_id = evaluate(db, dec_req, return_policy_id=True)
+        verified_issuer = actor.claims.get("iss")
+        try:
+            ep_key = cache.key(app_id, principal_id, resource.name, action.name, body.scope, extra=verified_issuer or "")
+            ep_cached = cache.get(ep_key, app_id=app_id) if not body.context else None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail="Authorization unavailable") from exc
+        if ep_cached:
+            result = DecisionResponse.model_validate(ep_cached)
+            policy_id = None
+        else:
+            result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer)
         duration_ms = int((time.monotonic() - started) * 1000)
-        db.add(AuthorizationDecision(subject=principal_id, resource=resource.name, action=action.name, scope=body.scope, method=body.method.upper(), path=body.path, decision=result.decision, reason=result.reason, policy_id=policy_id, duration_ms=duration_ms, enforcement_mode=app.enforcement_mode))
-        db.add(AuditEvent(actor=principal_id, action=f"{resource.name}:{action.name}", target=f"{body.method.upper()} {body.path}", result="Allowed" if result.decision == "ALLOW" else "Denied", source="Endpoint Enforcement", category="Authorization", duration_ms=duration_ms, ip_address=request.client.host if request.client else None))
+        db.add(AuthorizationDecision(
+            actor=actor.subject,
+            subject=principal_id,
+            tenant_key=actor.tenant_id,
+            resource=resource.name,
+            action=action.name,
+            scope=body.scope,
+            method=body.method.upper(),
+            path=body.path,
+            decision=result.decision,
+            reason=result.reason,
+            policy_id=policy_id,
+            duration_ms=duration_ms,
+            cache_hit=bool(ep_cached),
+            enforcement_mode=app.enforcement_mode,
+        ))
+        db.add(AuditEvent(
+            actor=actor.subject,
+            subject=principal_id,
+            tenant_key=actor.tenant_id,
+            policy_id=policy_id,
+            action=f"{resource.name}:{action.name}",
+            target=f"{body.method.upper()} {body.path}",
+            result="Allowed" if result.decision == "ALLOW" else "Denied",
+            source="Endpoint Enforcement",
+            category="Authorization",
+            duration_ms=duration_ms,
+            ip_address=request.client.host if request.client else None,
+            metadata_json=redact_sensitive({"matchedPolicy": result.matchedPolicy, "cacheHit": bool(ep_cached)}),
+        ))
         db.commit()
+        if not ep_cached and not body.context:
+            try:
+                cache.set(ep_key, result.model_dump())
+            except RuntimeError as exc:
+                raise HTTPException(status_code=503, detail="Authorization unavailable") from exc
         return result
 
 
@@ -141,7 +190,7 @@ def apisix_forward_auth(request: Request, central: Session = Depends(get_central
                 return {"decision": "DENY", "mode": "Shadow", "reason": "Unmapped endpoint (shadow allow)"}
             raise HTTPException(status_code=403, detail=f"Endpoint {orig_method} {orig_path} is not mapped")
         dec_req = DecisionRequest(appId=app.id, principal=actor.subject, resource=resource.name, action=action.name, scope=scope)
-        result, policy_id = evaluate(db, dec_req, return_policy_id=True)
+        result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=actor.claims.get("iss"))
         db.add(AuthorizationDecision(subject=actor.subject, resource=resource.name, action=action.name, scope=scope, method=orig_method.upper(), path=orig_path, decision=result.decision, reason=result.reason, policy_id=policy_id, enforcement_mode=app.enforcement_mode))
         db.commit()
         if result.decision != "ALLOW" and app.enforcement_mode == "Enforced":

@@ -6,11 +6,15 @@ from app.api import (
     access_import,
     apisix_discovery,
     application,
+    application_integration,
     authz_discovery,
     catalog,
     directory,
     discovery,
+    external_connections,
+    external_grants,
     governance,
+    governance_flows,
     identity,
     operations,
     provisioning,
@@ -40,6 +44,7 @@ app.add_middleware(
 
 for router in (
     application.router,
+    application_integration.router,
     identity.router,
     provisioning.router,
     apisix_discovery.router,
@@ -52,6 +57,9 @@ for router in (
     discovery.router,
     governance.router,
     operations.router,
+    external_connections.router,
+    external_grants.router,
+    governance_flows.router,
 ):
     app.include_router(router, prefix="/api/v1")
 

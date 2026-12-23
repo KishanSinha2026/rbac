@@ -124,7 +124,7 @@ export function ApplicationCredentialsPanel() {
         <div className="flex items-center justify-between">
           <div>
             <h2 className="flex items-center gap-2 text-sm font-bold"><Lock size={16} className="text-blue-600" />Application Credentials &amp; Vault Access</h2>
-            <p className="mt-1 text-xs muted">Fernet-encrypted credentials used when Nexyom connects to your application backend or HashiCorp Vault KV v2.</p>
+            <p className="mt-1 text-xs muted">Backend-to-backend credentials used when Nexyom connects to your application or Vault. User sign-in is configured in the Authentication tab.</p>
           </div>
           <Badge tone={authMethod === 'None' ? 'neutral' : 'success'}>{authMethod}</Badge>
         </div>
@@ -222,7 +222,7 @@ export function ApplicationCredentialsPanel() {
 
       <section className="surface space-y-4 rounded-lg p-6">
         <div className="flex items-center gap-2 text-sm font-bold"><KeyRound size={16} className="text-blue-600" />Application Access Secret Key</div>
-        <p className="text-xs muted">Issue a unique secret key for your application to authenticate inbound calls to Nexyom Access. Only the SHA-256 hash is stored — the plaintext key is displayed once upon generation.</p>
+        <p className="text-xs muted">Issue a unique application service secret. Only its SHA-256 hash is stored and the plaintext is displayed once. RBAC decision calls still require a verified Keycloak bearer token; this key is not a user password or JWT substitute.</p>
         <div className="rounded-md border border-slate-200 p-4 text-xs dark:border-slate-700">
           {saved?.hasAccessKey ? (
             <div className="space-y-1">

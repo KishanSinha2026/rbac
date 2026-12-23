@@ -19,6 +19,7 @@ class Principal:
     client_id: str | None
     platform_admin: bool
     claims: dict
+    tenant_id: str | None = None
 
 
 @lru_cache(maxsize=16)
@@ -44,6 +45,31 @@ def _trusted_oidc_sources() -> list[tuple[str, str, str]]:
         sources.append((settings.oidc_issuer_url.rstrip("/"), settings.oidc_jwks_uri, settings.oidc_client_id))
     if settings.google_client_id and settings.google_issuer_url:
         sources.append((settings.google_issuer_url.rstrip("/"), "https://www.googleapis.com/oauth2/v3/certs", settings.google_client_id))
+
+    # Include dynamically registered active OIDC IdentityProviders from the central DB.
+    try:
+        from sqlalchemy import select
+        from app.core.db import CentralSession
+        from app.models.central import IdentityProvider
+
+        with CentralSession() as db:
+            rows = db.scalars(
+                select(IdentityProvider).where(
+                    IdentityProvider.protocol == "OIDC",
+                    IdentityProvider.status == "Active",
+                )
+            ).all()
+            for row in rows:
+                cfg = row.config or {}
+                issuer = str(cfg.get("issuerUrl") or cfg.get("url") or "").strip().rstrip("/")
+                jwks_uri = str(cfg.get("jwksUri") or "").strip()
+                client_id = str(cfg.get("clientId") or "").strip()
+                if issuer and jwks_uri and client_id:
+                    entry = (issuer, jwks_uri, client_id)
+                    if entry not in sources:
+                        sources.append(entry)
+    except Exception:
+        pass
     return sources
 
 
@@ -87,12 +113,19 @@ def decode_token(token: str) -> Principal:
         or settings.bootstrap_admin_role in client_roles
         or settings.bootstrap_admin_role in generic_roles
     )
+    tenant_id = (
+        claims.get("tenant_id")
+        or claims.get("org_id")
+        or claims.get("tid")
+        or claims.get("organization")
+    )
     return Principal(
         subject=claims["sub"],
         email=claims.get("email"),
         client_id=claims.get("azp") or claims.get("client_id"),
         platform_admin=is_admin,
         claims=claims,
+        tenant_id=str(tenant_id) if tenant_id else None,
     )
 
 

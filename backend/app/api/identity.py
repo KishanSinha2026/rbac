@@ -10,7 +10,7 @@ from app.core.config import get_settings
 from app.core.db import get_central_db
 from app.core.security import Principal, decrypt, encrypt, require_admin
 from app.models.central import AuthSecurityPolicy, IdentityProvider, PlatformAuditLog
-from app.services.identity_brokering import LDAP_TYPES, OIDC_TYPES, SAML_TYPES, test_oidc_provider, test_saml_provider
+from app.services.identity_brokering import IdentityBroker, LDAP_TYPES, OIDC_TYPES, SAML_TYPES, test_oidc_provider, test_saml_provider
 from app.services.keycloak import KeycloakAdminClient
 from app.services.ldap_connector import LDAPConnector
 
@@ -254,6 +254,39 @@ def test_provider(provider_id: str, central: Session = Depends(get_central_db), 
     return {**result, "testedAt": row.last_tested_at}
 
 
+@router.post("/providers/{provider_id}/broker")
+def broker_provider_to_keycloak(provider_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    """Provision or update an OIDC or SAML 2.0 identity provider as a broker inside Keycloak (SAML-to-OIDC)."""
+    row = central.get(IdentityProvider, provider_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Identity provider not found")
+    cfg = row.config or {}
+    broker = IdentityBroker()
+    if row.protocol == "SAML" or row.type in SAML_TYPES:
+        representation, ref, callback = broker.prepare_saml(row.alias, row.name, cfg, row.status)
+    elif row.protocol == "OIDC" or row.type in OIDC_TYPES:
+        secret = decrypt(row.encrypted_secret) if row.encrypted_secret else ""
+        representation, ref, callback = broker.prepare(row.alias, row.name, row.type, cfg, secret, row.status)
+    else:
+        raise HTTPException(status_code=422, detail="Only OIDC and SAML 2.0 providers can be brokered through Keycloak")
+    existing = broker.list_existing()
+    if any(item["alias"] == row.alias for item in existing):
+        broker.update(row.alias, representation)
+        action = "updated"
+    else:
+        broker.create(representation)
+        action = "created"
+    central.add(PlatformAuditLog(
+        actor_subject=actor.subject,
+        action=f"idp:broker-{action}",
+        target=row.alias,
+        result="Changed",
+        metadata_json={"protocol": row.protocol, "reference": ref, "callback": callback},
+    ))
+    central.commit()
+    return {"brokered": True, "action": action, "alias": row.alias, "protocol": row.protocol, "callbackUrl": callback}
+
+
 @router.get("/providers/{provider_id}/groups")
 def list_ldap_provider_groups(provider_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     row = central.get(IdentityProvider, provider_id)
@@ -316,6 +349,8 @@ def update_security_policies(body: SecurityPolicyPayload, central: Session = Dep
             "revokeRefreshToken": bool(new_policy["tokenPolicy"].get("revokeRefreshToken", True)),
             "refreshTokenMaxReuse": int(new_policy["tokenPolicy"].get("refreshTokenMaxReuse", 0)),
             "rememberMe": bool(new_policy["sessionPolicy"].get("rememberMe", False)),
+            "mfaRequired": bool(new_policy.get("mfaRequired", False)),
+            "mfaMethods": list(new_policy.get("mfaMethods") or []),
         }
         try:
             KeycloakAdminClient().update_realm_security_policies(kc_payload)

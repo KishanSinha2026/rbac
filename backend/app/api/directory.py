@@ -13,6 +13,7 @@ from app.models.tenant import AuditEvent, DirectoryConnection, Group, GroupRoleM
 from app.services.cache import cache
 from app.services.keycloak import KeycloakAdminClient
 from app.services.ldap_connector import LDAPConnector
+from app.services.identity_correlation import find_correlated_user, link_verified_identity, normalize_ad_guid
 from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db
 
 
@@ -39,6 +40,14 @@ class DirectorySyncRequest(BaseModel):
 
 def keycloak_groups(client: KeycloakAdminClient) -> dict[str, dict]:
     return {item["id"]: item for item in client.list_items("groups") if item.get("id")}
+
+
+def _directory_ad_guid(source_user: dict, source_name: str) -> str | None:
+    if source_name == "ldap":
+        return normalize_ad_guid(source_user.get("id"))
+    attributes = source_user.get("attributes") or {}
+    raw = attributes.get("ad_object_guid") or attributes.get("objectGUID")
+    return normalize_ad_guid(raw[0] if isinstance(raw, list) and raw else raw)
 
 
 def sync_selected_groups(db: Session, sources: list[dict], memberships: dict[str, list[dict]], source_name: str = "keycloak") -> tuple[int, int]:
@@ -71,23 +80,25 @@ def sync_selected_groups(db: Session, sources: list[dict], memberships: dict[str
             subject = source_user.get("id")
             if not subject:
                 continue
-            user = db.scalar(select(User).where(User.subject == subject))
-            if not user and source_user.get("email"):
-                user = db.scalar(select(User).where(User.email == source_user["email"]))
+            ad_guid = _directory_ad_guid(source_user, source_name)
+            issuer = get_settings().issuer if source_name == "keycloak" else None
+            user = find_correlated_user(db, subject, issuer, ad_guid)
             if not user:
                 name = (f"{source_user.get('firstName', '')} {source_user.get('lastName', '')}").strip() or source_user.get("name") or source_user.get("username") or subject
                 user = User(subject=subject, name=name, description=source_user.get("email") or "", type="Human", external_source=source_name)
                 db.add(user)
-            else:
-                user.subject = subject
             user.email = source_user.get("email")
-            user.external_source = source_name
+            if source_name == "keycloak" or user.external_source != "keycloak":
+                user.external_source = source_name
             user.last_synced_at = now
             user.deleted_in_source = False
             # Respect explicit emergency revocation even when directory sync runs.
-            if not getattr(user, "access_revoked", False):
+            if (not getattr(user, "access_revoked", False)
+                    and not (user.provisioned_at and user.status != "Active")
+                    and (source_name == "keycloak" or user.external_source != "keycloak")):
                 user.status = "Active" if source_user.get("enabled", True) else "Paused"
             db.flush()
+            link_verified_identity(db, user, issuer=issuer, subject=subject, provider_alias=source_name, external_id=subject, ad_guid=ad_guid)
             member_ids.add(user.id)
             user_count += 1
             if not db.scalar(select(UserGroup).where(UserGroup.user_id == user.id, UserGroup.group_id == group.id)):
@@ -289,22 +300,20 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
             subject = source_user.get("id")
             if not subject:
                 continue
-            user = db.scalar(select(User).where(User.subject == subject))
-            if not user and source_user.get("email"):
-                user = db.scalar(select(User).where(User.email == source_user["email"]))
+            ad_guid = _directory_ad_guid(source_user, "keycloak")
+            user = find_correlated_user(db, subject, get_settings().issuer, ad_guid)
             if not user:
                 name = (f"{source_user.get('firstName', '')} {source_user.get('lastName', '')}").strip() or source_user.get("username") or subject
                 user = User(subject=subject, name=name, description=source_user.get("email") or "", type="Human", external_source="keycloak")
                 db.add(user)
-            else:
-                user.subject = subject
             user.email = source_user.get("email")
             user.external_source = "keycloak"
             user.last_synced_at = now
             user.deleted_in_source = False
-            if not getattr(user, "access_revoked", False):
+            if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
                 user.status = "Active" if source_user.get("enabled", True) else "Paused"
             db.flush()
+            link_verified_identity(db, user, issuer=get_settings().issuer, subject=subject, provider_alias="keycloak", external_id=subject, ad_guid=ad_guid)
             user_count += 1
         disabled = _reconcile_deleted_users(db, "keycloak", seen_subjects) if opts.reconcileDeleted else 0
         record_sync(

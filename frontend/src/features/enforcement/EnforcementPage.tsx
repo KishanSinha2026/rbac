@@ -10,7 +10,7 @@ export function EnforcementPage() {
   const query = useQuery({ queryKey: ['enforcement'], queryFn: api.getEnforcement })
 
   const updateMode = useMutation({
-    mutationFn: ({ mode, confirm }: { mode: 'Disabled'|'Shadow'|'Enforced'; confirm?: boolean }) => api.setEnforcement(mode, confirm),
+    mutationFn: ({ mode }: { mode: 'Disabled'|'Shadow'|'Enforced' }) => api.setEnforcement(mode),
     onSuccess: res => {
       qc.invalidateQueries({ queryKey: ['enforcement'] })
       qc.invalidateQueries({ queryKey: ['primary-application'] })
@@ -54,8 +54,8 @@ export function EnforcementPage() {
               <Button
                 className="mt-4 w-full"
                 variant={m.id === 'Enforced' ? 'primary' : 'secondary'}
-                disabled={active || updateMode.isPending}
-                onClick={() => updateMode.mutate({ mode: m.id, confirm: m.id === 'Enforced' && !data.readiness.ready })}
+                disabled={active || updateMode.isPending || (m.id === 'Enforced' && !data.readiness.ready)}
+                onClick={() => updateMode.mutate({ mode: m.id })}
               >
                 <Shield size={14} />{active ? 'Active mode' : `Switch to ${m.title}`}
               </Button>

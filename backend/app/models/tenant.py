@@ -20,6 +20,21 @@ class User(DisplayMixin, TenantBase):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class UserIdentity(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "user_identities"
+    __table_args__ = (
+        UniqueConstraint("issuer", "subject", name="uq_user_identity_issuer_subject"),
+        UniqueConstraint("provider_alias", "external_id", name="uq_user_identity_provider_external"),
+    )
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    issuer: Mapped[str | None] = mapped_column(String(500))
+    subject: Mapped[str | None] = mapped_column(String(180))
+    provider_alias: Mapped[str | None] = mapped_column(String(120))
+    external_id: Mapped[str | None] = mapped_column(String(180))
+    ad_object_guid: Mapped[str | None] = mapped_column(String(36), unique=True)
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class Group(DisplayMixin, TenantBase):
     __tablename__ = "groups"
     __table_args__ = (UniqueConstraint("name", name="uq_group_name"),)
@@ -172,6 +187,17 @@ class Policy(DisplayMixin, TenantBase):
     scope_id: Mapped[str | None] = mapped_column(ForeignKey("scopes.id", ondelete="SET NULL"))
     scope_instance_id: Mapped[str | None] = mapped_column(ForeignKey("scope_instances.id", ondelete="SET NULL"))
     subject_id: Mapped[str | None] = mapped_column(String(180))
+    tenant_key: Mapped[str | None] = mapped_column(String(120), index=True)
+    oauth_scopes: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    external_capabilities: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+
+
+class RolePolicy(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "role_policies"
+    __table_args__ = (UniqueConstraint("role_id", "policy_id", name="uq_role_policy"),)
+    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True)
+    policy_id: Mapped[str] = mapped_column(ForeignKey("policies.id", ondelete="CASCADE"), nullable=False, index=True)
+    attached_by: Mapped[str] = mapped_column(String(180), default="system", nullable=False)
 
 
 class PolicyCondition(IdMixin, TimestampMixin, TenantBase):
@@ -265,6 +291,9 @@ class AuditEvent(IdMixin, TenantBase):
     __table_args__ = (Index("ix_audit_time_actor", "time", "actor"),)
     time: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     actor: Mapped[str] = mapped_column(String(180), nullable=False)
+    subject: Mapped[str | None] = mapped_column(String(180), index=True)
+    tenant_key: Mapped[str | None] = mapped_column(String(120), index=True)
+    policy_id: Mapped[str | None] = mapped_column(String(36))
     action: Mapped[str] = mapped_column(String(180), nullable=False)
     target: Mapped[str] = mapped_column(String(180), nullable=False)
     result: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -279,7 +308,9 @@ class AuthorizationDecision(IdMixin, TenantBase):
     __tablename__ = "authorization_decisions"
     __table_args__ = (Index("ix_decision_time_result", "time", "decision"),)
     time: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    actor: Mapped[str | None] = mapped_column(String(180))
     subject: Mapped[str] = mapped_column(String(180), nullable=False, index=True)
+    tenant_key: Mapped[str | None] = mapped_column(String(120), index=True)
     resource: Mapped[str] = mapped_column(String(180), nullable=False)
     action: Mapped[str] = mapped_column(String(180), nullable=False)
     scope: Mapped[str | None] = mapped_column(String(180))
@@ -291,3 +322,92 @@ class AuthorizationDecision(IdMixin, TenantBase):
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     cache_hit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     enforcement_mode: Mapped[str] = mapped_column(String(24), default="Enforced", nullable=False)
+
+
+class ExternalConnectorScope(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "external_connector_scopes"
+    __table_args__ = (UniqueConstraint("connector", "scope_key", name="uq_connector_scope_key"),)
+    connector: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    scope_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(180), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    action_type: Mapped[str] = mapped_column(String(32), default="read", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="Active", nullable=False)
+
+
+class ExternalAccessGrant(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "external_access_grants"
+    __table_args__ = (Index("ix_ext_grant_lookup", "connector", "principal_type", "principal_id"),)
+    tenant_key: Mapped[str | None] = mapped_column(String(120), index=True)
+    connector: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    principal_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    principal_id: Mapped[str] = mapped_column(String(180), nullable=False)
+    scope_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    resource_boundary: Mapped[str] = mapped_column(String(500), default="*", nullable=False)
+    oauth_scopes: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    effect: Mapped[str] = mapped_column(String(10), default="Allow", nullable=False)
+    max_ttl_seconds: Mapped[int] = mapped_column(Integer, default=900, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(24), default="Active", nullable=False)
+    granted_by: Mapped[str] = mapped_column(String(180), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_by: Mapped[str | None] = mapped_column(String(180))
+    revoked_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class ServiceAccount(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "service_accounts"
+    name: Mapped[str] = mapped_column(String(180), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    client_id: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    client_secret_prefix: Mapped[str | None] = mapped_column(String(24))
+    client_secret_hash: Mapped[str | None] = mapped_column(String(128))
+    tenant_key: Mapped[str | None] = mapped_column(String(120), index=True)
+    workload_issuer: Mapped[str | None] = mapped_column(String(500))
+    workload_subject: Mapped[str | None] = mapped_column(String(240))
+    allowed_audiences: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    oauth_scopes: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="Active", nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(180), default="system", nullable=False)
+
+
+class BreakGlassRequest(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "break_glass_requests"
+    tenant_key: Mapped[str | None] = mapped_column(String(120), index=True)
+    kind: Mapped[str] = mapped_column(String(24), default="break_glass", nullable=False)
+    requester_subject: Mapped[str] = mapped_column(String(180), nullable=False, index=True)
+    target_subject: Mapped[str] = mapped_column(String(180), nullable=False, index=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    scope_value: Mapped[str] = mapped_column(String(180), default="", nullable=False)
+    requested_role_id: Mapped[str | None] = mapped_column(String(36))
+    requested_scopes: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    duration_minutes: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="Pending", nullable=False, index=True)
+    approver_subject: Mapped[str | None] = mapped_column(String(180))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_by: Mapped[str | None] = mapped_column(String(180))
+    decision_note: Mapped[str | None] = mapped_column(Text)
+
+
+class RevokedToken(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "revoked_tokens"
+    jti: Mapped[str] = mapped_column(String(180), unique=True, nullable=False, index=True)
+    subject: Mapped[str] = mapped_column(String(180), default="", nullable=False)
+    reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    revoked_by: Mapped[str] = mapped_column(String(180), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LifecycleWebhook(IdMixin, TimestampMixin, TenantBase):
+    __tablename__ = "lifecycle_webhooks"
+    name: Mapped[str] = mapped_column(String(180), nullable=False)
+    url: Mapped[str] = mapped_column(String(500), nullable=False)
+    events: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    encrypted_secret: Mapped[str | None] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_status: Mapped[str | None] = mapped_column(String(24))
+    last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_message: Mapped[str | None] = mapped_column(Text)

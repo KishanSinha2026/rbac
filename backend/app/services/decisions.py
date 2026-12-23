@@ -17,10 +17,12 @@ from app.models.tenant import (
     ResourceScopeAction,
     Role,
     RolePermission,
+    RolePolicy,
     RoleScopeAssignment,
     Scope,
     ScopeInstance,
     User,
+    UserIdentity,
     UserGroup,
     UserRole,
 )
@@ -248,6 +250,8 @@ def _policy_targets_match(
     ancestor_instance_ids: set[str],
     resource: Resource,
     action: Action,
+    linked_role_ids: set[str] | None = None,
+    context: dict | None = None,
 ) -> bool:
     if policy.resource_id and policy.resource_id != resource.id:
         return False
@@ -255,10 +259,30 @@ def _policy_targets_match(
         return False
     if policy.subject_id and policy.subject_id not in {user.subject, user.id, user.email or ""}:
         return False
-    if policy.role_id and policy.role_id not in user_role_ids:
+    target_roles = set(linked_role_ids or set())
+    if policy.role_id:
+        target_roles.add(policy.role_id)
+    if target_roles and not (target_roles & user_role_ids):
         return False
     if policy.group_id and policy.group_id not in user_group_ids:
         return False
+    tenant_key = getattr(policy, "tenant_key", None)
+    if tenant_key:
+        req_tenant = str((context or {}).get("client", {}).get("tenant_key") or (context or {}).get("client", {}).get("tenant_id") or "")
+        if req_tenant and req_tenant != tenant_key:
+            return False
+        if not req_tenant and scope_value != tenant_key:
+            return False
+    policy_oauth_scopes = getattr(policy, "oauth_scopes", None) or []
+    if policy_oauth_scopes:
+        client_ctx = (context or {}).get("client", {})
+        raw_scopes = client_ctx.get("oauth_scopes") or client_ctx.get("token_scopes") or client_ctx.get("scope") or []
+        if isinstance(raw_scopes, str):
+            provided_scopes = {s.strip() for s in raw_scopes.replace(",", " ").split() if s.strip()}
+        else:
+            provided_scopes = {str(s).strip() for s in raw_scopes if str(s).strip()}
+        if not set(policy_oauth_scopes).issubset(provided_scopes):
+            return False
     if policy.scope_instance_id:
         if policy.scope_instance_id not in ancestor_instance_ids:
             return False
@@ -271,7 +295,7 @@ def _policy_targets_match(
     return True
 
 
-def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool = False):
+def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool = False, verified_issuer: str | None = None):
     """Evaluate authorization request with default-deny, hierarchical scope inheritance,
     trusted attribute isolation, deterministic priority, unconditional Deny, and deny-overrides."""
     trace = [
@@ -282,13 +306,26 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
     if request.scope:
         trace.append(f"Scope: {request.scope}")
 
-    user = session.scalar(
-        select(User).where(
-            (User.subject == request.principal)
-            | (User.email == request.principal)
-            | (User.name == request.principal)
+    user = None
+    if verified_issuer:
+        user = session.scalar(
+            select(User).join(UserIdentity, UserIdentity.user_id == User.id).where(
+                UserIdentity.issuer == verified_issuer.rstrip("/"), UserIdentity.subject == request.principal
+            )
         )
-    )
+    if not user:
+        direct_user = session.scalar(select(User).where(User.subject == request.principal))
+        if direct_user and verified_issuer:
+            different_issuer = session.scalar(select(UserIdentity.id).where(
+                UserIdentity.user_id == direct_user.id, UserIdentity.issuer.is_not(None),
+                UserIdentity.issuer != verified_issuer.rstrip("/"),
+            ))
+            user = None if different_issuer else direct_user
+        else:
+            user = direct_user
+    if not user and not verified_issuer:
+        # Preserve legacy administrator simulation by email or display name; never use it to merge identities.
+        user = session.scalar(select(User).where((User.email == request.principal) | (User.name == request.principal)))
     if not user or user.status != "Active" or getattr(user, "deleted_in_source", False) or getattr(user, "access_revoked", False):
         reason = (
             "User access has been revoked"
@@ -392,12 +429,25 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
         .where(Policy.status == "Active")
         .order_by(Policy.priority.asc(), Policy.id.asc())
     ).all()
+    role_policy_map: dict[str, set[str]] = {}
+    for rp in session.scalars(select(RolePolicy)).all():
+        role_policy_map.setdefault(rp.policy_id, set()).add(rp.role_id)
 
     matched_deny: list[Policy] = []
     matched_allow: list[Policy] = []
     for policy in policies:
         if not _policy_targets_match(
-            policy, user, active_role_ids, user_group_ids, request.scope, scope_instance, ancestor_instance_ids, resource, action
+            policy,
+            user,
+            active_role_ids,
+            user_group_ids,
+            request.scope,
+            scope_instance,
+            ancestor_instance_ids,
+            resource,
+            action,
+            linked_role_ids=role_policy_map.get(policy.id),
+            context=context,
         ):
             continue
         conditions = session.scalars(select(PolicyCondition).where(PolicyCondition.policy_id == policy.id)).all()

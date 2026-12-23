@@ -166,6 +166,11 @@ def validate_primary_app(central: Session = Depends(get_central_db), actor: Prin
     app.last_validated_at = datetime.now(timezone.utc)
     app.last_validation_status = "Valid" if result["success"] else "Failed"
     app.last_validation_message = result["message"]
+    from app.api.application_integration import _fingerprint
+    app.validation_results = {**(app.validation_results or {}), "backend": {
+        "status": "Passed" if result["success"] else "Failed",
+        "checkedAt": app.last_validated_at.isoformat(), "reason": result["message"], "fingerprint": _fingerprint(app),
+    }}
     central.add(PlatformAuditLog(
         actor_subject=actor.subject,
         action="application:validate",
@@ -284,6 +289,7 @@ def revoke_application_access_key(central: Session = Depends(get_central_db), ac
 
 
 def _readiness(app: Application, central: Session, db: Session) -> dict:
+    from app.api.application_integration import validation_summary
     idp_count = central.scalar(select(func.count()).select_from(IdentityProvider)) or 0
     idp_tested = central.scalar(select(func.count()).select_from(IdentityProvider).where(IdentityProvider.last_test_status == "Success")) or 0
     settings = get_settings()
@@ -301,6 +307,7 @@ def _readiness(app: Application, central: Session, db: Session) -> dict:
         {"id": "resources_defined", "label": "Resources & actions defined", "passed": resources_count > 0},
         {"id": "roles_granted", "label": "Active roles with permission grants", "passed": roles_count > 0 and role_perms_count > 0},
         {"id": "endpoints_mapped", "label": "At least one API endpoint mapped", "passed": endpoints_mapped > 0},
+        {"id": "integration_validated", "label": "Independent SSO and authorization checks passed", "passed": validation_summary(app)["ready"]},
     ]
     return {
         "ready": all(c["passed"] for c in checks),
@@ -335,12 +342,12 @@ def get_enforcement(central: Session = Depends(get_central_db), actor: Principal
 @router.put("/enforcement")
 def set_enforcement(body: EnforcementUpdate, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
-    if body.mode == "Enforced":
+    if body.mode == "Enforced" and app.enforcement_mode != "Enforced":
         with tenant_db(app.id, central) as db:
             readiness = _readiness(app, central, db)
-        if not readiness["ready"] and not body.confirm:
+        if not readiness["ready"]:
             missing = ", ".join(c["label"] for c in readiness["checks"] if not c["passed"])
-            raise HTTPException(status_code=422, detail=f"Readiness checks incomplete: {missing}. Confirm to force activation.")
+            raise HTTPException(status_code=422, detail=f"Readiness checks incomplete: {missing}. Activation is blocked.")
     previous = app.enforcement_mode
     app.enforcement_mode = body.mode
     if body.mode == "Enforced":

@@ -166,4 +166,39 @@ class KeycloakAdminClient:
         }
         updated = {**current, **{k: v for k, v in policy.items() if k in allowed_keys}}
         self._admin_put("", updated)
+
+        # Sync MFA / WebAuthn / Passwordless required actions when specified.
+        mfa_required = bool(policy.get("mfaRequired", False))
+        mfa_methods = [str(m).lower() for m in (policy.get("mfaMethods") or [])]
+        if "mfaRequired" in policy or "mfaMethods" in policy:
+            actions = self._admin_get("/authentication/required-actions") or []
+            alias_map = {
+                "CONFIGURE_TOTP": mfa_required and ("totp" in mfa_methods or not mfa_methods),
+                "webauthn-register": mfa_required and ("webauthn" in mfa_methods),
+                "webauthn-register-passwordless": mfa_required and ("passwordless" in mfa_methods or "passkey" in mfa_methods),
+            }
+            if isinstance(actions, list):
+                for item in actions:
+                    alias = item.get("alias")
+                    if alias in alias_map:
+                        should_enable = alias_map[alias]
+                        item["enabled"] = bool(item.get("enabled") or should_enable)
+                        item["defaultAction"] = bool(should_enable)
+                        self._admin_put(f"/authentication/required-actions/{alias}", item)
         return self.get_realm_security_policies()
+
+    def logout_user_sessions(self, user_id: str) -> dict:
+        """Terminate all active Keycloak sessions for the given user ID."""
+        if not user_id:
+            return {"revoked": False, "message": "Missing user ID"}
+        token = self._token()
+        url = f"{self.base_url}/admin/realms/{self.realm}/users/{user_id}/logout"
+        try:
+            response = httpx.post(url, headers={"Authorization": f"Bearer {token}"}, timeout=8)
+            if response.status_code == 404:
+                return {"revoked": False, "message": "User not found in Keycloak"}
+            if response.status_code in {200, 204}:
+                return {"revoked": True, "message": "Upstream Keycloak sessions terminated"}
+            return {"revoked": False, "message": f"Keycloak logout returned HTTP {response.status_code}"}
+        except httpx.HTTPError:
+            return {"revoked": False, "message": "Keycloak unavailable for session logout"}

@@ -22,6 +22,10 @@ class Application(DisplayMixin, CentralBase):
     access_key_prefix: Mapped[str | None] = mapped_column(String(24))
     access_key_hash: Mapped[str | None] = mapped_column(String(128))
     access_key_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    auth_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    encrypted_auth_client_secret: Mapped[str | None] = mapped_column(Text)
+    authorization_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    validation_results: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
 class ApplicationDatabase(IdMixin, TimestampMixin, CentralBase):
@@ -119,3 +123,17 @@ class GatewayConnectorConfig(IdMixin, TimestampMixin, CentralBase):
     last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_test_status: Mapped[str | None] = mapped_column(String(24))
     last_test_message: Mapped[str | None] = mapped_column(Text)
+
+
+class ExternalConnectionConfig(IdMixin, TimestampMixin, CentralBase):
+    __tablename__ = "external_connection_configs"
+    provider: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    base_url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    verify_tls: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    config_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    encrypted_secrets: Mapped[str | None] = mapped_column(Text)
+    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_test_status: Mapped[str | None] = mapped_column(String(24))
+    last_test_message: Mapped[str | None] = mapped_column(Text)
+    last_test_details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)

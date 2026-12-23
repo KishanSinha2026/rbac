@@ -2,6 +2,18 @@
 
 Enter your application's actual UI and backend addresses in the Nexyom **Applications** screen. No application port is fixed by RBAC: each application's saved URLs determine the links shown in its **Application integration** panel. Entering those URLs registers connection metadata, but does not automatically wire up authentication or protect the application's routes.
 
+## Application Configuration: six-tab integration workflow
+
+The **Application Configuration** page now separates **General**, **Authentication**, **Authorization**, **Credentials**, **Integration Kit**, and **Validation**. Complete them in order: save the app and test backend reachability; select an existing IdP and configure the connected app's OIDC client/JWT contract; set the RBAC API URL reachable from the connected backend and a trusted scope source; configure backend/service credentials; generate and download the framework-specific kit; deploy it to the connected application; run real SSO and allow/deny/scope/revocation tests; then activate enforcement. Saving settings or passing a health check is not proof of deployment or authentication.
+
+The Authentication tab stores only application client metadata and, for confidential clients, an encrypted client secret. It references existing identity-provider records; it does **not** duplicate AD bind credentials. Public browser clients must use authorization code with PKCE. The kit contains a secret-free `.env` template, Docker Compose environment wiring, instructions and a FastAPI or Express middleware example where supported. `RBAC_API_URL` must resolve from the **connected backend's** network. `localhost` inside one Compose project does not automatically address another project's API container.
+
+For AD users, prefer **AD federation in Keycloak → application OIDC sign-in → Nexyom authorization**. Map AD `objectGUID` and groups into verified Keycloak token claims, including `ad_object_guid` and `groups`. The token must also have the expected issuer, audience, authorized client, and the registered `application_id`. Nexyom correlates `(issuer, sub)` and the verified AD GUID within the application's tenant database; it never merges users merely because emails match. First-time provisioning reads verified JWT claims, applies an active rule, and locks the resulting role/scope assignment. If no rule matches, access is denied. Revocation and deactivation override an immutable assignment.
+
+The **Validation** tab reports each check independently. Backend, IdP, OIDC metadata and OIDC client checks can be run from Nexyom. A real application-user token can be checked with `POST /api/v1/application/validation/token`; admin-run read-only GET probes against a deployed protected endpoint can validate allow, deny, cross-scope and revocation behavior without storing that token. Browser SSO login remains **Pending** until a deployed application proves its callback flow; no health check or saved configuration marks it successful. A new transition to `Enforced` is blocked while mandatory checks are Pending or Failed. Existing Enforced applications remain Enforced when their configuration changes.
+
+**Connected application dependency:** Nexyom cannot make an application's separate email/password form authenticate AD users by changing only RBAC configuration or DNS. The connected app must deploy SSO callback handling and authorization middleware/SDK (or trust a fully integrated gateway). This repository does not modify the connected application's source.
+
 ## 1. Register the application
 
 In the Nexyom console, open **Applications → Register application** and enter:

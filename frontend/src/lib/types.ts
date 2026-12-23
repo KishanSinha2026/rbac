@@ -34,6 +34,49 @@ export interface PrimaryApplication {
   updatedAt?: string|null
 }
 
+export interface ApplicationAuthentication {
+  configured: boolean
+  providerId: string
+  issuerUrl: string
+  realm: string
+  clientId: string
+  clientType: 'public'|'confidential'
+  hasClientSecret: boolean
+  redirectUri: string
+  postLogoutUri: string
+  pkceEnabled: boolean
+  jwtIssuer: string
+  jwtAudience: string
+  jwksUrl: string
+}
+
+export interface ApplicationAuthorization {
+  configured: boolean
+  integrationMethod: 'Middleware'|'SDK'|'Gateway'
+  rbacApiUrl: string
+  trustedScopeSource: 'server-context'|'verified-token-claim'
+  scopeClaim: string
+  failClosed: boolean
+  appId: string
+  decisionEndpoint: string
+}
+
+export interface IntegrationValidation {
+  ready: boolean
+  configurationComplete: boolean
+  deployed: boolean
+  checks: { id: string; label: string; status: 'Passed'|'Failed'|'Pending'; checkedAt?: string|null; reason: string; correctiveAction: string }[]
+}
+
+export interface IntegrationKit {
+  framework: string
+  supportedMiddleware: boolean
+  files: Record<string, string>
+  warnings: string[]
+  deploymentState: string
+  applicationId: string
+}
+
 export interface ApplicationCredentials {
   authMethod: 'None'|'API Key'|'Bearer Token'|'Basic Auth'|'Client Credentials'|'Vault'
   headerName: string
@@ -240,4 +283,142 @@ export interface MetricsSummary {
   lastDirectorySync?: string|null
   lastDiscoverySync?: string|null
   cache: { available: boolean; hits: number; misses: number; hitRate: number; invalidations: number }
+}
+
+export type ExternalConnectionProvider = 'github'|'jira'|'confluence'|'aws'
+
+export interface ExternalConnectionRecord {
+  provider: ExternalConnectionProvider
+  configured: boolean
+  enabled: boolean
+  baseUrl: string
+  verifyTls: boolean
+  config: Record<string, string>
+  secrets: {
+    hasAccessToken?: boolean
+    hasWebhookSecret?: boolean
+    hasApiToken?: boolean
+    hasAccessKeyId?: boolean
+    accessKeyIdHint?: string
+    hasSecretAccessKey?: boolean
+    hasSessionToken?: boolean
+    hasExternalId?: boolean
+  }
+  lastTestedAt?: string|null
+  lastTestStatus?: 'Success'|'Failed'|null
+  lastTestMessage?: string|null
+  lastTestDetails?: Record<string, unknown>
+  updatedAt?: string|null
+}
+
+export interface ExternalConnectionTestResult {
+  success: boolean
+  message: string
+  testedAt: string
+  status: 'Success'|'Failed'
+  details: Record<string, unknown>
+  connection: ExternalConnectionRecord
+}
+
+export interface ConnectorScopeRecord {
+  id: string
+  connector: string
+  scopeKey: string
+  displayName: string
+  description: string
+  actionType: 'read'|'write'|'admin'|'delegate'
+  status: string
+}
+
+export interface ExternalGrantRecord {
+  id: string
+  tenantKey?: string|null
+  connector: string
+  principalType: 'user'|'group'|'role'|'service_account'
+  principalId: string
+  scopeKey: string
+  resourceBoundary: string
+  oauthScopes: string[]
+  effect: 'Allow'|'Deny'
+  maxTtlSeconds: number
+  expiresAt?: string|null
+  status: string
+  grantedBy: string
+  revokedAt?: string|null
+  revokedBy?: string|null
+  revokedReason?: string|null
+  createdAt?: string|null
+}
+
+export interface ServiceAccountRecord {
+  id: string
+  name: string
+  description: string
+  clientId: string
+  hasSecret: boolean
+  secretPrefix?: string|null
+  tenantKey?: string|null
+  workloadIssuer?: string|null
+  workloadSubject?: string|null
+  allowedAudiences: string[]
+  oauthScopes: string[]
+  status: string
+  lastUsedAt?: string|null
+  createdBy: string
+  createdAt?: string|null
+  clientSecret?: string
+}
+
+export interface BreakGlassRecord {
+  id: string
+  tenantKey?: string|null
+  kind: 'break_glass'|'impersonation'
+  requesterSubject: string
+  targetSubject: string
+  reason: string
+  scopeValue: string
+  requestedRoleId?: string|null
+  requestedScopes: string[]
+  durationMinutes: number
+  status: string
+  approverSubject?: string|null
+  approvedAt?: string|null
+  expiresAt?: string|null
+  revokedAt?: string|null
+  revokedBy?: string|null
+  decisionNote?: string|null
+  createdAt?: string|null
+}
+
+export interface RevokedTokenRecord {
+  id: string
+  jti: string
+  subject: string
+  reason: string
+  revokedBy: string
+  createdAt: string
+}
+
+export interface RolePolicyLinkRecord {
+  id: string
+  name: string
+  effect: string
+  priority: number
+  status: string
+  oauthScopes: string[]
+  externalCapabilities: string[]
+  attachmentType: 'm2m'|'direct'
+}
+
+export interface LifecycleWebhookRecord {
+  id: string
+  name: string
+  url: string
+  events: string[]
+  hasSecret: boolean
+  enabled: boolean
+  lastStatus?: string|null
+  lastSentAt?: string|null
+  lastMessage?: string|null
+  createdAt?: string|null
 }

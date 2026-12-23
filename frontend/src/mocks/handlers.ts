@@ -1,6 +1,6 @@
 import { http, HttpResponse, delay } from 'msw'
 import { initialEndpoints, initialEvents, initialRecords } from './data'
-import type { Endpoint, EntityKind, RecordItem, SimulatorInput, SimulatorResult } from '../lib/types'
+import type { Endpoint, EntityKind, ExternalConnectionProvider, ExternalConnectionRecord, RecordItem, SimulatorInput, SimulatorResult } from '../lib/types'
 
 const records = structuredClone(initialRecords)
 const endpoints = structuredClone(initialEndpoints)
@@ -8,6 +8,14 @@ const events = structuredClone(initialEvents)
 const validKinds = Object.keys(records) as EntityKind[]
 const wait = () => delay(180)
 const isAuthenticationEndpoint = (path:string) => /\/(?:auth|authentication)(?:\/|$)/i.test(path)
+
+const connectionDefaults: Record<ExternalConnectionProvider, ExternalConnectionRecord> = {
+  github: { provider:'github', configured:false, enabled:false, baseUrl:'https://api.github.com', verifyTls:true, config:{ organization:'', repository:'' }, secrets:{ hasAccessToken:false, hasWebhookSecret:false }, lastTestedAt:null, lastTestStatus:null, lastTestMessage:null, lastTestDetails:{} },
+  jira: { provider:'jira', configured:false, enabled:false, baseUrl:'', verifyTls:true, config:{ deploymentType:'cloud', email:'', projectKey:'' }, secrets:{ hasApiToken:false }, lastTestedAt:null, lastTestStatus:null, lastTestMessage:null, lastTestDetails:{} },
+  confluence: { provider:'confluence', configured:false, enabled:false, baseUrl:'', verifyTls:true, config:{ deploymentType:'cloud', email:'', spaceKey:'' }, secrets:{ hasApiToken:false }, lastTestedAt:null, lastTestStatus:null, lastTestMessage:null, lastTestDetails:{} },
+  aws: { provider:'aws', configured:false, enabled:false, baseUrl:'', verifyTls:true, config:{ authMethod:'access_key', region:'us-east-1', roleArn:'', accountId:'' }, secrets:{ hasAccessKeyId:false, accessKeyIdHint:'', hasSecretAccessKey:false, hasSessionToken:false, hasExternalId:false }, lastTestedAt:null, lastTestStatus:null, lastTestMessage:null, lastTestDetails:{} },
+}
+const connections = structuredClone(connectionDefaults)
 
 export const handlers = [
   http.get('/api/records/:kind', async ({ params, request }) => {
@@ -106,5 +114,69 @@ export const handlers = [
     const result: SimulatorResult = { decision:allowed ? 'ALLOW' : 'DENY', reason, matchedPolicy:allowed ? 'Role permission grant' : 'Default deny', trace:[`Application: ${app?.name || 'not found'}`, `Principal: ${user?.name || 'not found'}`, `Role: ${role?.name || 'none'}`, `Permission: ${permission}`, `Decision: ${allowed ? 'allow' : 'deny'}`] }
     events.unshift({ id:crypto.randomUUID(), time:new Date().toISOString(), actor:user?.name || input.principal, action:permission, target:input.scope, application:input.application, result:allowed ? 'Allowed' : 'Denied', source:'Policy simulator' })
     return HttpResponse.json(result)
+  }),
+  http.get('/api/settings/connections', async () => { await wait(); return HttpResponse.json(Object.values(connections)) }),
+  http.get('/api/settings/connections/:provider', async ({ params }) => {
+    await wait()
+    const provider = params.provider as ExternalConnectionProvider
+    if (!(provider in connections)) return HttpResponse.json({ detail:'Unsupported provider' }, { status:404 })
+    return HttpResponse.json(connections[provider])
+  }),
+  http.put('/api/settings/connections/:provider', async ({ params, request }) => {
+    await wait()
+    const provider = params.provider as ExternalConnectionProvider
+    if (!(provider in connections)) return HttpResponse.json({ detail:'Unsupported provider' }, { status:404 })
+    const body = await request.json() as { enabled:boolean; baseUrl:string; verifyTls:boolean; config:Record<string,string>; secrets:Record<string,string> }
+    const current = connections[provider]
+    const updatedSecrets = { ...current.secrets }
+    if (provider === 'github') {
+      if (body.secrets?.accessToken) updatedSecrets.hasAccessToken = true
+      if (body.secrets?.webhookSecret) updatedSecrets.hasWebhookSecret = true
+    } else if (provider === 'jira' || provider === 'confluence') {
+      if (body.secrets?.apiToken) updatedSecrets.hasApiToken = true
+    } else if (provider === 'aws') {
+      if (body.secrets?.accessKeyId) {
+        updatedSecrets.hasAccessKeyId = true
+        updatedSecrets.accessKeyIdHint = body.secrets.accessKeyId.length > 4 ? `****${body.secrets.accessKeyId.slice(-4)}` : '****'
+      }
+      if (body.secrets?.secretAccessKey) updatedSecrets.hasSecretAccessKey = true
+      if (body.secrets?.sessionToken) updatedSecrets.hasSessionToken = true
+      if (body.secrets?.externalId) updatedSecrets.hasExternalId = true
+    }
+    connections[provider] = {
+      ...current,
+      configured: true,
+      enabled: body.enabled,
+      baseUrl: body.baseUrl || connectionDefaults[provider].baseUrl,
+      verifyTls: body.verifyTls,
+      config: { ...current.config, ...body.config },
+      secrets: updatedSecrets,
+      updatedAt: new Date().toISOString(),
+    }
+    return HttpResponse.json(connections[provider])
+  }),
+  http.post('/api/settings/connections/:provider/test', async ({ params }) => {
+    await delay(280)
+    const provider = params.provider as ExternalConnectionProvider
+    if (!(provider in connections)) return HttpResponse.json({ detail:'Unsupported provider' }, { status:404 })
+    const item = connections[provider]
+    if (!item.configured) return HttpResponse.json({ detail:`${provider} connection is not configured yet.` }, { status:404 })
+    const hasCreds = provider === 'github' ? !!item.secrets.hasAccessToken : provider === 'aws' ? !!(item.secrets.hasAccessKeyId && item.secrets.hasSecretAccessKey) : !!item.secrets.hasApiToken
+    const success = hasCreds && (provider === 'github' || provider === 'aws' || !!item.baseUrl)
+    const message = success ? `Mock verification succeeded for ${provider}` : `Missing required ${provider} credentials or URL`
+    const testedAt = new Date().toISOString()
+    const details = success ? (provider === 'aws' ? { accountId:'123456789012', region:item.config.region || 'us-east-1', arn:'arn:aws:iam::123456789012:user/mock-admin', assumedRole:item.config.authMethod === 'assume_role' } : provider === 'github' ? { login:'mock-admin', organization:item.config.organization || '' } : { displayName:'Mock Admin', deploymentType:item.config.deploymentType || 'cloud' }) : {}
+    item.lastTestedAt = testedAt
+    item.lastTestStatus = success ? 'Success' : 'Failed'
+    item.lastTestMessage = message
+    item.lastTestDetails = details
+    return HttpResponse.json({ success, message, testedAt, status:item.lastTestStatus, details, connection:item })
+  }),
+  http.delete('/api/settings/connections/:provider', async ({ params }) => {
+    await wait()
+    const provider = params.provider as ExternalConnectionProvider
+    if (!(provider in connections)) return HttpResponse.json({ detail:'Unsupported provider' }, { status:404 })
+    connections[provider] = structuredClone(connectionDefaults[provider])
+    return HttpResponse.json({ disconnected:true, provider, connection:connections[provider] })
   }),
 ]

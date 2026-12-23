@@ -165,6 +165,43 @@ class IdentityBroker:
         callback = f"{self.settings.issuer}/broker/{alias}/endpoint"
         return representation, issuer, callback
 
+    def prepare_saml(self, alias: str, name: str, config: dict, status: str) -> tuple[dict, str, str]:
+        """Build a Keycloak SAML 2.0 identity provider broker representation (SAML-to-OIDC brokering)."""
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,119}", alias):
+            raise HTTPException(status_code=422, detail="Invalid identity provider alias")
+        sso_url = str(config.get("ssoUrl") or "").strip()
+        entity_id = str(config.get("entityId") or "").strip()
+        metadata_url = str(config.get("metadataUrl") or "").strip()
+        if not sso_url and not metadata_url:
+            raise HTTPException(status_code=422, detail="SAML broker requires SSO URL or Metadata URL")
+        if sso_url:
+            _https_url(sso_url, allow_local=self.settings.environment != "production")
+        if metadata_url:
+            _https_url(metadata_url, allow_local=self.settings.environment != "production")
+        broker_config = {
+            "entityId": entity_id or f"{self.settings.issuer}/broker/{alias}",
+            "singleSignOnServiceUrl": sso_url,
+            "singleLogoutServiceUrl": str(config.get("sloUrl") or "").strip(),
+            "signingCertificate": str(config.get("idpCert") or "").strip(),
+            "metadataDescriptorUrl": metadata_url,
+            "nameIDPolicyFormat": str(config.get("nameIdFormat") or "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"),
+            "wantAssertionsSigned": "true" if config.get("wantAssertionsSigned", True) else "false",
+            "wantAuthnRequestsSigned": "true" if config.get("signRequests", True) else "false",
+            "validateSignature": "true" if config.get("idpCert") else "false",
+            "syncMode": "IMPORT",
+        }
+        representation = {
+            "alias": alias,
+            "displayName": name,
+            "providerId": "saml",
+            "enabled": status == "Active",
+            "trustEmail": False,
+            "storeToken": False,
+            "config": broker_config,
+        }
+        callback = f"{self.settings.issuer}/broker/{alias}/endpoint"
+        return representation, entity_id or metadata_url, callback
+
     def _request(self, method: str, path: str, payload: dict | None = None, allow_missing: bool = False) -> dict | list | None:
         url = f"{self.settings.keycloak_url.rstrip('/')}/admin/realms/{self.settings.keycloak_realm}/identity-provider/instances{path}"
         token = self.admin._token()

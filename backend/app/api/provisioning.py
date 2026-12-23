@@ -5,10 +5,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.db import get_central_db
-from app.core.security import Principal, current_principal, require_admin
+from app.core.security import Principal, current_principal, require_admin, require_tenant_access
 from app.models.tenant import AuditEvent, ProvisioningRule, Role, ScopeInstance, User
+from app.core.config import get_settings
 from app.services.cache import cache
+from app.services.keycloak import KeycloakAdminClient
+from app.services.lifecycle_webhooks import dispatch_lifecycle_event
 from app.services.provisioning import provision_user_on_login
+from app.services.identity_correlation import normalize_ad_guid
 from app.services.tenants import ensure_primary_application, tenant_db
 
 
@@ -177,6 +181,7 @@ def provision_on_login(body: LoginProvisionRequest | None = None, central: Sessi
     """
     opts = body or LoginProvisionRequest()
     app = ensure_primary_application(central)
+    require_tenant_access(app.id, actor)
     if opts.subject and opts.subject != actor.subject:
         if not actor.platform_admin and actor.claims.get("service_account") is not True:
             raise HTTPException(status_code=403, detail="Cannot provision another user")
@@ -186,14 +191,18 @@ def provision_on_login(body: LoginProvisionRequest | None = None, central: Sessi
         idp_alias = opts.identityProviderAlias
         groups = opts.groups
         attributes = opts.attributes
+        issuer = None
+        ad_guid = None
     else:
         subject = actor.subject
-        email = actor.email or opts.email
-        display_name = str(actor.claims.get("name") or actor.claims.get("preferred_username") or opts.displayName or email or subject)
-        idp_alias = str(actor.claims.get("identity_provider") or opts.identityProviderAlias or "")
+        email = actor.email
+        display_name = str(actor.claims.get("name") or actor.claims.get("preferred_username") or email or subject)
+        idp_alias = str(actor.claims.get("identity_provider") or "")
         claim_groups = actor.claims.get("groups") or []
-        groups = list(claim_groups) if isinstance(claim_groups, list) else opts.groups
+        groups = list(claim_groups) if isinstance(claim_groups, list) else []
         attributes = {**{k: v for k, v in actor.claims.items() if k not in {"exp", "iat", "jti", "sub", "iss", "aud"}}}
+        issuer = str(actor.claims.get("iss") or "") or None
+        ad_guid = normalize_ad_guid(actor.claims.get("ad_object_guid"))
 
     with tenant_db(app.id, central) as db:
         return provision_user_on_login(
@@ -206,6 +215,8 @@ def provision_on_login(body: LoginProvisionRequest | None = None, central: Sessi
             groups=groups,
             attributes=attributes,
             actor_subject=actor.subject,
+            issuer=issuer,
+            ad_object_guid=ad_guid,
         )
 
 
@@ -223,6 +234,7 @@ def revoke_user_access(user_id: str, body: RevokeAccessRequest, central: Session
         user.revoked_at = datetime.now(timezone.utc)
         db.add(AuditEvent(
             actor=actor.subject,
+            subject=user.subject,
             action="user:access-revoked",
             target=user.subject,
             result="Denied",
@@ -230,9 +242,13 @@ def revoke_user_access(user_id: str, body: RevokeAccessRequest, central: Session
             category="Security",
             metadata_json={"reason": body.reason, "userId": user.id},
         ))
+        kc_logout = None
+        if not get_settings().is_on_premises and get_settings().keycloak_admin_client_secret:
+            kc_logout = KeycloakAdminClient().logout_user_sessions(user.subject)
+        dispatch_lifecycle_event(db, "user.revoked", {"userId": user.id, "subject": user.subject, "reason": body.reason, "revokedBy": actor.subject})
         cache.invalidate_app(app.id)
         db.commit()
-        return {"revoked": True, "userId": user.id, "status": user.status}
+        return {"revoked": True, "userId": user.id, "status": user.status, "upstreamLogout": kc_logout}
 
 
 @router.post("/users/{user_id}/restore-access")

@@ -1,7 +1,7 @@
 """First-Time User Provisioning service with transactional, idempotent, immutable role-scope assignment."""
 from datetime import datetime, timezone
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.audit import redact_sensitive
@@ -15,6 +15,7 @@ from app.models.tenant import (
     UserRole,
 )
 from app.services.cache import cache
+from app.services.identity_correlation import find_correlated_user, link_verified_identity
 
 
 def _extract_attr(attributes: dict, key: str) -> object:
@@ -120,6 +121,8 @@ def provision_user_on_login(
     groups: list[str] | None = None,
     attributes: dict | None = None,
     actor_subject: str | None = None,
+    issuer: str | None = None,
+    ad_object_guid: str | None = None,
 ) -> dict:
     """Transactional, idempotent first-time user provisioning.
 
@@ -135,7 +138,7 @@ def provision_user_on_login(
     if email and "email" not in safe_attrs:
         safe_attrs["email"] = email
 
-    existing_user = db.scalar(select(User).where(or_(User.subject == subject, User.email == email) if email else (User.subject == subject)))
+    existing_user = find_correlated_user(db, subject, issuer, ad_object_guid)
 
     if existing_user:
         if existing_user.access_revoked or existing_user.deleted_in_source or existing_user.status != "Active":
@@ -152,6 +155,7 @@ def provision_user_on_login(
             raise HTTPException(status_code=403, detail="User access has been revoked or deactivated")
 
         if existing_user.provisioned_at or has_immutable_assignment(db, existing_user.id):
+            link_verified_identity(db, existing_user, issuer=issuer, subject=subject, ad_guid=ad_object_guid)
             db.add(AuditEvent(
                 actor=actor,
                 action="provisioning:already-provisioned",
@@ -235,6 +239,8 @@ def provision_user_on_login(
         else:
             user.provisioned_at = now
             user.provisioned_by_rule_id = rule.id
+
+        link_verified_identity(db, user, issuer=issuer, subject=subject, ad_guid=ad_object_guid)
 
         if scope_instance:
             existing_rsa = db.scalar(

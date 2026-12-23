@@ -1,21 +1,35 @@
 import type {
   ApplicationCredentials,
+  ApplicationAuthentication,
+  ApplicationAuthorization,
+  BreakGlassRecord,
+  ConnectorScopeRecord,
+  ExternalGrantRecord,
+  IntegrationValidation,
+  IntegrationKit,
   AuditEvent,
   AuthzDiscoveryItem,
   AuthzDiscoveryRun,
   DiscoverySyncRun,
   Endpoint,
   EntityKind,
+  ExternalConnectionProvider,
+  ExternalConnectionRecord,
+  ExternalConnectionTestResult,
   IdentityModeInfo,
   IdentityProviderRecord,
+  LifecycleWebhookRecord,
   MetricPoint,
   MetricsSummary,
   PrimaryApplication,
   ProvisioningRule,
   RecordItem,
+  RevokedTokenRecord,
+  RolePolicyLinkRecord,
   ScopeInstanceItem,
   ScopeTypeItem,
   SecurityPolicyData,
+  ServiceAccountRecord,
   SetupStatus,
   SimulatorInput,
   SimulatorResult,
@@ -51,6 +65,16 @@ const json = (value: unknown) => JSON.stringify(value)
 export const api = {
   // Single-Application Configuration & 13-Step Setup Workflow
   getApplication: () => request<PrimaryApplication>('/application'),
+  authenticationProviders: () => request<{ id: string; name: string; protocol: string; issuerUrl: string }[]>('/application/authentication/providers'),
+  getApplicationAuthentication: () => request<ApplicationAuthentication>('/application/authentication'),
+  saveApplicationAuthentication: (payload: Record<string, unknown>) => request<ApplicationAuthentication>('/application/authentication', { method: 'PUT', body: json(payload) }),
+  getApplicationAuthorization: () => request<ApplicationAuthorization>('/application/authorization'),
+  saveApplicationAuthorization: (payload: Record<string, unknown>) => request<ApplicationAuthorization>('/application/authorization', { method: 'PUT', body: json(payload) }),
+  getIntegrationKit: () => request<IntegrationKit>('/application/integration-kit'),
+  generateIntegrationKit: () => request<IntegrationKit>('/application/integration-kit/generate', { method: 'POST' }),
+  getIntegrationValidation: () => request<IntegrationValidation>('/application/validation'),
+  runIntegrationValidation: (id: string) => request<{ status: string; reason: string }>('/application/validation/run/' + encodeURIComponent(id), { method: 'POST' }),
+  probeApplicationRuntime: (payload: { checkId: 'authorized'|'unauthorized'|'cross_scope'|'revocation'; bearerToken: string; path: string; deniedPath?: string }) => request<{ status: string; reason: string }>('/application/validation/runtime', { method: 'POST', body: json(payload) }),
   saveApplication: (payload: Record<string, unknown>) => request<PrimaryApplication>('/application', { method: 'PUT', body: json(payload) }),
   validateApplication: () => request<{ success: boolean; message: string; statusCode: number | null; status: string; validatedAt: string }>('/application/validate', { method: 'POST' }),
   getApplicationCredentials: () => request<ApplicationCredentials>('/application/credentials'),
@@ -153,5 +177,54 @@ export const api = {
   simulateEndpoint: (input: { principal: string; method: string; path: string; scope: string; context: string }) => request<SimulatorResult>('/simulate/endpoint', { method: 'POST', body: json({ appId: 'primary', principal: input.principal, method: input.method, path: input.path, scope: input.scope, context: input.context ? JSON.parse(input.context) : {} }) }),
   settings: () => request<Record<string, unknown>>('/settings'),
   saveSettings: (settings: object) => request<Record<string, unknown>>('/settings', { method: 'PUT', body: json(settings) }),
+  listConnections: () => request<ExternalConnectionRecord[]>('/settings/connections'),
+  getConnection: (provider: ExternalConnectionProvider) => request<ExternalConnectionRecord>(`/settings/connections/${encodeURIComponent(provider)}`),
+  saveConnection: (provider: ExternalConnectionProvider, payload: { enabled: boolean; baseUrl: string; verifyTls: boolean; config: Record<string, string>; secrets: Record<string, string> }) =>
+    request<ExternalConnectionRecord>(`/settings/connections/${encodeURIComponent(provider)}`, { method: 'PUT', body: json(payload) }),
+  testConnection: (provider: ExternalConnectionProvider) =>
+    request<ExternalConnectionTestResult>(`/settings/connections/${encodeURIComponent(provider)}/test`, { method: 'POST' }),
+  disconnectConnection: (provider: ExternalConnectionProvider) =>
+    request<{ disconnected: boolean; provider: ExternalConnectionProvider; connection: ExternalConnectionRecord }>(`/settings/connections/${encodeURIComponent(provider)}`, { method: 'DELETE' }),
+  brokerIdentityProvider: (id: string) =>
+    request<{ brokered: boolean; action: string; alias: string; protocol: string; callbackUrl: string }>(`/identity/providers/${encodeURIComponent(id)}/broker`, { method: 'POST' }),
+
+  // Delegated External Access Grants
+  listConnectorScopes: (connector?: string) => request<ConnectorScopeRecord[]>(`/external-grants/scopes${connector ? `?connector=${encodeURIComponent(connector)}` : ''}`),
+  registerConnectorScope: (payload: { connector: string; scopeKey: string; displayName: string; description: string; actionType: 'read'|'write'|'admin'|'delegate' }) =>
+    request<ConnectorScopeRecord>('/external-grants/scopes', { method: 'POST', body: json(payload) }),
+  listExternalGrants: (connector?: string) => request<ExternalGrantRecord[]>(`/external-grants${connector ? `?connector=${encodeURIComponent(connector)}` : ''}`),
+  createExternalGrant: (payload: Record<string, unknown>) => request<ExternalGrantRecord>('/external-grants', { method: 'POST', body: json(payload) }),
+  revokeExternalGrant: (id: string, reason: string) => request<ExternalGrantRecord>(`/external-grants/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: json({ reason }) }),
+  deleteExternalGrant: (id: string) => request<{ deleted: boolean }>(`/external-grants/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  evaluateExternalGrant: (payload: { subject?: string; connector: string; scopeKey: string; resource: string; tenantKey?: string }) =>
+    request<{ decision: 'ALLOW'|'DENY'; reason: string; matchedGrant: ExternalGrantRecord|null; trace: string[] }>('/external-grants/evaluate', { method: 'POST', body: json(payload) }),
+  issueExternalCredentials: (payload: { connector: string; scopeKey: string; resource: string; ttlSeconds: number; tenantKey?: string }) =>
+    request<Record<string, unknown>>('/external-grants/issue-credentials', { method: 'POST', body: json(payload) }),
+
+  // Enterprise Governance (Service Accounts, Break-Glass, Token Exchange, Role-Policy M2M, Webhooks)
+  listServiceAccounts: () => request<ServiceAccountRecord[]>('/service-accounts'),
+  createServiceAccount: (payload: Record<string, unknown>) => request<ServiceAccountRecord>('/service-accounts', { method: 'POST', body: json(payload) }),
+  rotateServiceAccountSecret: (id: string) => request<{ clientId: string; clientSecret: string; secretPrefix: string }>(`/service-accounts/${encodeURIComponent(id)}/rotate-secret`, { method: 'POST' }),
+  deleteServiceAccount: (id: string) => request<{ deleted: boolean }>(`/service-accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listBreakGlass: () => request<BreakGlassRecord[]>('/break-glass'),
+  createBreakGlass: (payload: Record<string, unknown>) => request<BreakGlassRecord>('/break-glass', { method: 'POST', body: json(payload) }),
+  approveBreakGlass: (id: string, note = '') => request<BreakGlassRecord>(`/break-glass/${encodeURIComponent(id)}/approve`, { method: 'POST', body: json({ note }) }),
+  denyBreakGlass: (id: string, note = '') => request<BreakGlassRecord>(`/break-glass/${encodeURIComponent(id)}/deny`, { method: 'POST', body: json({ note }) }),
+  revokeBreakGlass: (id: string, note = '') => request<BreakGlassRecord>(`/break-glass/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: json({ note }) }),
+  exchangeToken: (payload: { subjectToken?: string; audience: string; scope: string; ttlSeconds: number }) =>
+    request<{ access_token: string; token_type: string; expires_in: number; scope: string; audience: string; jti: string }>('/oauth/token-exchange', { method: 'POST', body: json({ grantType: 'urn:ietf:params:oauth:grant-type:token-exchange', ...payload }) }),
+  introspectToken: (token: string, audience?: string) =>
+    request<Record<string, unknown>>('/oauth/introspect', { method: 'POST', body: json({ token, audience: audience || null }) }),
+  revokeToken: (jti: string, subject = '', reason = 'Revoked by administrator') =>
+    request<{ revoked: boolean; jti: string }>('/oauth/revoke', { method: 'POST', body: json({ jti, subject, reason }) }),
+  listRevokedTokens: () => request<RevokedTokenRecord[]>('/oauth/revoked'),
+  listRolePolicies: (roleId: string) => request<RolePolicyLinkRecord[]>(`/roles/${encodeURIComponent(roleId)}/policies`),
+  attachRolePolicy: (roleId: string, policyId: string) => request<{ attached: boolean }>(`/roles/${encodeURIComponent(roleId)}/policies`, { method: 'POST', body: json({ policyId }) }),
+  detachRolePolicy: (roleId: string, policyId: string) => request<{ detached: boolean }>(`/roles/${encodeURIComponent(roleId)}/policies/${encodeURIComponent(policyId)}`, { method: 'DELETE' }),
+  listWebhooks: () => request<LifecycleWebhookRecord[]>('/lifecycle/webhooks'),
+  createWebhook: (payload: { name: string; url: string; events: string[]; signingSecret: string; enabled: boolean }) =>
+    request<LifecycleWebhookRecord>('/lifecycle/webhooks', { method: 'POST', body: json(payload) }),
+  testWebhook: (id: string) => request<{ success: boolean; message: string; webhook: LifecycleWebhookRecord }>(`/lifecycle/webhooks/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  deleteWebhook: (id: string) => request<{ deleted: boolean }>(`/lifecycle/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   resetPlatform: () => request<{ applicationsRemoved: number; tenantDatabasesRemoved: number }>('/platform/reset', { method: 'POST', body: json({ confirmation: 'FORMAT ALL DATA' }) }),
 }

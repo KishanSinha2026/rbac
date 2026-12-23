@@ -1,0 +1,218 @@
+"""Focused application integration, identity correlation, and enforcement tests."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+import httpx
+from fastapi import HTTPException
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from app.api import application, application_integration, directory, provisioning as provisioning_api
+from app.api.schemas import DecisionRequest
+from app.core.db import TenantBase
+from app.core.security import Principal
+from app.models import tenant as t
+from app.services import provisioning
+from app.services.identity_correlation import find_correlated_user
+from app.services.decisions import evaluate
+
+
+def _db():
+    engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(engine)
+    return Session(engine, expire_on_commit=False)
+
+
+def _app():
+    return SimpleNamespace(
+        id="app-1", name="Example", config={"url": "https://app.example.test", "backendFramework": "FastAPI", "integrationMethod": "Middleware"},
+        auth_config={}, authorization_config={}, validation_results={}, encrypted_auth_client_secret=None,
+        enforcement_mode="Disabled", status="Active",
+    )
+
+
+def _admin():
+    return Principal(subject="admin", email=None, client_id=None, platform_admin=True, claims={})
+
+
+def test_verified_guid_correlates_ad_user_and_keycloak_subject_without_email_merge(monkeypatch):
+    monkeypatch.setattr(provisioning.cache, "invalidate_app", lambda *_: None)
+    db = _db()
+    guid = str(uuid4())
+    ad_user = t.User(subject=guid, name="AD user", email="same@example.test", status="Active")
+    role = t.Role(name="Reader", status="Active", type="Custom")
+    resource = t.Resource(name="Projects", status="Active", type="API resource")
+    action = t.Action(name="read", status="Active", type="Action")
+    scope = t.Scope(name="Department", status="Active", type="Custom")
+    db.add_all([ad_user, role, resource, action, scope]); db.flush()
+    instance = t.ScopeInstance(scope_id=scope.id, value="engineering")
+    other_scope = t.ScopeInstance(scope_id=scope.id, value="finance")
+    link = t.ResourceAction(resource_id=resource.id, action_id=action.id)
+    db.add_all([instance, other_scope, link]); db.flush()
+    permission = t.Permission(name="projects:read", status="Active", type="Resource action", resource_action_id=link.id)
+    db.add(permission); db.flush()
+    db.add_all([t.RolePermission(role_id=role.id, permission_id=permission.id),
+                t.ProvisioningRule(name="Engineering", status="Active", role_id=role.id, scope_instance_id=instance.id),
+                t.UserIdentity(user_id=ad_user.id, provider_alias="ldap", external_id=guid, ad_object_guid=guid)])
+    db.commit()
+
+    result = provisioning.provision_user_on_login(
+        db, "app-1", subject="keycloak-sub", issuer="https://sso.example.test/realms/team",
+        ad_object_guid=guid, email="same@example.test",
+    )
+    assert result["userId"] == ad_user.id
+    assert db.scalar(select(t.UserIdentity).where(t.UserIdentity.subject == "keycloak-sub")).user_id == ad_user.id
+    assert evaluate(db, DecisionRequest(appId="app-1", principal="keycloak-sub", resource="Projects", action="read", scope="engineering"), verified_issuer="https://sso.example.test/realms/team").decision == "ALLOW"
+    assert evaluate(db, DecisionRequest(appId="app-1", principal="keycloak-sub", resource="Projects", action="read", scope="finance"), verified_issuer="https://sso.example.test/realms/team").decision == "DENY"
+    assert db.scalar(select(t.RoleScopeAssignment).where(t.RoleScopeAssignment.user_id == ad_user.id)).is_immutable is True
+
+
+def test_same_email_does_not_merge_unverified_users(monkeypatch):
+    monkeypatch.setattr(provisioning.cache, "invalidate_app", lambda *_: None)
+    db = _db()
+    old = t.User(subject="old-sub", name="Old", email="shared@example.test", status="Active")
+    role = t.Role(name="Reader", status="Active", type="Custom")
+    db.add_all([old, role]); db.flush()
+    db.add(t.ProvisioningRule(name="Default", status="Active", is_default=True, role_id=role.id)); db.commit()
+    result = provisioning.provision_user_on_login(db, "app-1", subject="new-sub", email="shared@example.test", issuer="https://issuer.example.test")
+    assert result["userId"] != old.id
+    assert db.scalar(select(t.User).where(t.User.subject == "old-sub")).id == old.id
+
+
+def test_same_subject_from_different_issuer_cannot_inherit_access():
+    db = _db()
+    user = t.User(subject="same-sub", name="User", status="Active")
+    db.add(user); db.flush()
+    db.add(t.UserIdentity(user_id=user.id, issuer="https://issuer-one.example", subject="same-sub")); db.commit()
+    with pytest.raises(HTTPException):
+        find_correlated_user(db, "same-sub", issuer="https://issuer-two.example")
+    result = evaluate(db, DecisionRequest(appId="app-1", principal="same-sub", resource="Projects", action="read"),
+                      verified_issuer="https://issuer-two.example")
+    assert result.decision == "DENY"
+
+
+def test_directory_sync_cannot_reactivate_deactivated_provisioned_user():
+    db = _db()
+    user = t.User(subject="user-sub", name="User", status="Paused", provisioned_at=datetime.now(timezone.utc))
+    db.add(user); db.commit()
+    directory.sync_selected_groups(
+        db, [{"id": "group-id", "name": "Group"}],
+        {"group-id": [{"id": "user-sub", "email": "user@example.test", "enabled": True}]},
+        source_name="keycloak",
+    )
+    assert user.status == "Paused"
+
+
+def test_self_provisioning_ignores_unverified_request_groups(monkeypatch):
+    app = _app()
+    monkeypatch.setattr(provisioning_api, "ensure_primary_application", lambda *_: app)
+    @contextmanager
+    def session(*_):
+        yield object()
+    monkeypatch.setattr(provisioning_api, "tenant_db", session)
+    captured = {}
+    monkeypatch.setattr(provisioning_api, "provision_user_on_login", lambda **kwargs: captured.update(kwargs) or {"provisioned": False})
+    actor = Principal(subject="verified-sub", email="verified@example.test", client_id="app-client", platform_admin=True,
+                      claims={"iss": "https://issuer.example.test", "application_id": "app-1"})
+    provisioning_api.provision_on_login(provisioning_api.LoginProvisionRequest(
+        email="forged@example.test", groups=["Admins"], identityProviderAlias="forged", attributes={"role": "admin"},
+    ), object(), actor)
+    assert captured["subject"] == "verified-sub"
+    assert captured["email"] == "verified@example.test"
+    assert captured["groups"] == []
+    assert captured["idp_alias"] is None
+
+
+def test_authentication_secret_not_returned_and_kit_contains_no_secret(monkeypatch):
+    app = _app()
+    audit = []
+    central = SimpleNamespace(add=audit.append, commit=lambda: None)
+    monkeypatch.setattr(application_integration, "ensure_primary_application", lambda *_: app)
+    monkeypatch.setattr(application_integration, "encrypt", lambda secret: "encrypted:" + secret)
+    body = application_integration.AuthenticationWrite(
+        clientId="app-client", clientType="confidential", clientSecret="unique-secret-value",
+        redirectUri="https://app.example.test/login", jwtIssuer="https://sso.example.test/realms/team",
+        jwtAudience="nexyom-access-api", jwksUrl="https://sso.example.test/certs",
+    )
+    result = application_integration.save_authentication(body, central, _admin())
+    assert result["hasClientSecret"] is True
+    assert "unique-secret-value" not in str(result)
+    app.authorization_config = {"rbacApiUrl": "https://rbac.example.test/api/v1"}
+    kit = application_integration.integration_kit(central, _admin())
+    assert "unique-secret-value" not in str(kit)
+    assert "localhost" not in str(kit)
+    compile(kit["files"]["fastapi_rbac.py"], "fastapi_rbac.py", "exec")
+
+
+def test_new_enforcement_cannot_bypass_missing_runtime_checks(monkeypatch):
+    app = _app()
+    central = SimpleNamespace(add=lambda *_: None, commit=lambda: None)
+    monkeypatch.setattr(application, "ensure_primary_application", lambda *_: app)
+    @contextmanager
+    def session(*_):
+        yield object()
+    monkeypatch.setattr(application, "tenant_db", session)
+    monkeypatch.setattr(application, "_readiness", lambda *_: {"ready": False, "checks": [{"label": "SSO runtime validation", "passed": False}]})
+    with pytest.raises(HTTPException) as error:
+        application.set_enforcement(application.EnforcementUpdate(mode="Enforced", confirm=True), central, _admin())
+    assert error.value.status_code == 422
+    assert app.enforcement_mode == "Disabled"
+
+
+def test_configuration_is_not_runtime_validation():
+    app = _app()
+    app.auth_config = {"clientId": "app-client"}
+    app.authorization_config = {"rbacApiUrl": "https://rbac.example.test/api/v1"}
+    app.validation_results = {"backend": {"status": "Passed", "checkedAt": "2026-01-01T00:00:00Z", "reason": "Healthy", "fingerprint": application_integration._fingerprint(app)}}
+    summary = application_integration.validation_summary(app)
+    assert summary["configurationComplete"] is True
+    assert summary["ready"] is False
+    assert next(item for item in summary["checks"] if item["id"] == "sso")["status"] == "Pending"
+
+
+def test_runtime_probe_checks_real_allow_deny_and_cross_scope(monkeypatch):
+    app = _app()
+    app.config["backendBaseUrl"] = "https://app.example.test"
+    app.auth_config = {"clientId": "app-client"}
+    central = SimpleNamespace(add=lambda *_: None, commit=lambda: None)
+    monkeypatch.setattr(application_integration, "ensure_primary_application", lambda *_: app)
+    db = _db()
+    @contextmanager
+    def tenant_session(*_):
+        yield db
+    monkeypatch.setattr(application_integration, "tenant_db", tenant_session)
+    monkeypatch.setattr(application_integration, "decode_token", lambda *_: Principal(
+        subject="verified-user", email=None, client_id="app-client", platform_admin=False,
+        claims={"application_id": "app-1", "iss": "https://issuer.example.test"},
+    ))
+    real_client = httpx.Client
+    seen = []
+    def respond(request):
+        seen.append(str(request.url))
+        outcome = "ALLOW" if request.url.path == "/allowed" else "DENY"
+        db.add(t.AuthorizationDecision(subject="verified-user", resource="Projects", action="read", decision=outcome, reason="Observed"))
+        db.commit()
+        return httpx.Response(200 if outcome == "ALLOW" else 403)
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(application_integration.httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+
+    result = application_integration.validate_runtime_request(
+        application_integration.RuntimeProbe(checkId="cross_scope", bearerToken="short-lived-user-token", path="/allowed", deniedPath="/forbidden"),
+        central, _admin(),
+    )
+    assert result["status"] == "Passed"
+    assert seen == ["https://app.example.test/allowed", "https://app.example.test/forbidden"]
+    assert "short-lived-user-token" not in str(app.validation_results)
+    assert application_integration.validation_summary(app)["ready"] is False
+    no_rbac_transport = httpx.MockTransport(lambda request: httpx.Response(403))
+    monkeypatch.setattr(application_integration.httpx, "Client", lambda **kwargs: real_client(transport=no_rbac_transport, **kwargs))
+    denied = application_integration.validate_runtime_request(
+        application_integration.RuntimeProbe(checkId="unauthorized", bearerToken="short-lived-user-token", path="/forbidden"),
+        central, _admin(),
+    )
+    assert denied["status"] == "Failed"
+    assert "no new RBAC decision" in denied["reason"]

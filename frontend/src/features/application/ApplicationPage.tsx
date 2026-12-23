@@ -5,11 +5,18 @@ import { api } from '../../lib/api'
 import { Badge, Button, ErrorState, Field, Loading, PageHeading } from '../../components/ui'
 import { useUI } from '../../app/store'
 import { ApplicationCredentialsPanel } from './ApplicationCredentialsPanel'
+import { AuthenticationPanel, AuthorizationPanel, IntegrationKitPanel, IntegrationValidationPanel } from './ApplicationIntegrationPanels'
+
+type Tab = 'general'|'authentication'|'authorization'|'credentials'|'kit'|'validation'
 
 export function ApplicationPage() {
   const { showToast } = useUI()
   const qc = useQueryClient()
+  const [tab, setTab] = useState<Tab>('general')
   const query = useQuery({ queryKey: ['primary-application'], queryFn: api.getApplication })
+  const authQ = useQuery({ queryKey: ['application-authentication'], queryFn: api.getApplicationAuthentication })
+  const authorizationQ = useQuery({ queryKey: ['application-authorization'], queryFn: api.getApplicationAuthorization })
+  const validationQ = useQuery({ queryKey: ['application-validation'], queryFn: api.getIntegrationValidation })
 
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -71,6 +78,17 @@ export function ApplicationPage() {
   if (query.isLoading) return <Loading />
   if (query.isError) return <ErrorState message={query.error.message} retry={() => query.refetch()} />
   const app = query.data!
+  const workflow: { label: string; tab: Tab; complete: boolean }[] = [
+    { label: 'Configure application', tab: 'general', complete: Boolean(app.config.backendBaseUrl) },
+    { label: 'Validate backend', tab: 'general', complete: validationQ.data?.checks.find(check => check.id === 'backend')?.status === 'Passed' },
+    { label: 'Configure authentication', tab: 'authentication', complete: Boolean(authQ.data?.configured) },
+    { label: 'Configure authorization', tab: 'authorization', complete: Boolean(authorizationQ.data?.configured) },
+    { label: 'Configure credentials', tab: 'credentials', complete: Boolean(app.credentials && (app.credentials.hasAccessKey || app.credentials.authMethod !== 'None')) },
+    { label: 'Generate integration kit', tab: 'kit', complete: validationQ.data?.checks.find(check => check.id === 'kit')?.status === 'Passed' },
+    { label: 'Deploy connected app', tab: 'kit', complete: Boolean(validationQ.data?.deployed) },
+    { label: 'Validate end to end', tab: 'validation', complete: Boolean(validationQ.data?.ready) },
+    { label: 'Activate enforcement', tab: 'authorization', complete: app.enforcementMode === 'Enforced' },
+  ]
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault()
@@ -83,14 +101,26 @@ export function ApplicationPage() {
         eyebrow="Single-application architecture"
         title="Application Configuration"
         description="Configure the single protected application, validate backend connectivity, and integrate authorization enforcement."
-        action={
+        action={tab === 'general' ?
           <div className="flex gap-2">
             <Button onClick={() => validate.mutate()} disabled={validate.isPending}><Plug size={15} />{validate.isPending ? 'Validating...' : 'Validate connection'}</Button>
             <Button variant="primary" onClick={handleSubmit} disabled={save.isPending}><Save size={15} />{save.isPending ? 'Saving...' : 'Save configuration'}</Button>
-          </div>
+          </div> : undefined
         }
       />
 
+      <div className="mb-5 flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-700">
+        {([['general', 'General'], ['authentication', 'Authentication'], ['authorization', 'Authorization'], ['credentials', 'Credentials'], ['kit', 'Integration Kit'], ['validation', 'Validation']] as [Tab, string][]).map(([id, label]) => <button key={id} onClick={() => setTab(id)} className={`border-b-2 px-4 py-2.5 text-xs font-semibold ${tab === id ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'}`}>{label}</button>)}
+      </div>
+
+      <div className="surface mb-5 rounded-lg p-4">
+        <p className="mb-3 text-xs font-bold">Integration workflow · Configuration is not deployment</p>
+        <div className="grid gap-2 sm:grid-cols-3 xl:grid-cols-9">{workflow.map((step, index) => <button key={step.label} onClick={() => setTab(step.tab)} className="rounded-md border border-slate-200 p-2 text-left text-xs dark:border-slate-700">
+          <span className="muted">{index + 1}.</span> {step.label}<br /><span className={step.complete ? 'text-emerald-600' : 'muted'}>{step.complete ? 'Complete' : 'Pending'}</span>
+        </button>)}</div>
+      </div>
+
+      {tab === 'general' && <>
       <div className="mb-5 grid gap-3 sm:grid-cols-4">
         <div className="surface rounded-lg p-4"><p className="section-title">Application ID</p><code className="mt-2 block truncate text-xs font-semibold">{app.id}</code></div>
         <div className="surface rounded-lg p-4"><p className="section-title">Deployment mode</p><p className="mt-2 text-sm font-bold">RBAC={app.deploymentMode}</p></div>
@@ -130,18 +160,12 @@ export function ApplicationPage() {
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Frontend URL (optional)"><input className="field" placeholder="https://app.example.com" value={url} onChange={e => setUrl(e.target.value)} /></Field>
-            <Field label="External Client ID / Reference"><input className="field" placeholder="my-app-client" value={clientId} onChange={e => setClientId(e.target.value)} /></Field>
           </div>
           <Field label="Backend Base URL" hint="Required. Production environments require HTTPS.">
             <input className="field" required placeholder="https://api.example.com" value={backendBaseUrl} onChange={e => setBackendBaseUrl(e.target.value)} />
           </Field>
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Backend Framework"><input className="field" required value={backendFramework} onChange={e => setBackendFramework(e.target.value)} /></Field>
-            <Field label="Integration Method">
-              <select className="field" value={integrationMethod} onChange={e => setIntegrationMethod(e.target.value as 'SDK'|'Middleware'|'Gateway')}>
-                <option>Middleware</option><option>SDK</option><option>Gateway</option>
-              </select>
-            </Field>
             <Field label="Health Check Path"><input className="field" placeholder="/health/live" value={healthCheckEndpoint} onChange={e => setHealthCheckEndpoint(e.target.value)} /></Field>
           </div>
           <div className="flex justify-end border-t border-slate-100 pt-4 dark:border-slate-700">
@@ -155,22 +179,15 @@ export function ApplicationPage() {
             <p className="mt-2 text-xs muted">Last validation: {app.lastValidatedAt ? new Date(app.lastValidatedAt).toLocaleString() : 'Never validated'}</p>
             <p className="mt-1 text-xs font-medium">{app.lastValidationMessage || 'Run "Validate connection" to verify backend health.'}</p>
           </div>
-          <div className="surface rounded-lg p-5">
-            <p className="text-sm font-bold">FastAPI Middleware Snippet</p>
-            <p className="mt-1 text-xs muted">Drop this middleware into your protected backend service.</p>
-            <pre className="mt-3 overflow-x-auto rounded-md bg-[#0b1628] p-3 text-[11px] text-slate-200">{`from app.middleware.enforcement import NexyomEnforcementMiddleware
-
-app.add_middleware(
-    NexyomEnforcementMiddleware,
-    rbac_api_url="http://localhost:8000",
-    app_id="${app.id}",
-    fail_closed=True,
-)`}</pre>
-          </div>
+          <div className="surface rounded-lg p-5 text-xs muted">A successful health check proves backend reachability only. Use Validation for SSO, JWT, provisioning, and authorization evidence.</div>
         </div>
       </div>
-
-      <ApplicationCredentialsPanel />
+      </>}
+      {tab === 'authentication' && <AuthenticationPanel />}
+      {tab === 'authorization' && <AuthorizationPanel app={app} />}
+      {tab === 'credentials' && <ApplicationCredentialsPanel />}
+      {tab === 'kit' && <IntegrationKitPanel />}
+      {tab === 'validation' && <IntegrationValidationPanel />}
     </>
   )
 }
