@@ -178,7 +178,7 @@ export function AppLayout() {
             <Button size="icon" variant="ghost" className="md:hidden" onClick={() => setSearchOpen(true)} aria-label="Search"><Search size={18} /></Button>
             {auth.live && (
               <Button size="sm" variant="danger" onClick={() => { setConfirmation(''); setFormatError(''); setFormatOpen(true) }} aria-label="Format all data">
-                <Trash2 size={15} /><span className="hidden xl:inline">Format data</span>
+                <Trash2 size={15} /><span className="hidden lg:inline">Format all data</span>
               </Button>
             )}
             <Button size="icon" variant="ghost" onClick={toggleTheme} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}>{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</Button>
@@ -227,7 +227,7 @@ export function AppLayout() {
         </div>
       )}
       <Dialog open={formatOpen} onOpenChange={open => { if (formatPending) return; setFormatOpen(open); if (!open) { setConfirmation(''); setFormatError('') } }} title="Format all platform data" description="This permanently removes all RBAC records and resets configuration." footer={<><Button type="button" onClick={() => { setFormatOpen(false); setConfirmation(''); setFormatError('') }} disabled={formatPending}>Cancel</Button><Button type="button" variant="danger" onClick={formatAllData} disabled={formatPending || confirmation !== 'FORMAT ALL DATA'}>{formatPending ? 'Formatting...' : 'Format all data'}</Button></>}>
-        <p className="text-sm muted">Users, roles, permissions, policies, settings, and audit records will be erased. The database schema and external identity accounts remain.</p>
+        <p className="text-sm muted">Users, roles, permissions, policies, settings, and audit records will be erased. The database schema and external identity accounts remain. A Keycloak bootstrap-admin role is required.</p>
         <label className="mt-4 block text-xs font-semibold">Type FORMAT ALL DATA to confirm<input className="field mt-2 w-full" value={confirmation} onChange={event => setConfirmation(event.target.value)} autoComplete="off" /></label>
         {formatError && <p role="alert" className="mt-3 text-xs font-medium text-red-700 dark:text-red-400">{formatError}</p>}
       </Dialog>

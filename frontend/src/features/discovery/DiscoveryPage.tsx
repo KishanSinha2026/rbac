@@ -31,6 +31,8 @@ export function DiscoveryPage() {
   const [action, setAction] = useState('')
   const [bulkResource, setBulkResource] = useState('')
   const [bulkAction, setBulkAction] = useState('')
+  const [bulkMode, setBulkMode] = useState<'per-endpoint'|'same'>('per-endpoint')
+  const [bulkPerEndpoint, setBulkPerEndpoint] = useState<Record<string, string>>({})
   const [spec, setSpec] = useState('')
   const [bulkJson, setBulkJson] = useState('')
 
@@ -62,6 +64,14 @@ export function DiscoveryPage() {
   const create = useMutation({ mutationFn: api.createEndpoint, onSuccess: () => { invalidate(); setOpen(null); setPath(''); setOperation(''); showToast('Endpoint registered') }, onError: (error: Error) => showToast(error.message) })
   const map = useMutation({ mutationFn: () => api.updateEndpoint(selected!.id, { resource, action }, appId), onSuccess: () => { invalidate(); setOpen(null); showToast('Endpoint mapping saved') }, onError: (error: Error) => showToast(error.message) })
   const bulk = useMutation({ mutationFn: () => api.bulkMapEndpoints({ appId, ids: selectedIds, resource: bulkResource, action: bulkAction }), onSuccess: result => { invalidate(); setOpen(null); setSelectedIds([]); showToast(`${result.mapped} endpoints mapped`) }, onError: (error: Error) => showToast(error.message) })
+  const bulkMulti = useMutation({
+    mutationFn: () => api.bulkMapEndpointsMulti({
+      appId,
+      mappings: selectedRows.map(row => ({ id: row.id, resource: bulkResource, action: bulkPerEndpoint[row.id] || '' })),
+    }),
+    onSuccess: result => { invalidate(); setOpen(null); setSelectedIds([]); setBulkPerEndpoint({}); showToast(`${result.mapped} endpoints mapped`) },
+    onError: (error: Error) => showToast(error.message),
+  })
   const importSpec = useMutation({
     mutationFn: async () => {
       const parsed = JSON.parse(spec) as { paths?: Record<string, unknown> }
@@ -94,6 +104,19 @@ export function DiscoveryPage() {
   const allVisibleSelected = selectableVisible.length > 0 && selectableVisible.every(item => selectedIds.includes(item.id))
   const bulkActions = resources.data?.find(item => item.name === bulkResource)?.tags || []
   const mappingActions = resources.data?.find(item => item.name === resource)?.tags || []
+  const suggestActionForMethod = (verb: string, available: string[]) => {
+    const map: Record<string, string[]> = { GET: ['read', 'view', 'list'], POST: ['create', 'write'], PUT: ['update', 'edit', 'write'], PATCH: ['update', 'edit', 'write'], DELETE: ['delete', 'remove'] }
+    return (map[verb.toUpperCase()] || []).find(candidate => available.includes(candidate)) || available[0] || ''
+  }
+  const handleBulkResourceChange = (nextResource: string) => {
+    setBulkResource(nextResource)
+    setBulkAction('')
+    const available = resources.data?.find(item => item.name === nextResource)?.tags || []
+    const suggested: Record<string, string> = {}
+    selectedRows.forEach(row => { suggested[row.id] = suggestActionForMethod(row.method, available) })
+    setBulkPerEndpoint(suggested)
+  }
+  const perEndpointReady = !!bulkResource && selectedRows.length > 0 && selectedRows.every(row => !!bulkPerEndpoint[row.id])
 
   function toggleOne(id: string) { setSelectedIds(ids => ids.includes(id) ? ids.filter(item => item !== id) : [...ids, id]) }
   function toggleVisible() { setSelectedIds(ids => allVisibleSelected ? ids.filter(id => !selectableVisible.some(item => item.id === id)) : [...new Set([...ids, ...selectableVisible.map(item => item.id)])]) }
@@ -143,7 +166,7 @@ export function DiscoveryPage() {
               </div>
               <div className="flex items-center gap-2">
                 {selectedIds.length > 0 && <span className="text-xs muted">{selectedIds.length} selected</span>}
-                <Button size="sm" variant="primary" disabled={!selectedIds.length} onClick={() => { setBulkResource(''); setBulkAction(''); setOpen('bulk') }}><Link2 size={14} />Map selected</Button>
+                <Button size="sm" variant="primary" disabled={!selectedIds.length} onClick={() => { setBulkResource(''); setBulkAction(''); setBulkPerEndpoint({}); setBulkMode('per-endpoint'); setOpen('bulk') }}><Link2 size={14} />Map selected</Button>
               </div>
             </div>
             {query.isLoading ? <div className="p-5"><Loading /></div> : query.isError ? <ErrorState message={query.error.message} retry={() => query.refetch()} /> : visible.length === 0 ? <EmptyState icon={Search} title="No endpoints found" description="Import an OpenAPI contract, sync APISIX routes, or register endpoints manually." /> : (
@@ -257,14 +280,62 @@ export function DiscoveryPage() {
         </div>
       </Dialog>
 
-      <Dialog open={open === 'bulk'} onOpenChange={() => setOpen(null)} title={`Map ${selectedIds.length} endpoints`} description="Atomically assign one resource-action pair to all selected endpoints." wide>
+      <Dialog open={open === 'bulk'} onOpenChange={() => setOpen(null)} title={`Map ${selectedIds.length} endpoints`} description="Choose one resource and assign either per-endpoint actions (auto-matched by HTTP method) or the same action for all." wide>
         <div className="space-y-4">
-          <div className="max-h-32 overflow-y-auto rounded-md border border-slate-200 p-3 text-xs dark:border-slate-700">{selectedRows.map(item => <div key={item.id} className="py-1 font-mono">{item.method} {item.path}</div>)}</div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Resource"><select className="field" value={bulkResource} onChange={e => { setBulkResource(e.target.value); setBulkAction('') }}><option value="">Choose a resource</option>{resources.data?.map(item => <option key={item.id}>{item.name}</option>)}</select></Field>
-            <Field label="Action"><select className="field" value={bulkAction} onChange={e => setBulkAction(e.target.value)} disabled={!bulkResource}><option value="">Choose an action</option>{bulkActions.map(item => <option key={item}>{item}</option>)}</select></Field>
+          <div className="flex gap-2">
+            <Button size="sm" variant={bulkMode === 'per-endpoint' ? 'primary' : 'secondary'} onClick={() => setBulkMode('per-endpoint')}>Per-endpoint actions (recommended)</Button>
+            <Button size="sm" variant={bulkMode === 'same' ? 'primary' : 'secondary'} onClick={() => setBulkMode('same')}>Same action for all</Button>
           </div>
-          <div className="flex justify-end gap-2"><Button onClick={() => setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!bulkResource || !bulkAction || bulk.isPending} onClick={() => bulk.mutate()}><Check size={15} />Map {selectedIds.length} endpoints</Button></div>
+
+          <Field label="Resource">
+            <select className="field" value={bulkResource} onChange={e => handleBulkResourceChange(e.target.value)}>
+              <option value="">Choose a resource</option>
+              {resources.data?.map(item => <option key={item.id}>{item.name}</option>)}
+            </select>
+          </Field>
+
+          {bulkMode === 'per-endpoint' ? (
+            <div className="max-h-60 divide-y divide-slate-100 overflow-y-auto rounded-md border border-slate-200 dark:divide-slate-700 dark:border-slate-700">
+              {selectedRows.map(item => (
+                <div key={item.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${item.method === 'GET' ? 'bg-blue-50 text-blue-700' : item.method === 'DELETE' ? 'bg-red-50 text-red-700' : 'bg-cyan-50 text-cyan-700'}`}>{item.method}</span>
+                    <span className="truncate font-mono">{item.path}</span>
+                  </div>
+                  <select
+                    className="field h-8 w-36 shrink-0 text-xs"
+                    disabled={!bulkResource}
+                    value={bulkPerEndpoint[item.id] || ''}
+                    onChange={e => setBulkPerEndpoint(cur => ({ ...cur, [item.id]: e.target.value }))}
+                  >
+                    <option value="">Choose action</option>
+                    {bulkActions.map(act => <option key={act} value={act}>{act}</option>)}
+                  </select>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <>
+              <div className="max-h-32 overflow-y-auto rounded-md border border-slate-200 p-3 text-xs dark:border-slate-700">
+                {selectedRows.map(item => <div key={item.id} className="py-1 font-mono">{item.method} {item.path}</div>)}
+              </div>
+              <Field label="Action">
+                <select className="field" value={bulkAction} onChange={e => setBulkAction(e.target.value)} disabled={!bulkResource}>
+                  <option value="">Choose an action</option>
+                  {bulkActions.map(item => <option key={item}>{item}</option>)}
+                </select>
+              </Field>
+            </>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <Button onClick={() => setOpen(null)}>Cancel</Button>
+            {bulkMode === 'per-endpoint' ? (
+              <Button variant="primary" disabled={!perEndpointReady || bulkMulti.isPending} onClick={() => bulkMulti.mutate()}><Check size={15} />{bulkMulti.isPending ? 'Mapping...' : `Map ${selectedIds.length} endpoints`}</Button>
+            ) : (
+              <Button variant="primary" disabled={!bulkResource || !bulkAction || bulk.isPending} onClick={() => bulk.mutate()}><Check size={15} />{bulk.isPending ? 'Mapping...' : `Map ${selectedIds.length} endpoints`}</Button>
+            )}
+          </div>
         </div>
       </Dialog>
     </>

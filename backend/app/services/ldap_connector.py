@@ -21,6 +21,12 @@ def _parse_ldap_timestamp(raw: str | None) -> str | None:
     return cleaned
 
 
+def _as_bool(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "on"}
+    return bool(value)
+
+
 class LDAPConnector:
     """Enterprise Active Directory / LDAP / LDAPS connector with TLS verification, pagination, and incremental sync."""
 
@@ -28,10 +34,12 @@ class LDAPConnector:
         settings = get_settings()
         cfg = config or {}
         self.url = str(cfg.get("url") or settings.ldap_url or "").strip()
-        self.use_ssl = bool(cfg.get("useSsl", settings.ldap_use_ssl))
-        self.start_tls = bool(cfg.get("startTls", settings.ldap_starttls))
-        self.tls_verify = bool(cfg.get("tlsVerify", settings.ldap_tls_verify))
+        parsed = urlparse(self.url) if self.url else None
+        self.use_ssl = _as_bool(cfg.get("useSsl", parsed.scheme == "ldaps" if parsed else settings.ldap_use_ssl))
+        self.start_tls = _as_bool(cfg.get("startTls", settings.ldap_starttls))
+        self.tls_verify = _as_bool(cfg.get("tlsVerify", settings.ldap_tls_verify))
         self.ca_cert_path = str(cfg.get("caCertPath") or settings.ldap_ca_cert_path or "").strip()
+        self.auth_method = str(cfg.get("authMethod") or "Simple").strip()
         self.bind_dn = str(cfg.get("bindDn") or settings.ldap_bind_dn or "").strip()
         self.bind_password = bind_password if bind_password is not None else settings.ldap_bind_password
         self.base_dn = str(cfg.get("baseDn") or settings.ldap_base_dn or "").strip()
@@ -44,9 +52,16 @@ class LDAPConnector:
         self.name_attr = str(cfg.get("nameAttr") or settings.ldap_name_attr).strip()
         self.group_name_attr = str(cfg.get("groupNameAttr") or settings.ldap_group_name_attr).strip()
         self.group_member_attr = str(cfg.get("groupMemberAttr") or settings.ldap_group_member_attr).strip()
-        self.page_size = max(1, min(int(cfg.get("pageSize") or settings.ldap_page_size or 500), 1000))
+        try:
+            self.page_size = int(cfg.get("pageSize") or settings.ldap_page_size or 500)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="LDAP page size must be a number from 1 to 1000") from exc
+        if not 1 <= self.page_size <= 1000:
+            raise HTTPException(status_code=422, detail="LDAP page size must be a number from 1 to 1000")
+        self.group_scope = str(cfg.get("groupScope") or "all").strip()
+        selected = cfg.get("selectedGroupDns") or []
+        self.selected_group_dns = {dn.strip().lower() for dn in selected if isinstance(dn, str) and dn.strip()} if isinstance(selected, list) else set()
 
-        parsed = urlparse(self.url) if self.url else None
         if parsed and parsed.scheme == "ldaps":
             self.use_ssl = True
 
@@ -56,6 +71,18 @@ class LDAPConnector:
         parsed = urlparse(self.url)
         if parsed.scheme not in {"ldap", "ldaps"} or not parsed.hostname:
             raise HTTPException(status_code=422, detail="LDAP URL must start with ldap:// or ldaps://")
+        if parsed.scheme == "ldap" and self.use_ssl:
+            raise HTTPException(status_code=422, detail="Use an ldaps:// URL for TLS from connection")
+        if self.start_tls and self.use_ssl:
+            raise HTTPException(status_code=422, detail="Choose either LDAPS or StartTLS, not both")
+        if self.auth_method not in {"Simple", "NTLM", "Anonymous"}:
+            raise HTTPException(status_code=422, detail="Unsupported LDAP bind method")
+        if self.auth_method != "Anonymous" and (not self.bind_dn or not self.bind_password):
+            raise HTTPException(status_code=422, detail="Bind identity and password are required for this LDAP connection")
+        if self.group_scope not in {"all", "selected"}:
+            raise HTTPException(status_code=422, detail="Invalid LDAP group scope")
+        if self.group_scope == "selected" and not self.selected_group_dns:
+            raise HTTPException(status_code=422, detail="Choose at least one AD group distinguished name")
         if not self.base_dn and not (self.user_base_dn and self.group_base_dn):
             raise HTTPException(status_code=422, detail="Base DN is required for AD/LDAP synchronization")
 
@@ -73,8 +100,9 @@ class LDAPConnector:
         server = ldap3.Server(parsed.hostname, port=port, use_ssl=self.use_ssl, tls=tls, connect_timeout=8, get_info=ldap3.BASE)
         conn = ldap3.Connection(
             server,
-            user=self.bind_dn or None,
-            password=self.bind_password or None,
+            user=self.bind_dn if self.auth_method != "Anonymous" else None,
+            password=self.bind_password if self.auth_method != "Anonymous" else None,
+            authentication={"Simple": ldap3.SIMPLE, "NTLM": ldap3.NTLM, "Anonymous": ldap3.ANONYMOUS}[self.auth_method],
             auto_bind=False,
             raise_exceptions=False,
             receive_timeout=10,
@@ -138,6 +166,18 @@ class LDAPConnector:
                 break
         return results
 
+    def list_groups(self) -> list[dict]:
+        """Discover groups for explicit selection without importing users or memberships."""
+        conn = self._connect()
+        try:
+            rows = self._paged_search(conn, self.group_base_dn, self.group_filter, [self.group_name_attr, "description"])
+            return [
+                {"dn": str(row["_dn"]), "name": str((row.get(self.group_name_attr) or [row["_dn"]])[0])}
+                for row in rows if row.get("_dn")
+            ]
+        finally:
+            conn.unbind()
+
     def fetch_directory(self, since_cursor: str | None = None) -> dict:
         """Fetch paginated users, groups, and group memberships from AD/LDAP. Supports incremental whenChanged cursor."""
         conn = self._connect()
@@ -188,6 +228,8 @@ class LDAPConnector:
             memberships: dict[str, list[dict]] = {}
             for raw in raw_groups:
                 dn = raw.get("_dn", "")
+                if self.group_scope == "selected" and str(dn).strip().lower() not in self.selected_group_dns:
+                    continue
                 gid = _normalize_ldap_guid((raw.get(self.user_id_attr) or [dn])[0])
                 gname = str((raw.get(self.group_name_attr) or [gid])[0] or gid).strip()
                 desc = str((raw.get("description") or ["Synced from AD/LDAP"])[0] or "Synced from AD/LDAP")

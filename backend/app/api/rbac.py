@@ -22,9 +22,11 @@ from app.models.tenant import (
     ScopeInstance,
     ScopeType,
     User,
+    UserGroup,
     UserRole,
 )
 from app.services.cache import cache
+from app.services.provisioning import scope_instance_has_immutable_references
 from app.services.tenants import ensure_primary_application, tenant_db
 
 
@@ -58,6 +60,11 @@ class ScopedGroupAssignmentWrite(BaseModel):
     groupId: str
     roleId: str
     scopeInstanceId: str | None = None
+
+
+class GroupMembershipWrite(BaseModel):
+    userId: str
+    groupId: str
 
 
 class ResourceScopeToggleWrite(BaseModel):
@@ -135,6 +142,8 @@ def delete_scope_type(type_id: str, central: Session = Depends(get_central_db), 
         row = db.get(ScopeType, type_id)
         if not row:
             raise HTTPException(status_code=404, detail="Scope type not found")
+        if row.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System scope types cannot be deleted")
         db.delete(row)
         db.add(AuditEvent(actor=actor.subject, action="scope-type:delete", target=type_id, result="Changed", source="Admin API", category="RBAC"))
         db.commit()
@@ -194,6 +203,26 @@ def create_primary_scope_instance(scope_id: str, body: ScopeInstanceWrite, centr
         return {"id": row.id, "value": row.value, "parentId": row.parent_id}
 
 
+@router.get("/scope-instances")
+def list_all_scope_instances(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        scopes = {s.id: s.name for s in db.scalars(select(Scope)).all()}
+        rows = db.scalars(select(ScopeInstance).order_by(ScopeInstance.value.asc())).all()
+        return [
+            {
+                "id": r.id,
+                "scopeId": r.scope_id,
+                "scopeName": scopes.get(r.scope_id, ""),
+                "value": r.value,
+                "displayName": r.display_name or r.value,
+                "parentId": r.parent_id,
+                "inheritFromParent": r.inherit_from_parent,
+            }
+            for r in rows
+        ]
+
+
 @router.delete("/scope-instances/{instance_id}")
 def delete_scope_instance(instance_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
@@ -201,6 +230,10 @@ def delete_scope_instance(instance_id: str, central: Session = Depends(get_centr
         row = db.get(ScopeInstance, instance_id)
         if not row:
             raise HTTPException(status_code=404, detail="Scope instance not found")
+        if scope_instance_has_immutable_references(db, instance_id):
+            db.add(AuditEvent(actor=actor.subject, action="scope-instance:delete-blocked-immutable", target=instance_id, result="Denied", source="Admin API", category="Security"))
+            db.commit()
+            raise HTTPException(status_code=409, detail="Cannot delete scope instance referenced by immutable assignments or provisioning rules")
         db.delete(row)
         db.add(AuditEvent(actor=actor.subject, action="scope-instance:delete", target=instance_id, result="Changed", source="Admin API", category="RBAC"))
         cache.invalidate_app(app.id)
@@ -282,17 +315,41 @@ def list_assignments(central: Session = Depends(get_central_db), actor: Principa
 
         return {
             "userAssignments": [
-                {"id": x.id, "kind": "user-global", "userId": x.user_id, "userName": uname(x.user_id), "roleId": x.role_id, "roleName": rname(x.role_id), "scopeInstanceId": None, "scopeValue": "Global"}
+                {
+                    "id": x.id,
+                    "kind": "user-global",
+                    "userId": x.user_id,
+                    "userName": uname(x.user_id),
+                    "roleId": x.role_id,
+                    "roleName": rname(x.role_id),
+                    "scopeInstanceId": None,
+                    "scopeValue": "Global",
+                    "isImmutable": bool(getattr(x, "is_immutable", False)),
+                    "managedBy": getattr(x, "managed_by", "Manual"),
+                    "provisioningRuleId": getattr(x, "provisioning_rule_id", None),
+                }
                 for x in user_global
             ] + [
-                {"id": x.id, "kind": "user-scoped", "userId": x.user_id, "userName": uname(x.user_id), "roleId": x.role_id, "roleName": rname(x.role_id), "scopeInstanceId": x.scope_instance_id, "scopeValue": sname(x.scope_instance_id)}
+                {
+                    "id": x.id,
+                    "kind": "user-scoped",
+                    "userId": x.user_id,
+                    "userName": uname(x.user_id),
+                    "roleId": x.role_id,
+                    "roleName": rname(x.role_id),
+                    "scopeInstanceId": x.scope_instance_id,
+                    "scopeValue": sname(x.scope_instance_id),
+                    "isImmutable": bool(getattr(x, "is_immutable", False)),
+                    "managedBy": getattr(x, "managed_by", "Manual"),
+                    "provisioningRuleId": getattr(x, "provisioning_rule_id", None),
+                }
                 for x in user_scoped
             ],
             "groupAssignments": [
-                {"id": x.id, "kind": "group-global", "groupId": x.group_id, "groupName": gname(x.group_id), "roleId": x.role_id, "roleName": rname(x.role_id), "scopeInstanceId": None, "scopeValue": "Global"}
+                {"id": x.id, "kind": "group-global", "groupId": x.group_id, "groupName": gname(x.group_id), "roleId": x.role_id, "roleName": rname(x.role_id), "scopeInstanceId": None, "scopeValue": "Global", "isImmutable": False, "managedBy": "Manual"}
                 for x in group_global
             ] + [
-                {"id": x.id, "kind": "group-scoped", "groupId": x.group_id, "groupName": gname(x.group_id), "roleId": x.role_id, "roleName": rname(x.role_id), "scopeInstanceId": x.scope_instance_id, "scopeValue": sname(x.scope_instance_id)}
+                {"id": x.id, "kind": "group-scoped", "groupId": x.group_id, "groupName": gname(x.group_id), "roleId": x.role_id, "roleName": rname(x.role_id), "scopeInstanceId": x.scope_instance_id, "scopeValue": sname(x.scope_instance_id), "isImmutable": False, "managedBy": "Manual"}
                 for x in group_scoped
             ],
         }
@@ -366,8 +423,74 @@ def delete_assignment(kind: str, assignment_id: str, central: Session = Depends(
         row = db.get(model, assignment_id)
         if not row:
             raise HTTPException(status_code=404, detail="Assignment not found")
+        if getattr(row, "is_immutable", False):
+            db.add(AuditEvent(
+                actor=actor.subject,
+                action="assignment:immutable-modify-blocked",
+                target=assignment_id,
+                result="Denied",
+                source="Admin API",
+                category="Security",
+                metadata_json={"kind": kind, "managedBy": getattr(row, "managed_by", "System")},
+            ))
+            db.commit()
+            raise HTTPException(status_code=403, detail="System-managed immutable assignment cannot be modified or deleted")
         db.delete(row)
         db.add(AuditEvent(actor=actor.subject, action=f"role:revoke-{kind}", target=assignment_id, result="Changed", source="Admin API", category="RBAC"))
+        cache.invalidate_app(app.id)
+        db.commit()
+    return {"success": True}
+
+
+@router.get("/group-memberships")
+def list_group_memberships(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        rows = db.scalars(select(UserGroup)).all()
+        users = {u.id: u.name for u in db.scalars(select(User)).all()}
+        groups = {g.id: g.name for g in db.scalars(select(Group)).all()}
+        return [
+            {
+                "id": r.id,
+                "userId": r.user_id,
+                "userName": users.get(r.user_id, r.user_id),
+                "groupId": r.group_id,
+                "groupName": groups.get(r.group_id, r.group_id),
+                "createdAt": r.created_at,
+            }
+            for r in rows
+        ]
+
+
+@router.post("/group-memberships", status_code=201)
+def add_group_membership(body: GroupMembershipWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        user, group = db.get(User, body.userId), db.get(Group, body.groupId)
+        if not user or not group:
+            raise HTTPException(status_code=422, detail="Unknown user or group")
+        row = UserGroup(user_id=user.id, group_id=group.id)
+        db.add(row)
+        try:
+            db.flush()
+            db.add(AuditEvent(actor=actor.subject, action="group-member:add", target=f"{user.name}:{group.name}", result="Changed", source="Admin API", category="RBAC"))
+            cache.invalidate_app(app.id)
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="User is already a member of this group") from exc
+        return {"id": row.id, "added": True}
+
+
+@router.delete("/group-memberships/{membership_id}")
+def remove_group_membership(membership_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        row = db.get(UserGroup, membership_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Group membership not found")
+        db.delete(row)
+        db.add(AuditEvent(actor=actor.subject, action="group-member:remove", target=membership_id, result="Changed", source="Admin API", category="RBAC"))
         cache.invalidate_app(app.id)
         db.commit()
     return {"success": True}

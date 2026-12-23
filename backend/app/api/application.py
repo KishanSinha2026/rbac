@@ -35,6 +35,7 @@ from app.models.tenant import (
 )
 from app.services.catalog import check_application_connection
 from app.services.tenants import ensure_primary_application, tenant_db
+from app.services.vault_client import VaultClient, decrypt_dict, encrypt_dict, generate_access_key
 
 
 router = APIRouter(tags=["Single-Application & Setup"])
@@ -51,6 +52,64 @@ class PrimaryAppUpdate(BaseModel):
 class EnforcementUpdate(BaseModel):
     mode: Literal["Disabled", "Shadow", "Enforced"]
     confirm: bool = False
+
+
+class ApplicationCredentialsUpdate(BaseModel):
+    authMethod: Literal["None", "API Key", "Bearer Token", "Basic Auth", "Client Credentials", "Vault"] = "None"
+    headerName: str = Field(default="X-API-Key", max_length=120)
+    secretKey: str = ""
+    bearerToken: str = ""
+    username: str = ""
+    password: str = ""
+    tokenUrl: str = ""
+    clientId: str = ""
+    clientSecret: str = ""
+    scopes: str = ""
+    vaultEnabled: bool = False
+    vaultUrl: str = ""
+    vaultMount: str = Field(default="secret", max_length=120)
+    vaultSecretPath: str = Field(default="", max_length=240)
+    vaultNamespace: str = Field(default="", max_length=120)
+    vaultAuthMethod: Literal["Token", "AppRole"] = "Token"
+    vaultVerifyTls: bool = True
+    vaultToken: str = ""
+    vaultRoleId: str = ""
+    vaultSecretId: str = ""
+    vaultSecretKeyField: str = Field(default="api_key", max_length=120)
+    vaultHeaderName: str = Field(default="X-API-Key", max_length=120)
+
+
+def _serialize_credentials_summary(app: Application) -> dict:
+    creds = decrypt_dict(app.encrypted_credentials)
+    vault_secrets = decrypt_dict(app.encrypted_vault_secret)
+    vcfg = app.vault_config or {}
+    return {
+        "authMethod": app.auth_method or "None",
+        "headerName": str(creds.get("headerName") or "X-API-Key"),
+        "hasSecretKey": bool(creds.get("secretKey")),
+        "hasBearerToken": bool(creds.get("bearerToken")),
+        "username": str(creds.get("username") or ""),
+        "hasPassword": bool(creds.get("password")),
+        "tokenUrl": str(creds.get("tokenUrl") or ""),
+        "clientId": str(creds.get("clientId") or ""),
+        "hasClientSecret": bool(creds.get("clientSecret")),
+        "scopes": str(creds.get("scopes") or ""),
+        "vaultEnabled": bool(app.vault_enabled),
+        "vaultUrl": str(vcfg.get("url") or ""),
+        "vaultMount": str(vcfg.get("mount") or "secret"),
+        "vaultSecretPath": str(vcfg.get("secretPath") or ""),
+        "vaultNamespace": str(vcfg.get("namespace") or ""),
+        "vaultAuthMethod": str(vcfg.get("authMethod") or "Token"),
+        "vaultVerifyTls": bool(vcfg.get("verifyTls", True)),
+        "vaultRoleId": str(vcfg.get("roleId") or ""),
+        "hasVaultToken": bool(vault_secrets.get("token")),
+        "hasVaultSecretId": bool(vault_secrets.get("secretId")),
+        "vaultSecretKeyField": str(vcfg.get("secretKeyField") or "api_key"),
+        "vaultHeaderName": str(vcfg.get("headerName") or "X-API-Key"),
+        "hasAccessKey": bool(app.access_key_hash),
+        "accessKeyPrefix": app.access_key_prefix,
+        "accessKeyCreatedAt": app.access_key_created_at,
+    }
 
 
 def _serialize_app(app: Application) -> dict:
@@ -70,6 +129,7 @@ def _serialize_app(app: Application) -> dict:
         "lastValidationStatus": app.last_validation_status,
         "lastValidationMessage": app.last_validation_message,
         "config": redact_sensitive(app.config or {}),
+        "credentials": _serialize_credentials_summary(app),
         "updatedAt": app.updated_at,
     }
 
@@ -115,6 +175,112 @@ def validate_primary_app(central: Session = Depends(get_central_db), actor: Prin
     ))
     central.commit()
     return {**result, "validatedAt": app.last_validated_at, "status": app.last_validation_status}
+
+
+@router.get("/application/credentials")
+def get_application_credentials(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    return _serialize_credentials_summary(app)
+
+
+@router.put("/application/credentials")
+def update_application_credentials(body: ApplicationCredentialsUpdate, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    existing_creds = decrypt_dict(app.encrypted_credentials)
+    existing_vault = decrypt_dict(app.encrypted_vault_secret)
+
+    new_creds = {
+        "headerName": body.headerName.strip() or "X-API-Key",
+        "secretKey": body.secretKey if body.secretKey else existing_creds.get("secretKey", ""),
+        "bearerToken": body.bearerToken if body.bearerToken else existing_creds.get("bearerToken", ""),
+        "username": body.username.strip() if body.username else existing_creds.get("username", ""),
+        "password": body.password if body.password else existing_creds.get("password", ""),
+        "tokenUrl": body.tokenUrl.strip(),
+        "clientId": body.clientId.strip(),
+        "clientSecret": body.clientSecret if body.clientSecret else existing_creds.get("clientSecret", ""),
+        "scopes": body.scopes.strip(),
+    }
+    new_vault_secrets = {
+        "token": body.vaultToken if body.vaultToken else existing_vault.get("token", ""),
+        "secretId": body.vaultSecretId if body.vaultSecretId else existing_vault.get("secretId", ""),
+    }
+
+    app.auth_method = body.authMethod
+    app.encrypted_credentials = encrypt_dict(new_creds)
+    app.vault_enabled = body.vaultEnabled or (body.authMethod == "Vault")
+    app.vault_config = {
+        "url": body.vaultUrl.strip().rstrip("/"),
+        "mount": body.vaultMount.strip().strip("/") or "secret",
+        "secretPath": body.vaultSecretPath.strip().strip("/"),
+        "namespace": body.vaultNamespace.strip(),
+        "authMethod": body.vaultAuthMethod,
+        "verifyTls": body.vaultVerifyTls,
+        "roleId": body.vaultRoleId.strip(),
+        "secretKeyField": body.vaultSecretKeyField.strip() or "api_key",
+        "headerName": body.vaultHeaderName.strip() or "X-API-Key",
+    }
+    app.encrypted_vault_secret = encrypt_dict(new_vault_secrets)
+
+    central.add(PlatformAuditLog(
+        actor_subject=actor.subject,
+        action="application:credentials-update",
+        target=app.id,
+        result="Changed",
+        metadata_json={"authMethod": app.auth_method, "vaultEnabled": app.vault_enabled, "vaultUrl": app.vault_config["url"]},
+    ))
+    central.commit()
+    return _serialize_credentials_summary(app)
+
+
+@router.post("/application/vault/test")
+def test_application_vault(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    vault_secrets = decrypt_dict(app.encrypted_vault_secret)
+    result = VaultClient(app.vault_config or {}, vault_secrets).test_connection()
+    central.add(PlatformAuditLog(
+        actor_subject=actor.subject,
+        action="application:vault-test",
+        target=app.id,
+        result="Allowed" if result["success"] else "Denied",
+        metadata_json={"message": result["message"], "keyCount": len(result.get("availableKeys", []))},
+    ))
+    central.commit()
+    return result
+
+
+@router.post("/application/access-key/rotate")
+def rotate_application_access_key(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    """Generate or rotate the application's RBAC access secret key. Plaintext is returned ONCE."""
+    app = ensure_primary_application(central, actor.subject)
+    raw_key, prefix, digest = generate_access_key()
+    app.access_key_prefix = prefix
+    app.access_key_hash = digest
+    app.access_key_created_at = datetime.now(timezone.utc)
+    central.add(PlatformAuditLog(
+        actor_subject=actor.subject,
+        action="application:access-key-rotate",
+        target=app.id,
+        result="Changed",
+        metadata_json={"prefix": prefix},
+    ))
+    central.commit()
+    return {"accessKey": raw_key, "prefix": prefix, "createdAt": app.access_key_created_at}
+
+
+@router.delete("/application/access-key")
+def revoke_application_access_key(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    app.access_key_prefix = None
+    app.access_key_hash = None
+    app.access_key_created_at = None
+    central.add(PlatformAuditLog(
+        actor_subject=actor.subject,
+        action="application:access-key-revoke",
+        target=app.id,
+        result="Changed",
+    ))
+    central.commit()
+    return {"revoked": True}
 
 
 def _readiness(app: Application, central: Session, db: Session) -> dict:
@@ -281,7 +447,7 @@ def setup_status(central: Session = Depends(get_central_db), actor: Principal = 
             "step": 5,
             "key": "auth_policies",
             "title": "Authentication & Security Policies",
-            "description": "Review PKCE, Client Credentials, MFA, password policies, tokens, and session controls (respects AD-managed policies).",
+            "description": "Review Client Credentials, MFA, tokens, and session controls (respects AD-managed policies).",
             "status": "Complete" if sec_policy else "Pending",
             "detail": ("AD-managed (read-only)" if settings.is_on_premises and settings.ldap_ad_managed_policies else "Configured") if sec_policy else "Using platform defaults",
             "route": "/identity",

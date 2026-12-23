@@ -30,7 +30,36 @@ export interface PrimaryApplication {
     integrationMethod: 'SDK'|'Middleware'|'Gateway'
     healthCheckEndpoint?: string
   }
+  credentials?: ApplicationCredentials
   updatedAt?: string|null
+}
+
+export interface ApplicationCredentials {
+  authMethod: 'None'|'API Key'|'Bearer Token'|'Basic Auth'|'Client Credentials'|'Vault'
+  headerName: string
+  hasSecretKey: boolean
+  hasBearerToken: boolean
+  username: string
+  hasPassword: boolean
+  tokenUrl: string
+  clientId: string
+  hasClientSecret: boolean
+  scopes: string
+  vaultEnabled: boolean
+  vaultUrl: string
+  vaultMount: string
+  vaultSecretPath: string
+  vaultNamespace: string
+  vaultAuthMethod: 'Token'|'AppRole'
+  vaultVerifyTls: boolean
+  vaultRoleId: string
+  hasVaultToken: boolean
+  hasVaultSecretId: boolean
+  vaultSecretKeyField: string
+  vaultHeaderName: string
+  hasAccessKey: boolean
+  accessKeyPrefix?: string|null
+  accessKeyCreatedAt?: string|null
 }
 
 export interface SetupStep {
@@ -88,12 +117,9 @@ export interface SecurityPolicyData {
   adManaged: boolean
   adManagedNotice?: string|null
   policy: {
-    pkceEnabled: boolean
-    pkceMethod: 'S256'
     clientCredentialsEnabled: boolean
     mfaRequired: boolean
     mfaMethods: string[]
-    passwordPolicy: Record<string, unknown>
     tokenPolicy: Record<string, unknown>
     sessionPolicy: Record<string, unknown>
   }
@@ -171,11 +197,31 @@ export interface ScopeTypeItem {
 export interface ScopeInstanceItem {
   id: string
   scopeId: string
+  scopeName?: string
   value: string
   displayName: string
   parentId?: string|null
   inheritFromParent: boolean
-  metadata: Record<string, unknown>
+  metadata?: Record<string, unknown>
+}
+
+export interface ProvisioningRule {
+  id: string
+  name: string
+  description: string
+  priority: number
+  isDefault: boolean
+  status: 'Active'|'Paused'|'Draft'
+  identityProviderAlias?: string|null
+  directoryGroup?: string|null
+  attributeKey?: string|null
+  attributeOperator: 'eq'|'ne'|'contains'|'starts_with'|'in'
+  attributeValue?: string|null
+  roleId: string
+  roleName: string
+  scopeInstanceId?: string|null
+  scopeValue: string
+  updatedAt?: string|null
 }
 
 export interface MetricsSummary {

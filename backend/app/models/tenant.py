@@ -13,6 +13,11 @@ class User(DisplayMixin, TenantBase):
     external_source: Mapped[str | None] = mapped_column(String(40), index=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     deleted_in_source: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    provisioned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    provisioned_by_rule_id: Mapped[str | None] = mapped_column(String(36))
+    access_revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    revoked_reason: Mapped[str | None] = mapped_column(Text)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Group(DisplayMixin, TenantBase):
@@ -69,6 +74,9 @@ class UserRole(IdMixin, TimestampMixin, TenantBase):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True)
     assigned_by: Mapped[str] = mapped_column(String(180), nullable=False)
+    is_immutable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    managed_by: Mapped[str] = mapped_column(String(24), default="Manual", nullable=False)
+    provisioning_rule_id: Mapped[str | None] = mapped_column(String(36))
 
 
 class RolePermission(IdMixin, TimestampMixin, TenantBase):
@@ -111,6 +119,22 @@ class RoleScopeAssignment(IdMixin, TimestampMixin, TenantBase):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False)
     scope_instance_id: Mapped[str] = mapped_column(ForeignKey("scope_instances.id", ondelete="CASCADE"), nullable=False, index=True)
+    is_immutable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    managed_by: Mapped[str] = mapped_column(String(24), default="Manual", nullable=False)
+    provisioning_rule_id: Mapped[str | None] = mapped_column(String(36))
+
+
+class ProvisioningRule(DisplayMixin, TenantBase):
+    __tablename__ = "provisioning_rules"
+    priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False, index=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    identity_provider_alias: Mapped[str | None] = mapped_column(String(120), index=True)
+    directory_group: Mapped[str | None] = mapped_column(String(240), index=True)
+    attribute_key: Mapped[str | None] = mapped_column(String(180))
+    attribute_operator: Mapped[str] = mapped_column(String(20), default="eq", nullable=False)
+    attribute_value: Mapped[str | None] = mapped_column(String(500))
+    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="RESTRICT"), nullable=False, index=True)
+    scope_instance_id: Mapped[str | None] = mapped_column(ForeignKey("scope_instances.id", ondelete="RESTRICT"), index=True)
 
 
 class GroupRoleScopeAssignment(IdMixin, TimestampMixin, TenantBase):

@@ -13,6 +13,7 @@ from app.api import (
     governance,
     identity,
     operations,
+    provisioning,
     rbac,
 )
 from app.core.config import get_settings
@@ -40,6 +41,7 @@ app.add_middleware(
 for router in (
     application.router,
     identity.router,
+    provisioning.router,
     apisix_discovery.router,
     authz_discovery.router,
     rbac.router,

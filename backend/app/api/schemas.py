@@ -122,6 +122,25 @@ class EndpointBulkMap(BaseModel):
         return value
 
 
+class EndpointMappingPair(BaseModel):
+    id: str = Field(min_length=1)
+    resource: str = Field(min_length=1)
+    action: str = Field(min_length=1)
+
+
+class EndpointBulkMapMulti(BaseModel):
+    appId: str = Field(default="primary", min_length=1)
+    mappings: list[EndpointMappingPair] = Field(min_length=1, max_length=100)
+
+    @field_validator("mappings")
+    @classmethod
+    def unique_mapping_ids(cls, value: list[EndpointMappingPair]) -> list[EndpointMappingPair]:
+        ids = [item.id for item in value]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Endpoint IDs must be unique")
+        return value
+
+
 class ResourceImport(BaseModel):
     name: str = Field(min_length=2, max_length=180)
     description: str = ""

@@ -1,14 +1,15 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, Lock, Plus, RefreshCw, ShieldAlert, Trash2, XCircle, Zap } from 'lucide-react'
+import { CheckCircle2, Plus, RefreshCw, Trash2, XCircle, Zap } from 'lucide-react'
 import { api } from '../../lib/api'
 import type { IdentityProviderRecord } from '../../lib/types'
 import { Badge, Button, Dialog, EmptyState, ErrorState, Field, Loading, PageHeading } from '../../components/ui'
 import { useUI } from '../../app/store'
+import { ProvisioningRulesTab } from './ProvisioningRulesTab'
 
 const PROVIDER_TYPES = ['Keycloak', 'AD / LDAP / LDAPS', 'Microsoft Entra ID', 'Okta', 'Google Workspace', 'Other OIDC', 'SAML 2.0'] as const
 
-type Tab = 'providers' | 'sync' | 'security'
+type Tab = 'providers' | 'provisioning' | 'sync'
 
 export function IdentityPage() {
   const { showToast } = useUI()
@@ -17,7 +18,6 @@ export function IdentityPage() {
   const modeQ = useQuery({ queryKey: ['identity-mode'], queryFn: api.identityMode })
   const providersQ = useQuery({ queryKey: ['identity-providers-v2'], queryFn: api.listIdentityProviders })
   const syncHistoryQ = useQuery({ queryKey: ['directory-sync-history'], queryFn: api.directorySyncHistory })
-  const policyQ = useQuery({ queryKey: ['security-policies'], queryFn: api.getSecurityPolicies })
 
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<IdentityProviderRecord | null>(null)
@@ -28,32 +28,14 @@ export function IdentityPage() {
   const [isPrimary, setIsPrimary] = useState(false)
   const [description, setDescription] = useState('')
   const [cfg, setCfg] = useState<Record<string, string>>({})
+  const [groupDnsText, setGroupDnsText] = useState('')
+  const selectedGroupDns = [...new Set(groupDnsText.split(/\r?\n/).map(dn => dn.trim()).filter(Boolean))]
+  const [availableAdGroups, setAvailableAdGroups] = useState<{ dn: string; name: string }[]>([])
+  const [groupSearch, setGroupSearch] = useState('')
   const [testResults, setTestResults] = useState<Record<string, { success: boolean; message: string }>>({})
+  const [syncSource, setSyncSource] = useState<'auto'|'ldap'|'keycloak'>('auto')
   const [incremental, setIncremental] = useState(false)
   const [reconcileDeleted, setReconcileDeleted] = useState(true)
-
-  // Security policy form state
-  const [pkceEnabled, setPkceEnabled] = useState(true)
-  const [clientCreds, setClientCreds] = useState(true)
-  const [mfaRequired, setMfaRequired] = useState(false)
-  const [minLength, setMinLength] = useState('12')
-  const [accessLifespan, setAccessLifespan] = useState('300')
-  const [idleMinutes, setIdleMinutes] = useState('30')
-  const [maxSessions, setMaxSessions] = useState('5')
-  const [applyToKeycloak, setApplyToKeycloak] = useState(false)
-
-  useEffect(() => {
-    if (policyQ.data?.policy) {
-      const p = policyQ.data.policy
-      setPkceEnabled(Boolean(p.pkceEnabled))
-      setClientCreds(Boolean(p.clientCredentialsEnabled))
-      setMfaRequired(Boolean(p.mfaRequired))
-      setMinLength(String((p.passwordPolicy?.minLength as number) ?? 12))
-      setAccessLifespan(String((p.tokenPolicy?.accessTokenLifespanSeconds as number) ?? 300))
-      setIdleMinutes(String((p.sessionPolicy?.idleTimeoutMinutes as number) ?? 30))
-      setMaxSessions(String((p.sessionPolicy?.maxConcurrentSessions as number) ?? 5))
-    }
-  }, [policyQ.data])
 
   function openNew(defaultType?: string) {
     const t = defaultType || (modeQ.data?.isOnPremises ? 'AD / LDAP / LDAPS' : 'Keycloak')
@@ -64,7 +46,9 @@ export function IdentityPage() {
     setStatus('Active')
     setIsPrimary(providersQ.data?.length === 0)
     setDescription('')
-    setCfg({ useSsl: 'true', tlsVerify: 'true', pkceEnabled: 'true', pageSize: '500' })
+    setCfg({ useSsl: 'true', startTls: 'false', tlsVerify: 'true', authMethod: 'Simple', groupScope: 'all', pageSize: '500' })
+    setGroupDnsText('')
+    setAvailableAdGroups([])
     setOpen(true)
   }
 
@@ -77,14 +61,20 @@ export function IdentityPage() {
     setIsPrimary(item.isPrimary)
     setDescription(item.description)
     const strCfg: Record<string, string> = {}
-    Object.entries(item.config || {}).forEach(([k, v]) => { strCfg[k] = String(v ?? '') })
+    Object.entries(item.config || {}).forEach(([k, v]) => { if (k !== 'selectedGroupDns') strCfg[k] = String(v ?? '') })
     setCfg(strCfg)
+    setGroupDnsText(Array.isArray(item.config?.selectedGroupDns) ? (item.config.selectedGroupDns as string[]).join('\n') : '')
+    setAvailableAdGroups([])
     setOpen(true)
   }
 
   const saveProvider = useMutation({
     mutationFn: () => {
-      const payload = { name, type: providerType, protocol, status, isPrimary, description, config: cfg }
+      if (protocol === 'LDAP' && cfg.groupScope === 'selected' && selectedGroupDns.length === 0) {
+        throw new Error('Choose at least one AD group distinguished name')
+      }
+      const config = protocol === 'LDAP' ? { ...cfg, selectedGroupDns } : cfg
+      const payload = { name, type: providerType, protocol, status, isPrimary, description, config }
       return editing ? api.updateIdentityProvider(editing.id, payload) : api.createIdentityProvider(payload)
     },
     onSuccess: () => {
@@ -113,8 +103,14 @@ export function IdentityPage() {
     onError: (err: Error) => showToast(err.message),
   })
 
+  const discoverAdGroups = useMutation({
+    mutationFn: () => api.listLdapProviderGroups(editing!.id),
+    onSuccess: groups => setAvailableAdGroups(groups),
+    onError: (err: Error) => showToast(err.message),
+  })
+
   const runSync = useMutation({
-    mutationFn: () => api.syncDirectory('primary', { source: 'auto', incremental, reconcileDeleted }),
+    mutationFn: () => api.syncDirectory('primary', { source: syncSource, incremental, reconcileDeleted }),
     onSuccess: res => {
       qc.invalidateQueries({ queryKey: ['directory-sync-history'] })
       qc.invalidateQueries({ queryKey: ['setup-status'] })
@@ -125,31 +121,22 @@ export function IdentityPage() {
     onError: (err: Error) => showToast(err.message),
   })
 
-  const savePolicies = useMutation({
-    mutationFn: () => api.saveSecurityPolicies({
-      pkceEnabled,
-      pkceMethod: 'S256',
-      clientCredentialsEnabled: clientCreds,
-      mfaRequired,
-      passwordPolicy: { minLength: Number(minLength), requireUppercase: true, requireLowercase: true, requireDigits: true, requireSpecialChars: true, historyCount: 5, maxAgeDays: 90, lockoutThreshold: 5 },
-      tokenPolicy: { accessTokenLifespanSeconds: Number(accessLifespan), refreshTokenLifespanSeconds: 1800, idTokenLifespanSeconds: 300, revokeRefreshToken: true, refreshTokenMaxReuse: 0 },
-      sessionPolicy: { idleTimeoutMinutes: Number(idleMinutes), maxLifespanMinutes: 480, maxConcurrentSessions: Number(maxSessions), rememberMe: false },
-      applyToKeycloak,
-    }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['security-policies'] })
-      qc.invalidateQueries({ queryKey: ['setup-status'] })
-      showToast('Authentication & security policies saved')
-    },
-    onError: (err: Error) => showToast(err.message),
-  })
-
   if (modeQ.isLoading || providersQ.isLoading) return <Loading />
   if (modeQ.isError) return <ErrorState message={modeQ.error.message} retry={() => modeQ.refetch()} />
 
   const mode = modeQ.data!
   const setField = (key: string, value: string) => setCfg(cur => ({ ...cur, [key]: value }))
-  const adManaged = Boolean(policyQ.data?.adManaged)
+  const ldapTransport = cfg.startTls === 'true' ? 'starttls' : (cfg.useSsl === 'true' || cfg.url?.startsWith('ldaps://')) ? 'ldaps' : 'ldap'
+  const matchingAdGroups = availableAdGroups.filter(group => `${group.name} ${group.dn}`.toLowerCase().includes(groupSearch.toLowerCase()))
+
+  function setLdapTransport(value: string) {
+    setCfg(cur => ({
+      ...cur,
+      url: cur.url?.replace(/^ldaps?:/i, value === 'ldaps' ? 'ldaps:' : 'ldap:') || '',
+      useSsl: value === 'ldaps' ? 'true' : 'false',
+      startTls: value === 'starttls' ? 'true' : 'false',
+    }))
+  }
 
   function handleSaveProvider(e: FormEvent) {
     e.preventDefault()
@@ -171,12 +158,14 @@ export function IdentityPage() {
       />
 
       <div className="mb-5 flex gap-2 border-b border-slate-200 dark:border-slate-700">
-        {([['providers', 'Identity Providers'], ['sync', 'Directory Sync & History'], ['security', 'Auth & Security Policies']] as [Tab, string][]).map(([id, label]) => (
+        {([['providers', 'Identity Providers'], ['provisioning', 'Provisioning Rules'], ['sync', 'Directory Sync & History']] as [Tab, string][]).map(([id, label]) => (
           <button key={id} onClick={() => setTab(id)} className={`border-b-2 px-4 py-2.5 text-xs font-semibold transition ${tab === id ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'}`}>
             {label}
           </button>
         ))}
       </div>
+
+      {tab === 'provisioning' && <ProvisioningRulesTab />}
 
       {tab === 'providers' && (
         <div className="space-y-4">
@@ -231,6 +220,13 @@ export function IdentityPage() {
             <div className="space-y-2">
               <h3 className="text-sm font-bold">Synchronize Users, Groups & Memberships</h3>
               <div className="flex flex-wrap gap-4 text-xs">
+                <label className="flex items-center gap-2">Source
+                  <select className="field py-1" value={syncSource} onChange={e => setSyncSource(e.target.value as 'auto'|'ldap'|'keycloak')}>
+                    <option value="auto">Automatic (deployment mode)</option>
+                    <option value="ldap">AD / LDAP / LDAPS</option>
+                    <option value="keycloak">Keycloak</option>
+                  </select>
+                </label>
                 <label className="flex items-center gap-2"><input type="checkbox" className="accent-blue-600" checked={incremental} onChange={e => setIncremental(e.target.checked)} />Incremental sync (where supported)</label>
                 <label className="flex items-center gap-2"><input type="checkbox" className="accent-blue-600" checked={reconcileDeleted} onChange={e => setReconcileDeleted(e.target.checked)} />Reconcile deleted users (disable stale identities)</label>
               </div>
@@ -268,35 +264,6 @@ export function IdentityPage() {
         </div>
       )}
 
-      {tab === 'security' && (
-        <div className="surface space-y-5 rounded-lg p-6">
-          {adManaged && (
-            <div className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-200">
-              <ShieldAlert size={18} className="shrink-0" />
-              <div><strong>Enterprise AD-Managed Security Policies:</strong> {policyQ.data?.adManagedNotice}</div>
-            </div>
-          )}
-          <div className="grid gap-4 sm:grid-cols-3">
-            <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" className="accent-blue-600" checked={pkceEnabled} onChange={e => setPkceEnabled(e.target.checked)} />Enforce PKCE (S256)</label>
-            <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" className="accent-blue-600" checked={clientCreds} onChange={e => setClientCreds(e.target.checked)} />Allow Client Credentials</label>
-            <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" className="accent-blue-600" disabled={adManaged} checked={mfaRequired} onChange={e => setMfaRequired(e.target.checked)} />Require MFA {adManaged && <Lock size={12} className="text-amber-600" />}</label>
-          </div>
-          <div className="grid gap-4 sm:grid-cols-4">
-            <Field label={adManaged ? 'Password Min Length (AD-managed)' : 'Password Min Length'}><input type="number" disabled={adManaged} className="field" value={minLength} onChange={e => setMinLength(e.target.value)} /></Field>
-            <Field label="Access Token Lifespan (sec)"><input type="number" className="field" value={accessLifespan} onChange={e => setAccessLifespan(e.target.value)} /></Field>
-            <Field label="Session Idle Timeout (min)"><input type="number" className="field" value={idleMinutes} onChange={e => setIdleMinutes(e.target.value)} /></Field>
-            <Field label="Max Concurrent Sessions"><input type="number" className="field" value={maxSessions} onChange={e => setMaxSessions(e.target.value)} /></Field>
-          </div>
-          {!mode.isOnPremises && (
-            <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" className="accent-blue-600" checked={applyToKeycloak} onChange={e => setApplyToKeycloak(e.target.checked)} />Push supported settings directly to Keycloak realm via Admin REST API</label>
-          )}
-          <div className="flex items-center justify-between border-t border-slate-100 pt-4 dark:border-slate-700">
-            <span className="text-xs muted">{policyQ.data?.lastSyncMessage || 'Saved policies are audited continuously.'}</span>
-            <Button variant="primary" onClick={() => savePolicies.mutate()} disabled={savePolicies.isPending}>{savePolicies.isPending ? 'Saving...' : 'Save security policies'}</Button>
-          </div>
-        </div>
-      )}
-
       <Dialog open={open} onOpenChange={setOpen} title={editing ? `Configure ${editing.name}` : 'Add Identity Provider'} description="Credentials are Fernet-encrypted at rest and never exposed in API responses." wide>
         <form onSubmit={handleSaveProvider} className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
@@ -314,13 +281,69 @@ export function IdentityPage() {
           </div>
 
           {protocol === 'LDAP' && (
-            <div className="grid gap-3 rounded-md border border-slate-200 p-4 sm:grid-cols-2 dark:border-slate-700">
-              <Field label="LDAP / LDAPS URL"><input className="field" placeholder="ldaps://dc.company.local:636" value={cfg.url || ''} onChange={e => setField('url', e.target.value)} /></Field>
-              <Field label="Base DN"><input className="field" placeholder="DC=company,DC=local" value={cfg.baseDn || ''} onChange={e => setField('baseDn', e.target.value)} /></Field>
-              <Field label="Bind DN"><input className="field" placeholder="CN=svc-rbac,OU=ServiceAccounts,DC=company,DC=local" value={cfg.bindDn || ''} onChange={e => setField('bindDn', e.target.value)} /></Field>
-              <Field label="Bind Password (encrypted)"><input type="password" autoComplete="new-password" className="field" placeholder={editing?.hasBindPassword ? 'Leave blank to keep' : 'Bind password'} value={cfg.bindPassword || ''} onChange={e => setField('bindPassword', e.target.value)} /></Field>
-              <Field label="User Filter"><input className="field font-mono text-xs" placeholder="(objectClass=person)" value={cfg.userFilter || ''} onChange={e => setField('userFilter', e.target.value)} /></Field>
-              <Field label="Group Filter"><input className="field font-mono text-xs" placeholder="(objectClass=group)" value={cfg.groupFilter || ''} onChange={e => setField('groupFilter', e.target.value)} /></Field>
+            <div className="space-y-4 rounded-md border border-slate-200 p-4 dark:border-slate-700">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Connection security">
+                  <select className="field" value={ldapTransport} onChange={e => setLdapTransport(e.target.value)}>
+                    <option value="ldaps">LDAPS (TLS from connection)</option>
+                    <option value="starttls">LDAP with StartTLS</option>
+                    <option value="ldap">LDAP (no TLS)</option>
+                  </select>
+                </Field>
+                <Field label="LDAP server URL"><input className="field" placeholder={ldapTransport === 'ldaps' ? 'ldaps://dc.company.local:636' : 'ldap://dc.company.local:389'} value={cfg.url || ''} onChange={e => setCfg(cur => ({ ...cur, url: e.target.value, useSsl: e.target.value.startsWith('ldaps://') ? 'true' : e.target.value.startsWith('ldap://') ? 'false' : cur.useSsl, startTls: e.target.value.startsWith('ldaps://') ? 'false' : cur.startTls }))} /></Field>
+                <Field label="Bind method">
+                  <select className="field" value={cfg.authMethod || 'Simple'} onChange={e => setField('authMethod', e.target.value)}>
+                    <option value="Simple">Simple bind (DN and password)</option>
+                    <option value="NTLM">NTLM (DOMAIN\\username and password)</option>
+                    <option value="Anonymous">Anonymous bind</option>
+                  </select>
+                </Field>
+                <label className="mt-6 flex items-center gap-2 text-xs"><input type="checkbox" checked={cfg.tlsVerify !== 'false'} onChange={e => setField('tlsVerify', String(e.target.checked))} />Verify TLS certificate</label>
+                {cfg.authMethod !== 'Anonymous' && <>
+                  <Field label={cfg.authMethod === 'NTLM' ? 'Bind account (DOMAIN\\username)' : 'Bind DN'}><input className="field" placeholder={cfg.authMethod === 'NTLM' ? 'COMPANY\\svc-rbac' : 'CN=svc-rbac,OU=ServiceAccounts,DC=company,DC=local'} value={cfg.bindDn || ''} onChange={e => setField('bindDn', e.target.value)} /></Field>
+                  <Field label="Bind password (encrypted)"><input type="password" autoComplete="new-password" className="field" placeholder={editing?.hasBindPassword ? 'Leave blank to keep' : 'Bind password'} value={cfg.bindPassword || ''} onChange={e => setField('bindPassword', e.target.value)} /></Field>
+                </>}
+                <Field label="CA certificate path (server-side, optional)"><input className="field" value={cfg.caCertPath || ''} onChange={e => setField('caCertPath', e.target.value)} /></Field>
+                <Field label="Base DN"><input className="field" placeholder="DC=company,DC=local" value={cfg.baseDn || ''} onChange={e => setField('baseDn', e.target.value)} /></Field>
+                <Field label="User search base DN (optional)"><input className="field" value={cfg.userBaseDn || ''} onChange={e => setField('userBaseDn', e.target.value)} /></Field>
+                <Field label="Group search base DN (optional)"><input className="field" value={cfg.groupBaseDn || ''} onChange={e => setField('groupBaseDn', e.target.value)} /></Field>
+                <Field label="User filter"><input className="field font-mono text-xs" placeholder="(objectClass=person)" value={cfg.userFilter || ''} onChange={e => setField('userFilter', e.target.value)} /></Field>
+                <Field label="Group filter"><input className="field font-mono text-xs" placeholder="(objectClass=group)" value={cfg.groupFilter || ''} onChange={e => setField('groupFilter', e.target.value)} /></Field>
+              </div>
+              <details className="text-xs">
+                <summary className="cursor-pointer font-semibold">Advanced attributes and pagination</summary>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  {([['userIdAttr', 'User/group ID attribute', 'objectGUID'], ['emailAttr', 'Email attribute', 'mail'], ['nameAttr', 'Display name attribute', 'displayName'], ['groupNameAttr', 'Group name attribute', 'cn'], ['groupMemberAttr', 'Group member attribute', 'member'], ['pageSize', 'Page size (1–1000)', '500']] as const).map(([key, label, placeholder]) => (
+                    <Field key={key} label={label}><input className="field" type={key === 'pageSize' ? 'number' : 'text'} min={key === 'pageSize' ? 1 : undefined} max={key === 'pageSize' ? 1000 : undefined} value={cfg[key] || ''} placeholder={placeholder} onChange={e => setField(key, e.target.value)} /></Field>
+                  ))}
+                </div>
+              </details>
+              <div className="space-y-3 border-t border-slate-200 pt-4 dark:border-slate-700">
+                <Field label="Groups to synchronize">
+                  <select className="field" value={cfg.groupScope || 'all'} onChange={e => setField('groupScope', e.target.value)}>
+                    <option value="all">All groups matching the group filter</option>
+                    <option value="selected">Only selected group DNs</option>
+                  </select>
+                </Field>
+                {cfg.groupScope === 'selected' && <>
+                  <Field label="Selected group distinguished names (one per line)">
+                    <textarea className="textarea font-mono text-xs" rows={3} placeholder="CN=Finance,OU=Groups,DC=company,DC=local" value={groupDnsText} onChange={e => setGroupDnsText(e.target.value)} />
+                  </Field>
+                  {editing && <>
+                    <Button type="button" size="sm" onClick={() => discoverAdGroups.mutate()} disabled={discoverAdGroups.isPending}>{discoverAdGroups.isPending ? 'Loading groups...' : 'Discover AD groups (saved connection)'}</Button>
+                    {availableAdGroups.length > 0 && <>
+                      <input className="field" placeholder="Search discovered groups" value={groupSearch} onChange={e => setGroupSearch(e.target.value)} />
+                      <div className="max-h-44 space-y-1 overflow-y-auto rounded-md border border-slate-200 p-2 dark:border-slate-700">
+                        {matchingAdGroups.slice(0, 100).map(group => <label key={group.dn} className="flex items-start gap-2 text-xs">
+                          <input type="checkbox" checked={selectedGroupDns.some(dn => dn.toLowerCase() === group.dn.toLowerCase())} onChange={e => setGroupDnsText((e.target.checked ? [...selectedGroupDns, group.dn] : selectedGroupDns.filter(dn => dn.toLowerCase() !== group.dn.toLowerCase())).join('\n'))} />
+                          <span><strong>{group.name}</strong><br /><span className="muted font-mono">{group.dn}</span></span>
+                        </label>)}
+                      </div>
+                      <p className="muted">Showing {Math.min(matchingAdGroups.length, 100)} of {matchingAdGroups.length} matching groups.</p>
+                    </>}
+                  </>}
+                </>}
+              </div>
             </div>
           )}
 

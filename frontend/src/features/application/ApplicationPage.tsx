@@ -4,6 +4,7 @@ import { CheckCircle2, Plug, Save, ShieldCheck, XCircle } from 'lucide-react'
 import { api } from '../../lib/api'
 import { Badge, Button, ErrorState, Field, Loading, PageHeading } from '../../components/ui'
 import { useUI } from '../../app/store'
+import { ApplicationCredentialsPanel } from './ApplicationCredentialsPanel'
 
 export function ApplicationPage() {
   const { showToast } = useUI()
@@ -168,6 +169,8 @@ app.add_middleware(
           </div>
         </div>
       </div>
+
+      <ApplicationCredentialsPanel />
     </>
   )
 }

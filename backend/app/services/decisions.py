@@ -289,12 +289,17 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
             | (User.name == request.principal)
         )
     )
-    if not user or user.status != "Active" or getattr(user, "deleted_in_source", False):
+    if not user or user.status != "Active" or getattr(user, "deleted_in_source", False) or getattr(user, "access_revoked", False):
+        reason = (
+            "User access has been revoked"
+            if user and getattr(user, "access_revoked", False)
+            else "Principal not found, inactive, or removed from directory"
+        )
         resp = DecisionResponse(
             decision="DENY",
-            reason="Principal not found, inactive, or removed from directory",
+            reason=reason,
             matchedPolicy="Default deny",
-            trace=trace + ["No active identity"],
+            trace=trace + [reason],
         )
         return (resp, None) if return_policy_id else resp
 

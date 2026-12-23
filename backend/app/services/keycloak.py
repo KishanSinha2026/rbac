@@ -140,8 +140,6 @@ class KeycloakAdminClient:
         if not isinstance(realm_info, dict):
             return {}
         return {
-            "passwordPolicy": realm_info.get("passwordPolicy") or "",
-            "bruteForceProtected": bool(realm_info.get("bruteForceProtected", False)),
             "accessTokenLifespan": int(realm_info.get("accessTokenLifespan", 300)),
             "ssoSessionIdleTimeout": int(realm_info.get("ssoSessionIdleTimeout", 1800)),
             "ssoSessionMaxLifespan": int(realm_info.get("ssoSessionMaxLifespan", 36000)),
@@ -158,8 +156,6 @@ class KeycloakAdminClient:
         if not isinstance(current, dict):
             raise HTTPException(status_code=503, detail="Unable to read Keycloak realm configuration")
         allowed_keys = {
-            "passwordPolicy",
-            "bruteForceProtected",
             "accessTokenLifespan",
             "ssoSessionIdleTimeout",
             "ssoSessionMaxLifespan",

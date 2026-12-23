@@ -13,7 +13,9 @@ from app.core.security import Principal, decrypt, encrypt
 from app.models import central as c, tenant as t
 from app.services.cache import cache
 from app.services.identity_brokering import IdentityBroker
+from app.services.provisioning import has_immutable_assignment, role_has_immutable_references, scope_has_immutable_references
 from app.services.tenants import ensure_primary_application, provision_database, resolve_app_id, tenant_db
+from app.services.vault_client import build_outbound_auth_headers
 
 
 CENTRAL_MODELS = {"applications": c.Application, "identity-providers": c.IdentityProvider, "integrations": c.IntegrationConfig}
@@ -50,14 +52,19 @@ def check_application_connection(app_id: str, central: Session) -> dict:
         valid = False
     if not valid:
         return {"success": False, "message": "Saved backend URL or health-check path is invalid", "statusCode": None}
+    auth_headers, auth_error = build_outbound_auth_headers(app)
+    if auth_error:
+        return {"success": False, "message": f"Credential error: {auth_error}", "statusCode": None}
     try:
         with httpx.Client(timeout=3.0, follow_redirects=False, trust_env=False) as client:
-            with client.stream("GET", target_url) as response:
+            with client.stream("GET", target_url, headers=auth_headers) as response:
                 status_code = response.status_code
     except (httpx.RequestError, httpx.InvalidURL):
         return {"success": False, "message": "Cannot reach the saved backend health endpoint from the RBAC server", "statusCode": None}
     if 200 <= status_code < 300:
-        return {"success": True, "message": "Connection successful", "statusCode": status_code}
+        auth_method = getattr(app, "auth_method", "None") or "None"
+        suffix = f" (authenticated via {auth_method})" if auth_method != "None" else ""
+        return {"success": True, "message": f"Connection successful{suffix}", "statusCode": status_code}
     return {"success": False, "message": f"Health endpoint returned HTTP {status_code}", "statusCode": status_code}
 
 
@@ -78,6 +85,12 @@ def serialize(item, app_id: str) -> RecordRead:
             "priority": str(item.priority),
             "unconditional": "true" if item.unconditional else "false",
             "allowWithoutRole": "true" if item.allow_without_role else "false",
+        }
+    if isinstance(item, t.User):
+        config = {
+            **config,
+            "accessRevoked": "true" if getattr(item, "access_revoked", False) else "false",
+            "provisionedAt": item.provisioned_at.isoformat() if getattr(item, "provisioned_at", None) else "",
         }
     return RecordRead(
         id=item.id,
@@ -117,6 +130,64 @@ def _effective_app_id(app_id: str | None, central: Session) -> str:
     if get_settings().single_application_mode:
         return ensure_primary_application(central).id
     return "global"
+
+
+def _enrich_tenant_records(kind: str, records: list[RecordRead], db: Session) -> list[RecordRead]:
+    """Attach live counts and mapped group/role names from PostgreSQL so UI tables never show stale dashes."""
+    if not records:
+        return records
+    if kind == "groups":
+        roles_by_id = {r.id: r.name for r in db.scalars(select(t.Role)).all()}
+        users_by_id = {u.id: u.name for u in db.scalars(select(t.User)).all()}
+        members_by_group: dict[str, list[str]] = {}
+        for ug in db.scalars(select(t.UserGroup)).all():
+            if ug.user_id in users_by_id:
+                members_by_group.setdefault(ug.group_id, []).append(users_by_id[ug.user_id])
+        roles_by_group: dict[str, set[str]] = {}
+        for gm in db.scalars(select(t.GroupRoleMapping)).all():
+            if gm.role_id in roles_by_id:
+                roles_by_group.setdefault(gm.group_id, set()).add(roles_by_id[gm.role_id])
+        for grsa in db.scalars(select(t.GroupRoleScopeAssignment)).all():
+            if grsa.role_id in roles_by_id:
+                roles_by_group.setdefault(grsa.group_id, set()).add(roles_by_id[grsa.role_id])
+        for rec in records:
+            members = sorted(set(members_by_group.get(rec.id, [])))
+            mapped_roles = sorted(roles_by_group.get(rec.id, set()))
+            rec.count = len(members)
+            rec.config = {**rec.config, "memberNames": ", ".join(members), "mappedRoles": ", ".join(mapped_roles)}
+    elif kind == "users":
+        groups_by_id = {g.id: g.name for g in db.scalars(select(t.Group)).all()}
+        roles_by_id = {r.id: r.name for r in db.scalars(select(t.Role)).all()}
+        groups_by_user: dict[str, list[str]] = {}
+        for ug in db.scalars(select(t.UserGroup)).all():
+            if ug.group_id in groups_by_id:
+                groups_by_user.setdefault(ug.user_id, []).append(groups_by_id[ug.group_id])
+        roles_by_user: dict[str, set[str]] = {}
+        for ur in db.scalars(select(t.UserRole)).all():
+            if ur.role_id in roles_by_id:
+                roles_by_user.setdefault(ur.user_id, set()).add(roles_by_id[ur.role_id])
+        for rsa in db.scalars(select(t.RoleScopeAssignment)).all():
+            if rsa.role_id in roles_by_id:
+                roles_by_user.setdefault(rsa.user_id, set()).add(roles_by_id[rsa.role_id])
+        for rec in records:
+            member_groups = sorted(set(groups_by_user.get(rec.id, [])))
+            assigned_roles = sorted(roles_by_user.get(rec.id, set()))
+            rec.count = len(assigned_roles)
+            rec.config = {**rec.config, "memberGroups": ", ".join(member_groups), "assignedRoles": ", ".join(assigned_roles)}
+    elif kind == "roles":
+        counts: dict[str, int] = {}
+        for model_cls in (t.UserRole, t.RoleScopeAssignment, t.GroupRoleMapping, t.GroupRoleScopeAssignment):
+            for row in db.scalars(select(model_cls)).all():
+                counts[row.role_id] = counts.get(row.role_id, 0) + 1
+        for rec in records:
+            rec.count = counts.get(rec.id, 0)
+    elif kind == "resources":
+        counts = {}
+        for ra in db.scalars(select(t.ResourceAction)).all():
+            counts[ra.resource_id] = counts.get(ra.resource_id, 0) + 1
+        for rec in records:
+            rec.count = counts.get(rec.id, 0)
+    return records
 
 
 def list_records(kind: str, app_id: str | None, central: Session, page: int, page_size: int, search: str | None, status: str | None, sort: str) -> tuple[list[RecordRead], int]:
@@ -182,7 +253,7 @@ def list_records(kind: str, app_id: str | None, central: Session, page: int, pag
         stmt = stmt.order_by(model.name if sort == "name" else model.updated_at.desc())
         total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
         rows = db.scalars(stmt.offset((page - 1) * page_size).limit(page_size)).all()
-        return [serialize(row, target_app_id) for row in rows], total
+        return _enrich_tenant_records(kind, [serialize(row, target_app_id) for row in rows], db), total
 
 
 def _apply(item, data: dict) -> None:
@@ -265,6 +336,17 @@ def _sync_user_role(db: Session, user: t.User, actor: Principal) -> None:
         raise HTTPException(status_code=422, detail="Choose an active custom role")
     if user.subject == actor.subject:
         raise HTTPException(status_code=403, detail="Self-assignment is not allowed")
+    if has_immutable_assignment(db, user.id):
+        existing_immutable = db.scalar(select(t.UserRole).where(t.UserRole.user_id == user.id, t.UserRole.is_immutable.is_(True)))
+        if existing_immutable and existing_immutable.role_id != role.id:
+            db.add(t.AuditEvent(actor=actor.subject, action="assignment:immutable-modify-blocked", target=user.id, result="Denied", source="Admin API", category="Security"))
+            db.commit()
+            raise HTTPException(status_code=403, detail="Cannot overwrite a system-managed immutable role assignment")
+        # Preserve immutable assignments; only remove mutable rows if replacing non-immutable grants.
+        db.query(t.UserRole).filter(t.UserRole.user_id == user.id, t.UserRole.is_immutable.is_(False)).delete()
+        if not db.scalar(select(t.UserRole.id).where(t.UserRole.user_id == user.id, t.UserRole.role_id == role.id)):
+            db.add(t.UserRole(user_id=user.id, role_id=role.id, assigned_by=actor.subject))
+        return
     db.query(t.UserRole).filter(t.UserRole.user_id == user.id).delete()
     db.add(t.UserRole(user_id=user.id, role_id=role.id, assigned_by=actor.subject))
 
@@ -470,6 +552,8 @@ def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, cen
             raise HTTPException(status_code=404, detail="Record not found")
         if kind == "roles" and item.type == "System":
             raise HTTPException(status_code=403, detail="System roles cannot be changed")
+        if kind == "scopes" and item.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System scopes cannot be changed")
         _apply(item, data)
         if kind == "resources" and "tags" in data:
             _sync_resource_actions(db, item, data["tags"])
@@ -512,6 +596,16 @@ def delete_record(kind: str, id: str, app_id: str | None, central: Session, acto
             raise HTTPException(status_code=404, detail="Record not found")
         if kind == "roles" and item.type == "System":
             raise HTTPException(status_code=403, detail="System roles cannot be deleted")
+        if kind == "scopes" and item.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System scopes cannot be deleted")
+        if kind == "roles" and role_has_immutable_references(db, item.id):
+            db.add(t.AuditEvent(actor=actor.subject, action="role:delete-blocked-immutable", target=id, result="Denied", source="Admin API", category="Security"))
+            db.commit()
+            raise HTTPException(status_code=409, detail="Cannot delete role referenced by immutable assignments or provisioning rules")
+        if kind == "scopes" and scope_has_immutable_references(db, item.id):
+            db.add(t.AuditEvent(actor=actor.subject, action="scope:delete-blocked-immutable", target=id, result="Denied", source="Admin API", category="Security"))
+            db.commit()
+            raise HTTPException(status_code=409, detail="Cannot delete scope referenced by immutable assignments or provisioning rules")
         db.delete(item)
         db.add(t.AuditEvent(actor=actor.subject, action=f"{kind}:delete", target=id, result="Changed", source="Admin API", category="Configuration"))
         cache.invalidate_app(target_app_id)

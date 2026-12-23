@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { GitBranch, Plus, Trash2, Users } from 'lucide-react'
+import { GitBranch, Lock, Plus, Trash2, Users } from 'lucide-react'
 import { api } from '../../lib/api'
 import { Badge, Button, Field, Loading, PageHeading } from '../../components/ui'
 import { useUI } from '../../app/store'
@@ -14,6 +14,7 @@ export function ScopesPage() {
   const groupsQ = useQuery({ queryKey: ['records', 'groups'], queryFn: () => api.list('groups') })
   const rolesQ = useQuery({ queryKey: ['records', 'roles'], queryFn: () => api.list('roles') })
   const assignmentsQ = useQuery({ queryKey: ['assignments'], queryFn: api.listAssignments })
+  const membershipsQ = useQuery({ queryKey: ['group-memberships'], queryFn: api.listGroupMemberships })
   const rsaQ = useQuery({ queryKey: ['resource-scope-actions'], queryFn: api.resourceScopeActions })
 
   const [selectedScopeId, setSelectedScopeId] = useState('')
@@ -35,6 +36,8 @@ export function ScopesPage() {
   const [targetPrincipalId, setTargetPrincipalId] = useState('')
   const [targetRoleId, setTargetRoleId] = useState('')
   const [targetInstId, setTargetInstId] = useState('')
+  const [memberUserId, setMemberUserId] = useState('')
+  const [memberGroupId, setMemberGroupId] = useState('')
 
   const addScopeType = useMutation({
     mutationFn: () => api.createScopeType({ name: stName, resolverKey: stKey || stName.toLowerCase(), inheritPermissions: stInherit }),
@@ -75,6 +78,18 @@ export function ScopesPage() {
   const toggleScopeAction = useMutation({
     mutationFn: ({ raId, scopeIds }: { raId: string; scopeIds: string[] }) => api.saveResourceScopeActions(raId, scopeIds),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['resource-scope-actions'] }); showToast('Scope permission toggle updated') },
+    onError: (err: Error) => showToast(err.message),
+  })
+
+  const addMember = useMutation({
+    mutationFn: () => api.addGroupMember(memberUserId, memberGroupId),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['group-memberships'] }); qc.invalidateQueries({ queryKey: ['setup-status'] }); setMemberUserId(''); setMemberGroupId(''); showToast('User added to group') },
+    onError: (err: Error) => showToast(err.message),
+  })
+
+  const removeMember = useMutation({
+    mutationFn: (id: string) => api.removeGroupMember(id),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['group-memberships'] }); showToast('User removed from group') },
     onError: (err: Error) => showToast(err.message),
   })
 
@@ -146,7 +161,48 @@ export function ScopesPage() {
       </div>
 
       <section className="surface mt-5 space-y-4 rounded-lg p-5">
-        <div className="flex items-center gap-2 text-sm font-bold"><Users size={16} className="text-blue-600" />Scoped User & Group Role Assignments</div>
+        <div>
+          <div className="flex items-center gap-2 text-sm font-bold"><Users size={16} className="text-blue-600" />1. Group Mapping (Users ↔ Groups)</div>
+          <p className="mt-1 text-xs muted">Like Databricks Unity Catalog: add users into groups first, then grant roles to the group below (or assign a role directly to a user).</p>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <select className="field" value={memberUserId} onChange={e => setMemberUserId(e.target.value)}>
+            <option value="">Select user</option>
+            {(usersQ.data || []).map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
+          </select>
+          <select className="field" value={memberGroupId} onChange={e => setMemberGroupId(e.target.value)}>
+            <option value="">Select group</option>
+            {(groupsQ.data || []).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
+          </select>
+          <Button variant="primary" disabled={!memberUserId || !memberGroupId || addMember.isPending} onClick={() => addMember.mutate()}>
+            <Plus size={14} />{addMember.isPending ? 'Adding...' : 'Add User to Group'}
+          </Button>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[520px]">
+            <thead className="bg-slate-50 dark:bg-[#14233a]">
+              <tr>{['User', 'Group', ''].map(h => <th key={h} className="table-head px-4 py-2.5">{h}</th>)}</tr>
+            </thead>
+            <tbody>
+              {(membershipsQ.data || []).length === 0 ? (
+                <tr><td colSpan={3} className="px-4 py-4 text-center text-xs muted">No users mapped to groups yet.</td></tr>
+              ) : (membershipsQ.data || []).map(m => (
+                <tr key={m.id} className="border-t border-slate-100 text-xs dark:border-slate-700">
+                  <td className="px-4 py-2.5 font-semibold">{m.userName}</td>
+                  <td className="px-4 py-2.5"><Badge tone="info">{m.groupName}</Badge></td>
+                  <td className="px-4 py-2.5 text-right"><Button size="icon" variant="ghost" onClick={() => removeMember.mutate(m.id)} aria-label={`Remove ${m.userName} from ${m.groupName}`}><Trash2 size={14} /></Button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="surface mt-5 space-y-4 rounded-lg p-5">
+        <div>
+          <div className="flex items-center gap-2 text-sm font-bold"><Users size={16} className="text-blue-600" />2. Role Mapping (Users / Groups → Roles &amp; Scopes)</div>
+          <p className="mt-1 text-xs muted">Assign roles to a group (recommended) or directly to an individual user, globally or scoped to a specific hierarchy instance.</p>
+        </div>
         <div className="grid gap-3 sm:grid-cols-5">
           <select className="field" value={assignKind} onChange={e => { setAssignKind(e.target.value as 'user'|'group'); setTargetPrincipalId('') }}>
             <option value="user">User</option><option value="group">Group</option>
@@ -168,18 +224,36 @@ export function ScopesPage() {
         <div className="overflow-x-auto">
           <table className="w-full min-w-[600px]">
             <thead className="bg-slate-50 dark:bg-[#14233a]">
-              <tr>{['Kind', 'Principal', 'Role', 'Scope Instance', ''].map(h => <th key={h} className="table-head px-4 py-2.5">{h}</th>)}</tr>
+              <tr>{['Kind', 'Principal', 'Role', 'Scope Instance', 'Management', ''].map(h => <th key={h} className="table-head px-4 py-2.5">{h}</th>)}</tr>
             </thead>
             <tbody>
-              {[...(assignmentsQ.data?.userAssignments || []), ...(assignmentsQ.data?.groupAssignments || [])].map(a => (
-                <tr key={`${a.kind}-${a.id}`} className="border-t border-slate-100 text-xs dark:border-slate-700">
-                  <td className="px-4 py-2.5"><Badge tone="info">{a.kind}</Badge></td>
-                  <td className="px-4 py-2.5 font-semibold">{a.userName || a.groupName}</td>
-                  <td className="px-4 py-2.5">{a.roleName}</td>
-                  <td className="px-4 py-2.5 font-mono">{a.scopeValue}</td>
-                  <td className="px-4 py-2.5 text-right"><Button size="icon" variant="ghost" onClick={() => revoke.mutate({ kind: String(a.kind), id: String(a.id) })} aria-label="Revoke assignment"><Trash2 size={14} /></Button></td>
-                </tr>
-              ))}
+              {[...(assignmentsQ.data?.userAssignments || []), ...(assignmentsQ.data?.groupAssignments || [])].map(a => {
+                const immutable = Boolean(a.isImmutable)
+                return (
+                  <tr key={`${String(a.kind)}-${String(a.id)}`} className="border-t border-slate-100 text-xs dark:border-slate-700">
+                    <td className="px-4 py-2.5"><Badge tone="info">{String(a.kind)}</Badge></td>
+                    <td className="px-4 py-2.5 font-semibold">{String(a.userName || a.groupName)}</td>
+                    <td className="px-4 py-2.5">{String(a.roleName)}</td>
+                    <td className="px-4 py-2.5 font-mono">{String(a.scopeValue)}</td>
+                    <td className="px-4 py-2.5">
+                      {immutable ? (
+                        <Badge tone="warning"><Lock size={11} />System Managed</Badge>
+                      ) : (
+                        <Badge tone="neutral">Manual</Badge>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      {immutable ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium muted" title="Immutable assignment created on first-time user provisioning">
+                          <Lock size={13} />Locked
+                        </span>
+                      ) : (
+                        <Button size="icon" variant="ghost" onClick={() => revoke.mutate({ kind: String(a.kind), id: String(a.id) })} aria-label="Revoke assignment"><Trash2 size={14} /></Button>
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>

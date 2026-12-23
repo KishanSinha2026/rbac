@@ -14,6 +14,14 @@ class Application(DisplayMixin, CentralBase):
     last_validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_validation_status: Mapped[str | None] = mapped_column(String(24))
     last_validation_message: Mapped[str | None] = mapped_column(Text)
+    auth_method: Mapped[str] = mapped_column(String(40), default="None", nullable=False)
+    encrypted_credentials: Mapped[str | None] = mapped_column(Text)
+    vault_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    vault_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    encrypted_vault_secret: Mapped[str | None] = mapped_column(Text)
+    access_key_prefix: Mapped[str | None] = mapped_column(String(24))
+    access_key_hash: Mapped[str | None] = mapped_column(String(128))
+    access_key_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ApplicationDatabase(IdMixin, TimestampMixin, CentralBase):

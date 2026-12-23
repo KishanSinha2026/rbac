@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.api.schemas import EndpointBulkMap, EndpointPatch, EndpointWrite, OpenAPIImport
+from app.api.schemas import EndpointBulkMap, EndpointBulkMapMulti, EndpointPatch, EndpointWrite, OpenAPIImport
 from app.core.db import get_central_db
 from app.core.security import Principal, require_admin
 from app.models.tenant import Action, AuditEvent, Resource, ResourceAction, ResourceEndpoint
@@ -118,6 +118,43 @@ def bulk_map_endpoints(body: EndpointBulkMap, central: Session = Depends(get_cen
         cache.invalidate_app(resolved)
         db.commit()
         return {"mapped": len(rows), "ids": body.ids, "resource": resource.name, "action": action.name}
+
+
+@router.post("/bulk-map-multi")
+def bulk_map_endpoints_multi(body: EndpointBulkMapMulti, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    """Atomically map each selected endpoint to its own resource-action pair."""
+    resolved = resolve_app_id(body.appId, central)
+    ids = [m.id for m in body.mappings]
+    with tenant_db(resolved, central) as db:
+        rows_by_id = {
+            row.id: row
+            for row in db.scalars(select(ResourceEndpoint).where(ResourceEndpoint.id.in_(ids)).with_for_update()).all()
+        }
+        if len(rows_by_id) != len(ids):
+            raise HTTPException(status_code=404, detail="One or more endpoints do not belong to this application")
+        if any(is_authentication_endpoint(row.path) for row in rows_by_id.values()):
+            raise HTTPException(status_code=422, detail="Remove authentication endpoints from the bulk selection")
+        for mapping in body.mappings:
+            resource = db.scalar(select(Resource).where(Resource.name == mapping.resource))
+            action = db.scalar(select(Action).where(Action.name == mapping.action))
+            if not resource or not action:
+                raise HTTPException(status_code=422, detail=f"Unknown resource or action: {mapping.resource}:{mapping.action}")
+            link = db.scalar(select(ResourceAction).where(ResourceAction.resource_id == resource.id, ResourceAction.action_id == action.id))
+            if not link:
+                raise HTTPException(status_code=422, detail=f"Action '{mapping.action}' is not available on resource '{mapping.resource}'")
+            rows_by_id[mapping.id].resource_action_id = link.id
+        db.add(AuditEvent(
+            actor=actor.subject,
+            action="endpoint:bulk-map-multi",
+            target=str(len(body.mappings)),
+            result="Changed",
+            source="Admin API",
+            category="RBAC",
+            metadata_json={"count": len(body.mappings)},
+        ))
+        cache.invalidate_app(resolved)
+        db.commit()
+        return {"mapped": len(body.mappings), "ids": ids}
 
 
 @router.post("/import")

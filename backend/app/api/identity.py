@@ -20,11 +20,11 @@ router = APIRouter(prefix="/identity", tags=["Identity & Authentication"])
 
 PROVIDER_TEMPLATES = {
     "Keycloak": {"protocol": "OIDC", "modes": ["local", "on-premises"], "fields": ["url", "realm", "clientId", "clientSecret", "adminClientId", "adminClientSecret"]},
-    "AD / LDAP / LDAPS": {"protocol": "LDAP", "modes": ["on-premises", "local"], "fields": ["url", "useSsl", "startTls", "tlsVerify", "caCertPath", "bindDn", "bindPassword", "baseDn", "userBaseDn", "groupBaseDn", "userFilter", "groupFilter", "userIdAttr", "emailAttr", "nameAttr", "groupNameAttr", "groupMemberAttr", "pageSize"]},
-    "Microsoft Entra ID": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["tenantId", "url", "clientId", "clientSecret", "scopes", "pkceEnabled"]},
-    "Okta": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["domain", "authServerId", "url", "clientId", "clientSecret", "apiToken", "scopes", "pkceEnabled"]},
-    "Google Workspace": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["domain", "url", "clientId", "clientSecret", "adminEmail", "scopes", "pkceEnabled"]},
-    "Other OIDC": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["url", "clientId", "clientSecret", "scopes", "authorizationEndpoint", "tokenEndpoint", "userinfoEndpoint", "jwksUri", "pkceEnabled"]},
+    "AD / LDAP / LDAPS": {"protocol": "LDAP", "modes": ["on-premises", "local"], "fields": ["url", "useSsl", "startTls", "tlsVerify", "caCertPath", "authMethod", "bindDn", "bindPassword", "baseDn", "userBaseDn", "groupBaseDn", "userFilter", "groupFilter", "groupScope", "selectedGroupDns", "userIdAttr", "emailAttr", "nameAttr", "groupNameAttr", "groupMemberAttr", "pageSize"]},
+    "Microsoft Entra ID": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["tenantId", "url", "clientId", "clientSecret", "scopes"]},
+    "Okta": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["domain", "authServerId", "url", "clientId", "clientSecret", "apiToken", "scopes"]},
+    "Google Workspace": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["domain", "url", "clientId", "clientSecret", "adminEmail", "scopes"]},
+    "Other OIDC": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["url", "clientId", "clientSecret", "scopes", "authorizationEndpoint", "tokenEndpoint", "userinfoEndpoint", "jwksUri"]},
     "SAML 2.0": {"protocol": "SAML", "modes": ["on-premises", "local"], "fields": ["entityId", "metadataUrl", "ssoUrl", "sloUrl", "acsUrl", "idpCert", "nameIdFormat", "signRequests", "wantAssertionsSigned"]},
 }
 
@@ -40,21 +40,9 @@ class IdentityProviderWrite(BaseModel):
 
 
 class SecurityPolicyPayload(BaseModel):
-    pkceEnabled: bool = True
-    pkceMethod: Literal["S256"] = "S256"
     clientCredentialsEnabled: bool = True
     mfaRequired: bool = False
     mfaMethods: list[str] = Field(default_factory=lambda: ["totp", "webauthn"])
-    passwordPolicy: dict[str, Any] = Field(default_factory=lambda: {
-        "minLength": 12,
-        "requireUppercase": True,
-        "requireLowercase": True,
-        "requireDigits": True,
-        "requireSpecialChars": True,
-        "historyCount": 5,
-        "maxAgeDays": 90,
-        "lockoutThreshold": 5,
-    })
     tokenPolicy: dict[str, Any] = Field(default_factory=lambda: {
         "accessTokenLifespanSeconds": 300,
         "refreshTokenLifespanSeconds": 1800,
@@ -73,6 +61,7 @@ class SecurityPolicyPayload(BaseModel):
 
 def _serialize_idp(row: IdentityProvider) -> dict:
     cfg = redact_sensitive(row.config or {})
+    cfg.pop("pkceEnabled", None)
     return {
         "id": row.id,
         "name": row.name,
@@ -144,6 +133,8 @@ def _extract_secrets(config: dict) -> tuple[dict, dict[str, str]]:
         elif lk in {"apitoken", "api_token"}:
             if value:
                 secrets["api_token"] = str(value)
+        elif lk == "pkceenabled":
+            continue
         else:
             clean[key] = value
     return clean, secrets
@@ -200,7 +191,7 @@ def update_provider(provider_id: str, body: IdentityProviderWrite, central: Sess
     row.status = body.status
     row.is_primary = body.isPrimary
     row.description = body.description
-    row.config = {**(row.config or {}), **clean_cfg}
+    row.config = {key: value for key, value in {**(row.config or {}), **clean_cfg}.items() if key.lower() != "pkceenabled"}
     if "client_secret" in secrets:
         row.encrypted_secret = encrypt(secrets["client_secret"])
     if "bind_password" in secrets:
@@ -263,6 +254,15 @@ def test_provider(provider_id: str, central: Session = Depends(get_central_db), 
     return {**result, "testedAt": row.last_tested_at}
 
 
+@router.get("/providers/{provider_id}/groups")
+def list_ldap_provider_groups(provider_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    row = central.get(IdentityProvider, provider_id)
+    if not row or row.protocol != "LDAP":
+        raise HTTPException(status_code=404, detail="AD/LDAP provider not found")
+    bind_pwd = decrypt(row.encrypted_bind_password) if row.encrypted_bind_password else None
+    return LDAPConnector(config=row.config, bind_password=bind_pwd).list_groups()
+
+
 @router.get("/security-policies")
 def get_security_policies(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     settings = get_settings()
@@ -279,10 +279,10 @@ def get_security_policies(central: Session = Depends(get_central_db), actor: Pri
         "deploymentMode": settings.rbac,
         "adManaged": ad_managed,
         "adManagedNotice": (
-            "Password complexity, lockout, and MFA policies are enforced by Active Directory Domain Services and are read-only in Nexyom."
+            "MFA policies are enforced by Active Directory Domain Services and are read-only in Nexyom."
             if ad_managed else None
         ),
-        "policy": row.policy_json if row else defaults,
+        "policy": {key: (row.policy_json or {}).get(key, value) for key, value in defaults.items()} if row else defaults,
         "keycloakLive": keycloak_live,
         "lastSyncedAt": row.last_synced_at if row else None,
         "lastSyncStatus": row.last_sync_status if row else None,
@@ -301,32 +301,15 @@ def update_security_policies(body: SecurityPolicyPayload, central: Session = Dep
 
     new_policy = body.model_dump(exclude={"applyToKeycloak"})
     if ad_managed and row.policy_json:
-        # Respect enterprise AD-managed security policies: never overwrite password/MFA rules.
-        new_policy["passwordPolicy"] = row.policy_json.get("passwordPolicy", new_policy["passwordPolicy"])
+        # Respect enterprise AD-managed MFA rules.
         new_policy["mfaRequired"] = row.policy_json.get("mfaRequired", new_policy["mfaRequired"])
 
     row.deployment_mode = settings.rbac
     row.ad_managed = ad_managed
-    row.policy_json = new_policy
+    row.policy_json = {**(row.policy_json or {}), **new_policy}
 
     if body.applyToKeycloak and not settings.is_on_premises:
-        pw = new_policy["passwordPolicy"]
-        parts = []
-        if pw.get("minLength"):
-            parts.append(f"length({int(pw['minLength'])})")
-        if pw.get("requireUppercase"):
-            parts.append("upperCase(1)")
-        if pw.get("requireLowercase"):
-            parts.append("lowerCase(1)")
-        if pw.get("requireDigits"):
-            parts.append("digits(1)")
-        if pw.get("requireSpecialChars"):
-            parts.append("specialChars(1)")
-        if pw.get("historyCount"):
-            parts.append(f"passwordHistory({int(pw['historyCount'])})")
         kc_payload = {
-            "passwordPolicy": " and ".join(parts),
-            "bruteForceProtected": True,
             "accessTokenLifespan": int(new_policy["tokenPolicy"].get("accessTokenLifespanSeconds", 300)),
             "ssoSessionIdleTimeout": int(new_policy["sessionPolicy"].get("idleTimeoutMinutes", 30)) * 60,
             "ssoSessionMaxLifespan": int(new_policy["sessionPolicy"].get("maxLifespanMinutes", 480)) * 60,
@@ -352,7 +335,7 @@ def update_security_policies(body: SecurityPolicyPayload, central: Session = Dep
     ))
     central.commit()
     return {
-        "policy": row.policy_json,
+        "policy": new_policy,
         "adManaged": row.ad_managed,
         "lastSyncedAt": row.last_synced_at,
         "lastSyncStatus": row.last_sync_status,

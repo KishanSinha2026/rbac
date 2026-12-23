@@ -151,7 +151,6 @@ class IdentityBroker:
             "defaultScope": str(config.get("scopes") or "openid profile email"),
             "validateSignature": "true",
             "useJwksUrl": "true",
-            "pkceEnabled": "true" if config.get("pkceEnabled", True) else "false",
             "syncMode": "IMPORT",
         }
         representation = {

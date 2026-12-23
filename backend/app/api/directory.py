@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import time
+from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
@@ -31,7 +32,7 @@ class ImportGroups(BaseModel):
 
 
 class DirectorySyncRequest(BaseModel):
-    source: str = "auto"  # "auto" | "keycloak" | "ldap"
+    source: Literal["auto", "keycloak", "ldap"] = "auto"
     incremental: bool = False
     reconcileDeleted: bool = True
 
@@ -83,7 +84,9 @@ def sync_selected_groups(db: Session, sources: list[dict], memberships: dict[str
             user.external_source = source_name
             user.last_synced_at = now
             user.deleted_in_source = False
-            user.status = "Active" if source_user.get("enabled", True) else "Paused"
+            # Respect explicit emergency revocation even when directory sync runs.
+            if not getattr(user, "access_revoked", False):
+                user.status = "Active" if source_user.get("enabled", True) else "Paused"
             db.flush()
             member_ids.add(user.id)
             user_count += 1
@@ -104,6 +107,17 @@ def _reconcile_deleted_users(db: Session, source_name: str, seen_subjects: set[s
             user.deleted_in_source = True
             disabled += 1
     return disabled
+
+
+def _pause_unselected_ldap_groups(db: Session, selected_ids: set[str]) -> int:
+    paused = 0
+    groups = db.scalars(select(Group).where(Group.external_source == "ldap", Group.deleted_in_source.is_(False))).all()
+    for group in groups:
+        if group.external_id not in selected_ids:
+            group.status = "Paused"
+            group.deleted_in_source = True
+            paused += 1
+    return paused
 
 
 def record_sync(
@@ -226,16 +240,18 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
         idp = central.scalar(select(IdentityProvider).where(IdentityProvider.protocol == "LDAP").order_by(IdentityProvider.is_primary.desc()))
         cfg = idp.config if idp else None
         bind_pwd = decrypt(idp.encrypted_bind_password) if (idp and idp.encrypted_bind_password) else None
+        effective_incremental = opts.incremental and (cfg or {}).get("groupScope") != "selected"
         with tenant_db(resolved, central) as db:
             last_cursor = None
-            if opts.incremental:
+            if effective_incremental:
                 last_run = db.scalar(select(SyncRun).where(SyncRun.status == "Success", SyncRun.cursor.is_not(None)).order_by(SyncRun.created_at.desc()))
                 last_cursor = last_run.cursor if last_run else None
         directory_data = LDAPConnector(config=cfg, bind_password=bind_pwd).fetch_directory(since_cursor=last_cursor)
         with tenant_db(resolved, central) as db:
             group_count, user_count = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name="ldap")
-            seen_subjects = {u["id"] for u in directory_data["users"]}
-            disabled = _reconcile_deleted_users(db, "ldap", seen_subjects) if (opts.reconcileDeleted and not opts.incremental) else 0
+            seen_subjects = {u["id"] for members in directory_data["memberships"].values() for u in members}
+            disabled = _reconcile_deleted_users(db, "ldap", seen_subjects) if (opts.reconcileDeleted and not effective_incremental) else 0
+            paused_groups = _pause_unselected_ldap_groups(db, {group["id"] for group in directory_data["groups"]}) if not effective_incremental else 0
             record_sync(
                 db,
                 actor,
@@ -244,27 +260,52 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 user_count,
                 "directory:ldap-sync",
                 provider_alias="ldap",
-                sync_mode="incremental" if opts.incremental else "full",
+                sync_mode="incremental" if effective_incremental else "full",
                 disabled=disabled,
+                deleted=paused_groups,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 cursor=directory_data.get("cursor"),
             )
-        return {"status": "Success", "source": "ldap", "groups": group_count, "users": user_count, "disabled": disabled, "imported": group_count + user_count}
+        return {"status": "Success", "source": "ldap", "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count}
 
-    # Keycloak sync
+    # Keycloak sync: sync groups + members AND all realm users (even those not assigned to a group).
     with tenant_db(resolved, central) as db:
         selected_ids = [group.external_id for group in db.scalars(select(Group).where(Group.external_id.is_not(None), Group.external_source.in_(["keycloak", None]))).all()]
     client = KeycloakAdminClient()
     inventory = keycloak_groups(client)
-    # If no groups were explicitly imported yet, sync all realm groups automatically for seamless UX.
     if not selected_ids:
         selected_ids = list(inventory.keys())
     sources = [inventory[gid] for gid in selected_ids if gid in inventory]
     deleted_groups = len(set(selected_ids) - set(inventory.keys()))
     memberships = {src["id"]: client.group_members(src["id"]) for src in sources}
+    all_realm_users = client.list_items("users")
     seen_subjects = {u["id"] for users_list in memberships.values() for u in users_list if u.get("id")}
+    seen_subjects.update(u["id"] for u in all_realm_users if u.get("id"))
+    now = datetime.now(timezone.utc)
     with tenant_db(resolved, central) as db:
-        group_count, user_count = sync_selected_groups(db, sources, memberships, source_name="keycloak")
+        group_count, _ = sync_selected_groups(db, sources, memberships, source_name="keycloak")
+        user_count = 0
+        for source_user in all_realm_users:
+            subject = source_user.get("id")
+            if not subject:
+                continue
+            user = db.scalar(select(User).where(User.subject == subject))
+            if not user and source_user.get("email"):
+                user = db.scalar(select(User).where(User.email == source_user["email"]))
+            if not user:
+                name = (f"{source_user.get('firstName', '')} {source_user.get('lastName', '')}").strip() or source_user.get("username") or subject
+                user = User(subject=subject, name=name, description=source_user.get("email") or "", type="Human", external_source="keycloak")
+                db.add(user)
+            else:
+                user.subject = subject
+            user.email = source_user.get("email")
+            user.external_source = "keycloak"
+            user.last_synced_at = now
+            user.deleted_in_source = False
+            if not getattr(user, "access_revoked", False):
+                user.status = "Active" if source_user.get("enabled", True) else "Paused"
+            db.flush()
+            user_count += 1
         disabled = _reconcile_deleted_users(db, "keycloak", seen_subjects) if opts.reconcileDeleted else 0
         record_sync(
             db,
@@ -280,3 +321,57 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
             duration_ms=int((time.monotonic() - started) * 1000),
         )
     return {"status": "Success", "source": "keycloak", "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": deleted_groups, "imported": group_count + user_count}
+
+
+@router.post("/directory/sync-roles")
+@router.post("/apps/{app_id}/directory/sync-roles")
+def sync_keycloak_roles(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    """Fetch Keycloak realm roles and client roles directly into the Roles catalog without overwriting existing roles."""
+    resolved = resolve_app_id(app_id, central)
+    client = KeycloakAdminClient()
+    realm_roles = client.list_realm_roles()
+    clients = client.list_clients()
+    skip_realm_names = {"offline_access", "uma_authorization"}
+    skip_clients = {"realm-management", "account", "account-console", "admin-cli", "broker", "security-admin-console"}
+    discovered: list[tuple[str, str, str]] = []
+    for role in realm_roles:
+        name = str(role.get("name") or "").strip()
+        if not name or name.startswith("default-roles-") or name in skip_realm_names:
+            continue
+        discovered.append((name, str(role.get("id") or name), str(role.get("description") or "Synced from Keycloak realm role")))
+    for kc_client in clients:
+        cid = str(kc_client.get("id") or "")
+        cname = str(kc_client.get("clientId") or cid)
+        if not cid or cname in skip_clients:
+            continue
+        try:
+            croles = client.list_client_roles(cid)
+        except HTTPException:
+            croles = []
+        for role in croles:
+            rname = str(role.get("name") or "").strip()
+            if not rname:
+                continue
+            discovered.append((f"{cname}:{rname}", str(role.get("id") or f"{cname}:{rname}"), str(role.get("description") or f"Synced from Keycloak client {cname}")))
+
+    created = skipped = 0
+    with tenant_db(resolved, central) as db:
+        for name, ext_id, desc in discovered:
+            existing = db.scalar(select(Role).where(Role.name == name))
+            if existing:
+                skipped += 1
+                continue
+            db.add(Role(name=name[:180], description=desc, status="Active", type="Custom", external_source="keycloak", external_id=ext_id[:180]))
+            created += 1
+        db.add(AuditEvent(
+            actor=actor.subject,
+            action="directory:sync-roles",
+            target=resolved,
+            result="Changed",
+            source="Keycloak Admin API",
+            category="DirectorySync",
+            metadata_json={"created": created, "skipped": skipped, "total": len(discovered)},
+        ))
+        cache.invalidate_app(resolved)
+        db.commit()
+    return {"status": "Success", "created": created, "skipped": skipped, "total": len(discovered)}

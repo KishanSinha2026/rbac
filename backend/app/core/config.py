@@ -90,7 +90,6 @@ class Settings(BaseSettings):
     oidc_client_secret: str = ""
     oidc_scopes: str = "openid profile email"
     oidc_redirect_uri: str = ""
-    oidc_pkce_enabled: bool = True
     oidc_token_endpoint: str = ""
     oidc_userinfo_endpoint: str = ""
     oidc_jwks_uri: str = ""
