@@ -5,8 +5,9 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from app.core.naming import to_snake_case
 from app.models.tenant import Action, AuditEvent, DiscoverySyncRun, Permission, Resource, ResourceAction, ResourceEndpoint
 from app.services.endpoint_rules import is_authentication_endpoint
 
@@ -37,11 +38,13 @@ def infer_resource_from_path(path: str) -> str | None:
         segments.pop(0)
     if not segments:
         return None
-    return segments[0].lower()
+    return to_snake_case(segments[0])
 
 
 def _ensure_resource_action_permission(db: Session, resource_name: str, action_name: str, service_name: str = "") -> str:
-    res = db.scalar(select(Resource).where(Resource.name == resource_name))
+    resource_name = to_snake_case(resource_name)
+    action_name = to_snake_case(action_name)
+    res = db.scalar(select(Resource).where(func.lower(Resource.name) == resource_name))
     if not res:
         res = Resource(
             name=resource_name,
@@ -51,7 +54,7 @@ def _ensure_resource_action_permission(db: Session, resource_name: str, action_n
         )
         db.add(res)
         db.flush()
-    act = db.scalar(select(Action).where(Action.name == action_name))
+    act = db.scalar(select(Action).where(func.lower(Action.name) == action_name))
     if not act:
         act = Action(
             name=action_name,
@@ -66,8 +69,8 @@ def _ensure_resource_action_permission(db: Session, resource_name: str, action_n
         link = ResourceAction(resource_id=res.id, action_id=act.id)
         db.add(link)
         db.flush()
-    perm_name = f"{resource_name}:{action_name}"
-    if not db.scalar(select(Permission).where(Permission.name == perm_name)):
+    perm_name = f"{to_snake_case(res.name)}:{to_snake_case(act.name)}"
+    if not db.scalar(select(Permission).where(func.lower(Permission.name) == perm_name)):
         db.add(Permission(
             name=perm_name,
             resource_action_id=link.id,

@@ -3,8 +3,6 @@ import type {
   ApplicationAuthentication,
   ApplicationAuthorization,
   BreakGlassRecord,
-  ConnectorScopeRecord,
-  ExternalGrantRecord,
   IntegrationValidation,
   IntegrationKit,
   AuditEvent,
@@ -13,9 +11,6 @@ import type {
   DiscoverySyncRun,
   Endpoint,
   EntityKind,
-  ExternalConnectionProvider,
-  ExternalConnectionRecord,
-  ExternalConnectionTestResult,
   IdentityModeInfo,
   IdentityProviderRecord,
   LifecycleWebhookRecord,
@@ -120,6 +115,9 @@ export const api = {
   directorySyncHistory: () => request<SyncHistoryItem[]>('/directory/sync-history'),
   availableKeycloakGroups: (_appId = 'primary') => request<{ id: string; name: string; selected: boolean }[]>('/directory/available-groups'),
   importKeycloakGroups: (_appId: string, groupIds: string[], roleId?: string) => request<{ status: string; groups: number; users: number }>('/directory/import-groups', { method: 'POST', body: json({ groupIds, roleId: roleId || null }) }),
+  importCsvDirectory: (payload: { csvText: string; dryRun?: boolean; reconcileDeleted?: boolean; defaultRoleId?: string | null }) =>
+    request<{ dryRun?: boolean; status?: string; validRows?: number; errorCount?: number; errors?: { line: number; message: string }[]; usersToCreate?: number; usersToUpdate?: number; groupsToCreate?: string[]; createdUsers?: number; updatedUsers?: number; createdGroups?: number; disabled?: number }>('/directory/import-csv', { method: 'POST', body: json(payload) }),
+  csvTemplateUrl: '/api/v1/directory/csv-template',
 
   // Hybrid Resource Discovery & Optional APISIX
   apisixConfig: () => request<{ enabled: boolean; baseUrl: string; hasApiKey: boolean; verifyTls: boolean; lastTestedAt?: string | null; lastTestStatus?: string | null; lastTestMessage?: string | null; optional: boolean }>('/discovery/apisix/config'),
@@ -213,29 +211,8 @@ export const api = {
   simulateEndpoint: (input: { principal: string; method: string; path: string; scope: string; context: string }) => request<SimulatorResult>('/simulate/endpoint', { method: 'POST', body: json({ appId: 'primary', principal: input.principal, method: input.method, path: input.path, scope: input.scope, context: input.context ? JSON.parse(input.context) : {} }) }),
   settings: () => request<Record<string, unknown>>('/settings'),
   saveSettings: (settings: object) => request<Record<string, unknown>>('/settings', { method: 'PUT', body: json(settings) }),
-  listConnections: () => request<ExternalConnectionRecord[]>('/settings/connections'),
-  getConnection: (provider: ExternalConnectionProvider) => request<ExternalConnectionRecord>(`/settings/connections/${encodeURIComponent(provider)}`),
-  saveConnection: (provider: ExternalConnectionProvider, payload: { enabled: boolean; baseUrl: string; verifyTls: boolean; config: Record<string, string>; secrets: Record<string, string> }) =>
-    request<ExternalConnectionRecord>(`/settings/connections/${encodeURIComponent(provider)}`, { method: 'PUT', body: json(payload) }),
-  testConnection: (provider: ExternalConnectionProvider) =>
-    request<ExternalConnectionTestResult>(`/settings/connections/${encodeURIComponent(provider)}/test`, { method: 'POST' }),
-  disconnectConnection: (provider: ExternalConnectionProvider) =>
-    request<{ disconnected: boolean; provider: ExternalConnectionProvider; connection: ExternalConnectionRecord }>(`/settings/connections/${encodeURIComponent(provider)}`, { method: 'DELETE' }),
   brokerIdentityProvider: (id: string) =>
     request<{ brokered: boolean; action: string; alias: string; protocol: string; callbackUrl: string }>(`/identity/providers/${encodeURIComponent(id)}/broker`, { method: 'POST' }),
-
-  // Delegated External Access Grants
-  listConnectorScopes: (connector?: string) => request<ConnectorScopeRecord[]>(`/external-grants/scopes${connector ? `?connector=${encodeURIComponent(connector)}` : ''}`),
-  registerConnectorScope: (payload: { connector: string; scopeKey: string; displayName: string; description: string; actionType: 'read'|'write'|'admin'|'delegate' }) =>
-    request<ConnectorScopeRecord>('/external-grants/scopes', { method: 'POST', body: json(payload) }),
-  listExternalGrants: (connector?: string) => request<ExternalGrantRecord[]>(`/external-grants${connector ? `?connector=${encodeURIComponent(connector)}` : ''}`),
-  createExternalGrant: (payload: Record<string, unknown>) => request<ExternalGrantRecord>('/external-grants', { method: 'POST', body: json(payload) }),
-  revokeExternalGrant: (id: string, reason: string) => request<ExternalGrantRecord>(`/external-grants/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: json({ reason }) }),
-  deleteExternalGrant: (id: string) => request<{ deleted: boolean }>(`/external-grants/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  evaluateExternalGrant: (payload: { subject?: string; connector: string; scopeKey: string; resource: string; tenantKey?: string }) =>
-    request<{ decision: 'ALLOW'|'DENY'; reason: string; matchedGrant: ExternalGrantRecord|null; trace: string[] }>('/external-grants/evaluate', { method: 'POST', body: json(payload) }),
-  issueExternalCredentials: (payload: { connector: string; scopeKey: string; resource: string; ttlSeconds: number; tenantKey?: string }) =>
-    request<Record<string, unknown>>('/external-grants/issue-credentials', { method: 'POST', body: json(payload) }),
 
   // Enterprise Governance (Service Accounts, Break-Glass, Token Exchange, Role-Policy M2M, Webhooks)
   listServiceAccounts: () => request<ServiceAccountRecord[]>('/service-accounts'),

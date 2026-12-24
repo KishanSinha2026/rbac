@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from app.core.naming import normalize_permission_name, to_snake_case
 from app.models.tenant import (
     Action,
     AuditEvent,
@@ -231,18 +232,19 @@ def apply_discovery_run(db: Session, run_id: str, app_id: str, actor_subject: st
                 role.description = str(payload.get("description") or role.description)
                 imported += 1
         elif item.item_kind == "resource":
-            res = db.scalar(select(Resource).where(Resource.name == item.name))
-            actions = [str(a).lower() for a in (payload.get("actions") or []) if a]
+            res_name = to_snake_case(item.name)
+            res = db.scalar(select(Resource).where(func.lower(Resource.name) == res_name))
+            actions = list(dict.fromkeys(to_snake_case(a) for a in (payload.get("actions") or []) if a))
             if not res:
-                res = Resource(name=item.name, description=str(payload.get("description") or ""), status="Active", type="API resource", tags=actions)
+                res = Resource(name=res_name, description=str(payload.get("description") or ""), status="Active", type="API resource", tags=actions)
                 db.add(res)
                 db.flush()
                 imported += 1
             elif overwrite_conflicts:
-                res.tags = sorted(set(res.tags or []) | set(actions))
+                res.tags = sorted({to_snake_case(a) for a in (res.tags or [])} | set(actions))
                 imported += 1
             for action_name in actions:
-                act = db.scalar(select(Action).where(Action.name == action_name))
+                act = db.scalar(select(Action).where(func.lower(Action.name) == action_name))
                 if not act:
                     act = Action(name=action_name, description=f"{action_name} action", status="Active", type="Action")
                     db.add(act)
@@ -252,18 +254,19 @@ def apply_discovery_run(db: Session, run_id: str, app_id: str, actor_subject: st
                     link = ResourceAction(resource_id=res.id, action_id=act.id)
                     db.add(link)
                     db.flush()
-                pname = f"{res.name.lower()}:{action_name}"
-                if not db.scalar(select(Permission).where(Permission.name == pname)):
-                    db.add(Permission(name=pname, description=f"{action_name} {res.name}", status="Active", type="Resource action", resource_action_id=link.id))
+                pname = f"{to_snake_case(res.name)}:{action_name}"
+                if not db.scalar(select(Permission).where(func.lower(Permission.name) == pname)):
+                    db.add(Permission(name=pname, description=f"{action_name} {res_name}", status="Active", type="Resource action", resource_action_id=link.id))
         elif item.item_kind == "scope":
             existing_scope = db.scalar(select(Scope).where(Scope.name == item.name))
             if not existing_scope:
                 db.add(Scope(name=item.name, description=str(payload.get("description") or ""), status="Active", type="Custom"))
                 imported += 1
         elif item.item_kind == "permission":
-            existing_perm = db.scalar(select(Permission).where(Permission.name == item.name))
+            pname = normalize_permission_name(item.name)
+            existing_perm = db.scalar(select(Permission).where(func.lower(Permission.name) == pname))
             if not existing_perm:
-                db.add(Permission(name=item.name, description=str(payload.get("description") or ""), status="Draft", type="Imported"))
+                db.add(Permission(name=pname, description=str(payload.get("description") or ""), status="Draft", type="Imported"))
                 imported += 1
         elif item.item_kind == "policy":
             existing_pol = db.scalar(select(Policy).where(Policy.name == item.name))

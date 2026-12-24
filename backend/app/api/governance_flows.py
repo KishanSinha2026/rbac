@@ -26,7 +26,7 @@ from app.models.tenant import (
 )
 from app.services.cache import cache
 from app.services.delegated_tokens import mint_delegated_token, verify_delegated_token
-from app.services.external_connections import validate_http_url
+from app.core.url_validation import validate_http_url
 from app.services.lifecycle_webhooks import _send_webhook, dispatch_lifecycle_event
 from app.services.tenants import ensure_primary_application, tenant_db
 from app.services.vault_client import encrypt_dict

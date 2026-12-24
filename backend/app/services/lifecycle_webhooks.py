@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.tenant import LifecycleWebhook
-from app.services.external_connections import validate_http_url
+from app.core.url_validation import validate_http_url
 from app.services.vault_client import decrypt_dict
 
 

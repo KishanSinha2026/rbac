@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.api.schemas import AssignmentWrite, DecisionRequest, DecisionResponse, GroupRoleWrite, PermissionGrantWrite
 from app.core.audit import redact_sensitive
+from app.core.config import get_settings
 from app.core.db import get_central_db
 from app.core.security import Principal, current_principal, require_admin, require_tenant_access
 from app.models.central import Application
@@ -294,7 +295,8 @@ def assign_role(app_id: str, body: AssignmentWrite, central: Session = Depends(g
         user, role = db.get(User, body.user_id), db.get(Role, body.role_id)
         if not user or not role or role.status != "Active" or role.type == "System":
             raise HTTPException(status_code=422, detail="Invalid user or assignable role")
-        if user.subject == actor.subject:
+        is_self = user.subject == actor.subject
+        if is_self and get_settings().environment != "development":
             raise HTTPException(status_code=403, detail="Self-assignment is not allowed")
         if body.scope_instance_id:
             if not db.get(ScopeInstance, body.scope_instance_id):
@@ -302,7 +304,7 @@ def assign_role(app_id: str, body: AssignmentWrite, central: Session = Depends(g
             db.add(RoleScopeAssignment(user_id=user.id, role_id=role.id, scope_instance_id=body.scope_instance_id))
         else:
             db.add(UserRole(user_id=user.id, role_id=role.id, assigned_by=actor.subject))
-        db.add(AuditEvent(actor=actor.subject, action="role:assign", target=f"{user.id}:{role.id}", result="Changed", source="Admin API", category="RBAC"))
+        db.add(AuditEvent(actor=actor.subject, action="role:assign", target=f"{user.id}:{role.id}", result="Changed", source="Admin API", category="RBAC", metadata_json={"selfAssignment": is_self}))
         cache.invalidate_app(resolved)
         db.commit()
         return {"assigned": True}

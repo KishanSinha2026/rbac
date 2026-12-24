@@ -1,10 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
   Bell,
-  BookOpen,
-  Cloud,
-  GitBranch,
-  Layers,
   LockKeyhole,
   RefreshCw,
   Save,
@@ -15,7 +11,6 @@ import { Badge, Button, Field, PageHeading } from '../../components/ui'
 import { useUI } from '../../app/store'
 import { api } from '../../lib/api'
 import { auth } from '../../lib/auth'
-import { ExternalConnectionsSection } from './ExternalConnectionsSection'
 
 type Settings = {
   organization: string
@@ -50,13 +45,6 @@ const platformNav = [
   { icon: LockKeyhole, label: 'Security', id: 'security' },
   { icon: RefreshCw, label: 'Synchronization', id: 'sync' },
   { icon: Bell, label: 'Notifications', id: 'notifications' },
-]
-
-const integrationNav = [
-  { icon: GitBranch, label: 'GitHub', id: 'github' },
-  { icon: Layers, label: 'Jira', id: 'jira' },
-  { icon: BookOpen, label: 'Confluence', id: 'confluence' },
-  { icon: Cloud, label: 'AWS Access', id: 'aws' },
 ]
 
 export function SettingsPage() {
@@ -94,7 +82,7 @@ export function SettingsPage() {
       <PageHeading
         eyebrow="Operations"
         title="Platform Settings"
-        description="Set platform defaults for governance, synchronization, notifications, and external integrations."
+        description="Set platform defaults for governance, synchronization, and notifications."
         action={
           <Button variant="primary" onClick={save} disabled={saved}>
             <Save size={15} />
@@ -115,21 +103,6 @@ export function SettingsPage() {
                 {item.label}
               </a>
             ))}
-          </div>
-          <div className="my-3 border-t border-slate-100 pt-3 dark:border-slate-800">
-            <p className="mb-1.5 px-3 text-[10px] font-bold uppercase tracking-wider muted">Integrations</p>
-            <div className="space-y-1">
-              {integrationNav.map(item => (
-                <a
-                  key={item.id}
-                  href={`#${item.id}`}
-                  className="flex items-center gap-3 rounded-md px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 hover:text-blue-600 dark:text-slate-300 dark:hover:bg-slate-800"
-                >
-                  <item.icon size={16} />
-                  {item.label}
-                </a>
-              ))}
-            </div>
           </div>
         </aside>
 
@@ -241,8 +214,6 @@ export function SettingsPage() {
             </span>
             <Badge tone={saved ? 'success' : 'warning'}>{saved ? 'Saved' : 'Unsaved changes'}</Badge>
           </div>
-
-          <ExternalConnectionsSection />
         </div>
       </div>
     </>

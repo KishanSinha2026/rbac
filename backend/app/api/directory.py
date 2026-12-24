@@ -1,16 +1,19 @@
-from datetime import datetime, timezone
+import csv
+import io
 import time
+from datetime import datetime, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.db import get_central_db
 from app.core.security import Principal, decrypt, require_admin
 from app.models.central import IdentityProvider
-from app.models.tenant import AuditEvent, DirectoryConnection, Group, GroupRoleMapping, Role, SyncRun, User, UserGroup
+from app.models.tenant import AuditEvent, DirectoryConnection, Group, GroupRoleMapping, Role, SyncRun, User, UserGroup, UserRole
 from app.services.cache import cache
+from app.services.directory_connectors import build_directory_connector
 from app.services.keycloak import KeycloakAdminClient
 from app.services.ldap_connector import LDAPConnector
 from app.services.identity_correlation import find_correlated_user, link_verified_identity, normalize_ad_guid
@@ -33,9 +36,39 @@ class ImportGroups(BaseModel):
 
 
 class DirectorySyncRequest(BaseModel):
-    source: Literal["auto", "keycloak", "ldap"] = "auto"
+    source: Literal[
+        "auto",
+        "keycloak",
+        "active_directory",
+        "ldap",
+        "entra_id",
+        "okta",
+        "google_workspace",
+        "jumpcloud",
+        "onelogin",
+        "ping_identity",
+        "oidc",
+        "saml",
+        "kerberos",
+    ] = "auto"
     incremental: bool = False
     reconcileDeleted: bool = True
+
+
+class CsvImportRequest(BaseModel):
+    csvText: str = Field(min_length=1, max_length=5_000_000)
+    dryRun: bool = False
+    reconcileDeleted: bool = False
+    defaultRoleId: str | None = None
+
+
+CSV_TEMPLATE_HEADER = ["external_id", "username", "email", "full_name", "status", "groups", "role", "ad_object_guid"]
+CSV_TEMPLATE_BODY = (
+    "external_id,username,email,full_name,status,groups,role,ad_object_guid\n"
+    "u-1001,jdoe,jdoe@company.com,Jane Doe,Active,engineering;finance,viewer,\n"
+    "u-1002,asmith,asmith@company.com,Alex Smith,Active,operations,editor,\n"
+    "u-1003,bpatel,bpatel@company.com,Bina Patel,Paused,engineering,,\n"
+)
 
 
 def keycloak_groups(client: KeycloakAdminClient) -> dict[str, dict]:
@@ -245,13 +278,87 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
     opts = body or DirectorySyncRequest()
     settings = get_settings()
     resolved = resolve_app_id(app_id, central)
-    use_ldap = opts.source == "ldap" or (opts.source == "auto" and settings.is_on_premises)
+    use_ldap = opts.source in {"active_directory", "ldap", "kerberos"} or (opts.source == "auto" and settings.is_on_premises)
+
+    if opts.source in {"entra_id", "okta", "google_workspace", "jumpcloud", "onelogin", "ping_identity", "oidc", "saml"}:
+        type_match_map = {
+            "entra_id": "Microsoft Entra ID",
+            "okta": "Okta",
+            "google_workspace": "Google Workspace",
+            "jumpcloud": "JumpCloud",
+            "onelogin": "OneLogin",
+            "ping_identity": "Ping Identity",
+            "oidc": "Other OIDC",
+            "saml": "SAML 2.0",
+        }
+        target_type = type_match_map[opts.source]
+        idp = central.scalar(
+            select(IdentityProvider)
+            .where(IdentityProvider.type == target_type)
+            .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc())
+        )
+        if not idp:
+            raise HTTPException(status_code=404, detail=f"Configure a '{target_type}' identity provider first.")
+        secret = decrypt(idp.encrypted_secret) if idp.encrypted_secret else None
+        api_token = decrypt(idp.encrypted_api_token) if idp.encrypted_api_token else None
+        connector = build_directory_connector(target_type, idp.config or {}, secret, api_token)
+        if not connector:
+            raise HTTPException(status_code=422, detail=f"No directory sync connector for {target_type}")
+        directory_data = connector.fetch_directory()
+        now = datetime.now(timezone.utc)
+        with tenant_db(resolved, central) as db:
+            group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=opts.source)
+            user_count = 0
+            seen_subjects: set[str] = set()
+            for source_user in directory_data.get("users") or []:
+                subject = source_user.get("id")
+                if not subject:
+                    continue
+                seen_subjects.add(subject)
+                ad_guid = _directory_ad_guid(source_user, opts.source)
+                user = find_correlated_user(db, subject, None, ad_guid)
+                if not user:
+                    user = User(subject=subject, name=source_user.get("name") or subject, description=source_user.get("email") or "", type="Human", external_source=opts.source)
+                    db.add(user)
+                user.email = source_user.get("email")
+                user.external_source = opts.source
+                user.last_synced_at = now
+                user.deleted_in_source = False
+                if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
+                    user.status = "Active" if source_user.get("enabled", True) else "Paused"
+                db.flush()
+                link_verified_identity(db, user, issuer=None, subject=subject, provider_alias=opts.source, external_id=subject, ad_guid=ad_guid)
+                user_count += 1
+            disabled = _reconcile_deleted_users(db, opts.source, seen_subjects) if opts.reconcileDeleted else 0
+            record_sync(
+                db,
+                actor,
+                resolved,
+                group_count,
+                user_count,
+                f"directory:{opts.source}-sync",
+                provider_alias=opts.source,
+                sync_mode="full",
+                disabled=disabled,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        return {"status": "Success", "source": opts.source, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": 0, "imported": group_count + user_count}
 
     if use_ldap:
-        idp = central.scalar(select(IdentityProvider).where(IdentityProvider.protocol == "LDAP").order_by(IdentityProvider.is_primary.desc()))
-        cfg = idp.config if idp else None
+        if opts.source == "active_directory":
+            idp = central.scalar(select(IdentityProvider).where(IdentityProvider.type.in_(["Active Directory", "AD / LDAP / LDAPS"])).order_by(IdentityProvider.is_primary.desc()))
+        elif opts.source == "ldap":
+            idp = central.scalar(select(IdentityProvider).where(IdentityProvider.type.in_(["LDAP / LDAPS", "AD / LDAP / LDAPS"])).order_by(IdentityProvider.is_primary.desc()))
+        else:
+            idp = central.scalar(select(IdentityProvider).where(IdentityProvider.protocol == "LDAP").order_by(IdentityProvider.is_primary.desc()))
+        cfg = dict(idp.config) if (idp and idp.config) else {}
+        idp_type = getattr(idp, "type", None) if idp else None
+        if idp_type == "LDAP / LDAPS":
+            cfg.setdefault("directoryFlavor", "ldap")
+        elif idp_type == "Active Directory":
+            cfg.setdefault("directoryFlavor", "active_directory")
         bind_pwd = decrypt(idp.encrypted_bind_password) if (idp and idp.encrypted_bind_password) else None
-        effective_incremental = opts.incremental and (cfg or {}).get("groupScope") != "selected"
+        effective_incremental = opts.incremental and cfg.get("groupScope") != "selected"
         with tenant_db(resolved, central) as db:
             last_cursor = None
             if effective_incremental:
@@ -384,3 +491,152 @@ def sync_keycloak_roles(app_id: str = "primary", central: Session = Depends(get_
         cache.invalidate_app(resolved)
         db.commit()
     return {"status": "Success", "created": created, "skipped": skipped, "total": len(discovered)}
+
+
+@router.get("/directory/csv-template")
+def download_csv_template(actor: Principal = Depends(require_admin)):
+    """Download the production-grade CSV template for bulk user & group import."""
+    return Response(
+        content=CSV_TEMPLATE_BODY,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="nexyom_directory_import_template.csv"'},
+    )
+
+
+@router.post("/directory/import-csv")
+@router.post("/apps/{app_id}/directory/import-csv")
+def import_csv_directory(
+    body: CsvImportRequest,
+    app_id: str = "primary",
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(require_admin),
+):
+    """Bulk import users, groups, memberships, and optional custom role assignments from CSV."""
+    started = time.monotonic()
+    resolved = resolve_app_id(app_id, central)
+    reader = csv.DictReader(io.StringIO(body.csvText.strip()))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=422, detail="CSV file is missing a header row")
+    headers = [h.strip().lower() for h in reader.fieldnames if h]
+    if not any(col in headers for col in ("email", "username", "external_id")):
+        raise HTTPException(status_code=422, detail="CSV header must include at least one of: external_id, username, email")
+
+    parsed_rows: list[dict] = []
+    errors: list[dict] = []
+    for idx, raw in enumerate(reader, start=2):
+        if idx > 5002:
+            errors.append({"line": idx, "message": "Maximum 5,000 rows per import exceeded"})
+            break
+        row = {str(k).strip().lower(): str(v or "").strip() for k, v in raw.items() if k}
+        ext_id = row.get("external_id") or row.get("username") or row.get("email") or ""
+        email = row.get("email") or (row.get("username") if "@" in row.get("username", "") else "")
+        if not ext_id:
+            errors.append({"line": idx, "message": "Missing required identifier (external_id, username, or email)"})
+            continue
+        status_val = (row.get("status") or "Active").title()
+        if status_val not in {"Active", "Paused"}:
+            errors.append({"line": idx, "message": f"Invalid status '{row.get('status')}' (expected Active or Paused)"})
+            continue
+        raw_groups = row.get("groups") or ""
+        groups = list(dict.fromkeys(g.strip() for g in raw_groups.replace("|", ";").split(";") if g.strip()))
+        parsed_rows.append({
+            "line": idx,
+            "subject": ext_id,
+            "email": email or None,
+            "name": row.get("full_name") or row.get("name") or row.get("username") or email or ext_id,
+            "status": status_val,
+            "groups": groups,
+            "role": row.get("role") or "",
+            "ad_guid": normalize_ad_guid(row.get("ad_object_guid")) if row.get("ad_object_guid") else None,
+        })
+
+    if body.dryRun:
+        with tenant_db(resolved, central) as db:
+            existing_subjects = set(db.scalars(select(User.subject)).all())
+            existing_groups = {g.lower() for g in db.scalars(select(Group.name)).all()}
+            to_create = sum(1 for r in parsed_rows if r["subject"] not in existing_subjects)
+            to_update = len(parsed_rows) - to_create
+            new_groups = sorted({g for r in parsed_rows for g in r["groups"] if g.lower() not in existing_groups})
+        return {
+            "dryRun": True,
+            "validRows": len(parsed_rows),
+            "errorCount": len(errors),
+            "errors": errors[:50],
+            "usersToCreate": to_create,
+            "usersToUpdate": to_update,
+            "groupsToCreate": new_groups,
+        }
+
+    if errors:
+        raise HTTPException(status_code=422, detail={"message": "CSV validation failed", "errors": errors[:50]})
+
+    now = datetime.now(timezone.utc)
+    created_users = updated_users = created_groups = 0
+    seen_subjects: set[str] = set()
+    with tenant_db(resolved, central) as db:
+        default_role = db.get(Role, body.defaultRoleId) if body.defaultRoleId else None
+        if body.defaultRoleId and (not default_role or default_role.type == "System" or default_role.status != "Active"):
+            raise HTTPException(status_code=422, detail="Default role must be an active custom role")
+        roles_by_name = {r.name.lower(): r for r in db.scalars(select(Role).where(Role.status == "Active")).all()}
+        groups_by_name = {g.name.lower(): g for g in db.scalars(select(Group)).all()}
+
+        for r in parsed_rows:
+            seen_subjects.add(r["subject"])
+            user = find_correlated_user(db, r["subject"], None, r["ad_guid"])
+            if not user:
+                user = User(subject=r["subject"], name=r["name"], email=r["email"], description=r["email"] or "", type="Human", external_source="csv")
+                db.add(user)
+                created_users += 1
+            else:
+                user.name = r["name"]
+                if r["email"]:
+                    user.email = r["email"]
+                user.external_source = "csv"
+                updated_users += 1
+            user.last_synced_at = now
+            user.deleted_in_source = False
+            if not getattr(user, "access_revoked", False):
+                user.status = r["status"]
+            db.flush()
+            link_verified_identity(db, user, issuer=None, subject=r["subject"], provider_alias="csv", external_id=r["subject"], ad_guid=r["ad_guid"])
+
+            for gname in r["groups"]:
+                grp = groups_by_name.get(gname.lower())
+                if not grp:
+                    grp = Group(name=gname, external_id=f"csv:{gname.lower()}", description="Imported via CSV", type="Synced", status="Active", external_source="csv", last_synced_at=now)
+                    db.add(grp)
+                    db.flush()
+                    groups_by_name[gname.lower()] = grp
+                    created_groups += 1
+                if not db.scalar(select(UserGroup).where(UserGroup.user_id == user.id, UserGroup.group_id == grp.id)):
+                    db.add(UserGroup(user_id=user.id, group_id=grp.id))
+
+            target_role = roles_by_name.get(r["role"].lower()) if r["role"] else default_role
+            if target_role and target_role.type != "System":
+                if not db.scalar(select(UserRole).where(UserRole.user_id == user.id, UserRole.role_id == target_role.id)):
+                    db.add(UserRole(user_id=user.id, role_id=target_role.id, assigned_by=actor.subject))
+
+        disabled = _reconcile_deleted_users(db, "csv", seen_subjects) if body.reconcileDeleted else 0
+        record_sync(
+            db,
+            actor,
+            resolved,
+            created_groups,
+            created_users + updated_users,
+            "directory:csv-import",
+            provider_alias="csv",
+            sync_mode="csv",
+            created=created_users,
+            updated=updated_users,
+            disabled=disabled,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+    return {
+        "status": "Success",
+        "source": "csv",
+        "createdUsers": created_users,
+        "updatedUsers": updated_users,
+        "createdGroups": created_groups,
+        "disabled": disabled,
+        "imported": created_users + updated_users + created_groups,
+    }

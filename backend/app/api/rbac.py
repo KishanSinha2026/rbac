@@ -3,7 +3,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from app.core.config import get_settings
 from app.core.db import get_central_db
+from app.core.naming import to_snake_case
 from app.core.security import Principal, require_admin
 from app.models.tenant import (
     Action,
@@ -495,7 +497,8 @@ def create_user_assignment(body: ScopedUserAssignmentWrite, central: Session = D
         user, role = db.get(User, body.userId), db.get(Role, body.roleId)
         if not user or not role or role.status != "Active" or role.type == "System":
             raise HTTPException(status_code=422, detail="Invalid user or assignable role")
-        if user.subject == actor.subject:
+        is_self = user.subject == actor.subject
+        if is_self and get_settings().environment != "development":
             raise HTTPException(status_code=403, detail="Self-assignment is not allowed")
         if body.scopeInstanceId:
             if not db.get(ScopeInstance, body.scopeInstanceId):
@@ -506,7 +509,7 @@ def create_user_assignment(body: ScopedUserAssignmentWrite, central: Session = D
         db.add(row)
         try:
             db.flush()
-            db.add(AuditEvent(actor=actor.subject, action="role:assign-user", target=f"{user.name}:{role.name}", result="Changed", source="Admin API", category="RBAC", metadata_json={"scopeInstanceId": body.scopeInstanceId}))
+            db.add(AuditEvent(actor=actor.subject, action="role:assign-user", target=f"{user.name}:{role.name}", result="Changed", source="Admin API", category="RBAC", metadata_json={"scopeInstanceId": body.scopeInstanceId, "selfAssignment": is_self}))
             cache.invalidate_app(app.id)
             db.commit()
         except IntegrityError as exc:
@@ -857,12 +860,11 @@ _ROLE_SETTINGS_CATALOG: list[dict] = [
     {"key": "scoped_roles", "label": "Scoped Roles & Policies", "category": "Access", "description": "Manage roles and policies within this scope.", "route": "/policies", "minTier": "mid"},
     {"key": "scoped_groups", "label": "Scoped Groups & Mappings", "category": "Directory", "description": "Manage group memberships and role mappings.", "route": "/groups", "minTier": "mid"},
     {"key": "api_discovery", "label": "API Discovery", "category": "Enforcement", "description": "View and map API endpoints (read/write).", "route": "/api-discovery", "minTier": "mid"},
-    {"key": "external_grants", "label": "Delegated External Grants", "category": "Integrations", "description": "Manage delegated connector access grants.", "route": "/external-grants", "minTier": "mid"},
-    # Top (#1 root / global scope) — full platform control (+4 = 12)
+    # Top (#1 root / global scope) — full platform control
     {"key": "identity_idp", "label": "Identity & IdP Connections", "category": "Platform", "description": "Configure OIDC, SAML, AD/LDAP, and JIT rules.", "route": "/identity", "minTier": "top"},
     {"key": "security_policies", "label": "Global Security Policies", "category": "Platform", "description": "Manage MFA, passwordless, and session rules.", "route": "/governance", "minTier": "top"},
     {"key": "hierarchy_config", "label": "Scope Hierarchy & System Locks", "category": "Platform", "description": "Configure #1 -> #N hierarchy levels and locks.", "route": "/scopes", "minTier": "top"},
-    {"key": "platform_settings", "label": "Platform Settings & Connectors", "category": "Platform", "description": "Enforcement mode, connectors, webhooks, and keys.", "route": "/settings", "minTier": "top"},
+    {"key": "platform_settings", "label": "Platform Settings", "category": "Platform", "description": "Enforcement mode, webhooks, and keys.", "route": "/settings", "minTier": "top"},
 ]
 _TIER_RANK = {"leaf": 1, "mid": 2, "top": 3}
 
@@ -895,7 +897,25 @@ class DelegatedPolicyToggleWrite(BaseModel):
 
 
 def _policy_name_for_capability(capability: str) -> str:
-    return f"Delegated: {capability}"
+    return to_snake_case(capability)
+
+
+def _extract_delegated_capability(pol: Policy) -> str | None:
+    if not pol or pol.status != "Active":
+        return None
+    for scope_key in pol.oauth_scopes or []:
+        if scope_key in _DELEGATED_KEY_SET:
+            return scope_key
+    name = (pol.name or "").strip()
+    if name.startswith("Delegated: "):
+        cap = name.replace("Delegated: ", "", 1).strip()
+        if cap in _DELEGATED_KEY_SET:
+            return cap
+    norm_name = to_snake_case(name)
+    for key in _DELEGATED_KEY_SET:
+        if to_snake_case(key) == norm_name:
+            return key
+    return None
 
 
 @router.get("/roles/settings-matrix")
@@ -946,10 +966,9 @@ def role_settings_matrix(central: Session = Depends(get_central_db), actor: Prin
         delegated_by_role: dict[str, list[str]] = {}
         for rpol in db.scalars(select(RolePolicy)).all():
             pol = all_policies.get(rpol.policy_id)
-            if pol and pol.status == "Active" and pol.name.startswith("Delegated: "):
-                cap = pol.name.replace("Delegated: ", "", 1).strip()
-                if cap in _DELEGATED_KEY_SET:
-                    delegated_by_role.setdefault(rpol.role_id, []).append(cap)
+            cap = _extract_delegated_capability(pol) if pol else None
+            if cap:
+                delegated_by_role.setdefault(rpol.role_id, []).append(cap)
 
         roles = db.scalars(select(Role).order_by(Role.name.asc())).all()
         role_rows = []
@@ -1008,10 +1027,9 @@ def list_role_delegated_policies(role_id: str, central: Session = Depends(get_ce
         enabled_caps: set[str] = set()
         for pid in linked_ids:
             pol = db.get(Policy, pid)
-            if pol and pol.status == "Active" and pol.name.startswith("Delegated: "):
-                cap = pol.name.replace("Delegated: ", "", 1).strip()
-                if cap in _DELEGATED_KEY_SET:
-                    enabled_caps.add(cap)
+            cap = _extract_delegated_capability(pol) if pol else None
+            if cap:
+                enabled_caps.add(cap)
         return {
             "roleId": role.id,
             "roleName": role.name,
@@ -1042,7 +1060,12 @@ def toggle_role_delegated_policy(
         if _is_system_locked(role):
             raise HTTPException(status_code=403, detail="System roles cannot be modified")
         pol_name = _policy_name_for_capability(body.capability)
+        legacy_name = f"Delegated: {body.capability}"
         policy = db.scalar(select(Policy).where(Policy.name == pol_name))
+        if not policy:
+            policy = db.scalar(select(Policy).where(Policy.name == legacy_name))
+            if policy:
+                policy.name = pol_name
         if not policy:
             policy = Policy(
                 name=pol_name,

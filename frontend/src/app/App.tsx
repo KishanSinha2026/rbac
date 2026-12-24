@@ -14,7 +14,6 @@ import { AuthzDiscoveryPage } from '../features/authz-discovery/AuthzDiscoveryPa
 import { ScopesPage } from '../features/scopes/ScopesPage'
 import { RoleSettingsPage } from '../features/roles/RoleSettingsPage'
 import { EnforcementPage } from '../features/enforcement/EnforcementPage'
-import { ExternalGrantsPage } from '../features/external-grants/ExternalGrantsPage'
 import { GovernancePage } from '../features/governance/GovernancePage'
 import type { EntityKind } from '../lib/types'
 
@@ -46,7 +45,6 @@ export function App() {
           <Route path="api-discovery" element={<DiscoveryPage />} />
           <Route path="authz-discovery" element={<AuthzDiscoveryPage />} />
           <Route path="enforcement" element={<EnforcementPage />} />
-          <Route path="external-grants" element={<ExternalGrantsPage />} />
           <Route path="governance" element={<GovernancePage />} />
           <Route path="simulator" element={<SimulatorPage />} />
           <Route path="audit-logs" element={<AuditPage />} />

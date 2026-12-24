@@ -10,7 +10,7 @@ from app.services.keycloak import KeycloakAdminClient
 
 OIDC_TYPES = {"Keycloak", "Microsoft Entra ID", "Okta", "Google", "Google Workspace", "Other OIDC"}
 SAML_TYPES = {"Other SAML", "SAML 2.0", "SAML"}
-LDAP_TYPES = {"LDAP", "Active Directory", "AD / LDAP / LDAPS"}
+LDAP_TYPES = {"LDAP", "LDAP / LDAPS", "Active Directory", "AD / LDAP / LDAPS"}
 ALL_PROVIDER_TYPES = OIDC_TYPES | SAML_TYPES | LDAP_TYPES
 
 

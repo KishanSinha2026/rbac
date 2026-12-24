@@ -44,7 +44,7 @@ export function GovernancePage() {
   const [bgReason, setBgReason] = useState('')
   const [bgDuration, setBgDuration] = useState('30')
 
-  const [exAud, setExAud] = useState('connector:github')
+  const [exAud, setExAud] = useState('api:service')
   const [exScope, setExScope] = useState('')
   const [exTtl, setExTtl] = useState('300')
   const [exResult, setExResult] = useState<Record<string, unknown> | null>(null)

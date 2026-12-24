@@ -1,4 +1,4 @@
-"""Focused tests for delegated external grants, token exchange, break-glass, SAML brokering, and role-policy M2M."""
+"""Focused tests for token exchange, break-glass, SAML brokering, and role-policy M2M."""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -6,12 +6,10 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.api import external_grants as grants_api
 from app.core.db import TenantBase
 from app.models.tenant import (
     Action,
     BreakGlassRequest,
-    ExternalAccessGrant,
     Group,
     GroupRoleMapping,
     Permission,
@@ -41,106 +39,26 @@ def tenant_session():
     engine.dispose()
 
 
-def test_external_grant_evaluation_default_deny_and_deny_overrides(tenant_session):
-    user = User(subject="u-1", name="Alice", status="Active", type="Human")
-    group = Group(name="eng", status="Active", type="Local")
-    role = Role(name="developer", status="Active", type="Custom")
-    tenant_session.add_all([user, group, role])
-    tenant_session.flush()
-    tenant_session.add(UserGroup(user_id=user.id, group_id=group.id))
-    tenant_session.add(GroupRoleMapping(group_id=group.id, role_id=role.id))
-
-    # Default deny before any grant exists
-    denied = grants_api._evaluate_grants(tenant_session, "u-1", "github", "repo:read", "nexyom/rbac")
-    assert denied["decision"] == "DENY"
-
-    # Allow via role grant scoped to nexyom/*
-    allow_grant = ExternalAccessGrant(
-        connector="github",
-        principal_type="role",
-        principal_id=role.id,
-        scope_key="repo:read",
-        resource_boundary="nexyom/*",
-        effect="Allow",
-        status="Active",
-        granted_by="admin",
-    )
-    tenant_session.add(allow_grant)
-    tenant_session.commit()
-
-    allowed = grants_api._evaluate_grants(tenant_session, "u-1", "github", "repo:read", "nexyom/rbac")
-    assert allowed["decision"] == "ALLOW"
-
-    out_of_scope = grants_api._evaluate_grants(tenant_session, "u-1", "github", "repo:read", "other/repo")
-    assert out_of_scope["decision"] == "DENY"
-
-    # Explicit Deny overrides Allow
-    deny_grant = ExternalAccessGrant(
-        connector="github",
-        principal_type="user",
-        principal_id="u-1",
-        scope_key="repo:read",
-        resource_boundary="nexyom/secrets",
-        effect="Deny",
-        status="Active",
-        granted_by="admin",
-    )
-    tenant_session.add(deny_grant)
-    tenant_session.commit()
-    assert grants_api._evaluate_grants(tenant_session, "u-1", "github", "repo:read", "nexyom/secrets")["decision"] == "DENY"
-
-    # Revoked or expired grant denies immediately
-    allow_grant.status = "Revoked"
-    allow_grant.revoked_at = datetime.now(timezone.utc)
-    tenant_session.commit()
-    assert grants_api._evaluate_grants(tenant_session, "u-1", "github", "repo:read", "nexyom/rbac")["decision"] == "DENY"
-
-
-def test_external_grant_service_account_and_expiry(tenant_session):
-    sa = ServiceAccount(name="CI Bot", client_id="sa-ci-1", status="Active")
-    tenant_session.add(sa)
-    tenant_session.flush()
-    tenant_session.add(ExternalAccessGrant(
-        connector="aws",
-        principal_type="service_account",
-        principal_id=sa.client_id,
-        scope_key="sts:assume_role",
-        resource_boundary="arn:aws:iam::123456789012:role/DeployRole",
-        effect="Allow",
-        status="Active",
-        expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
-        granted_by="admin",
-    ))
-    tenant_session.commit()
-    assert grants_api._evaluate_grants(
-        tenant_session,
-        sa.client_id,
-        "aws",
-        "sts:assume_role",
-        "arn:aws:iam::123456789012:role/DeployRole",
-    )["decision"] == "DENY"
-
-
 def test_delegated_token_mint_verify_audience_and_revocation(tenant_session):
     token, payload = delegated_tokens.mint_delegated_token(
         subject="alice",
-        audience="connector:github",
-        scopes=["repo:read"],
+        audience="service:reports",
+        scopes=["reports:read"],
         actor_subject="svc-gateway",
         tenant_key="acme",
         ttl_seconds=300,
     )
-    ok = delegated_tokens.verify_delegated_token(token, db=tenant_session, expected_audience="connector:github")
+    ok = delegated_tokens.verify_delegated_token(token, db=tenant_session, expected_audience="service:reports")
     assert ok["active"] is True
     assert ok["act"] == {"sub": "svc-gateway"}
     assert ok["tenant_id"] == "acme"
 
-    wrong_aud = delegated_tokens.verify_delegated_token(token, db=tenant_session, expected_audience="connector:jira")
+    wrong_aud = delegated_tokens.verify_delegated_token(token, db=tenant_session, expected_audience="service:billing")
     assert wrong_aud["active"] is False
 
     tenant_session.add(RevokedToken(jti=payload["jti"], subject="alice", reason="incident", revoked_by="admin"))
     tenant_session.commit()
-    revoked = delegated_tokens.verify_delegated_token(token, db=tenant_session, expected_audience="connector:github")
+    revoked = delegated_tokens.verify_delegated_token(token, db=tenant_session, expected_audience="service:reports")
     assert revoked["active"] is False
     assert "revoked" in revoked["reason"].lower()
 

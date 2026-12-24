@@ -1,8 +1,9 @@
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.api.schemas import AccessModelImport
+from app.core.naming import normalize_permission_name, to_snake_case
 from app.core.security import Principal
 from app.models.tenant import Action, AuditEvent, Group, GroupRoleMapping, Permission, Resource, ResourceAction, ResourceEndpoint, Role, RolePermission
 from app.services.cache import cache
@@ -27,14 +28,16 @@ def import_access_model(app_id: str, body: AccessModelImport, central: Session, 
     with tenant_db(app_id, central) as db:
         try:
             for spec in body.resources:
-                resource = db.scalar(select(Resource).where(Resource.name == spec.name))
+                res_name = to_snake_case(spec.name)
+                norm_actions = list(dict.fromkeys(to_snake_case(a) for a in spec.actions if str(a or "").strip()))
+                resource = db.scalar(select(Resource).where(func.lower(Resource.name) == res_name))
                 if not resource:
-                    resource = Resource(name=spec.name, description=spec.description, status="Active", type="API resource")
+                    resource = Resource(name=res_name, description=spec.description, status="Active", type="API resource")
                     db.add(resource)
                     db.flush()
-                resource.tags = sorted(set(resource.tags or []) | set(spec.actions))
-                for action_name in spec.actions:
-                    action = db.scalar(select(Action).where(Action.name == action_name))
+                resource.tags = sorted({to_snake_case(a) for a in (resource.tags or [])} | set(norm_actions))
+                for action_name in norm_actions:
+                    action = db.scalar(select(Action).where(func.lower(Action.name) == action_name))
                     if not action:
                         action = Action(name=action_name, description=f"{action_name} action", status="Active", type="Action")
                         db.add(action)
@@ -44,13 +47,14 @@ def import_access_model(app_id: str, body: AccessModelImport, central: Session, 
                         link = ResourceAction(resource_id=resource.id, action_id=action.id)
                         db.add(link)
                         db.flush()
-                    permission_name = f"{resource.name.lower()}:{action_name}"
-                    permission = db.scalar(select(Permission).where(Permission.name == permission_name))
+                    permission_name = f"{to_snake_case(resource.name)}:{action_name}"
+                    permission = db.scalar(select(Permission).where(func.lower(Permission.name) == permission_name))
                     if not permission:
-                        db.add(Permission(name=permission_name, description=f"{action_name} {resource.name}", status="Active", type="Resource action", resource_action_id=link.id))
+                        db.add(Permission(name=permission_name, description=f"{action_name} {res_name}", status="Active", type="Resource action", resource_action_id=link.id))
                     elif permission.resource_action_id not in (None, link.id):
                         raise HTTPException(status_code=409, detail=f"Permission {permission_name} belongs to another resource action")
                     else:
+                        permission.name = permission_name
                         permission.resource_action_id = link.id
                 db.flush()
 
@@ -62,9 +66,10 @@ def import_access_model(app_id: str, body: AccessModelImport, central: Session, 
                     db.flush()
                 if role.type == "System":
                     raise HTTPException(status_code=403, detail=f"System role {role.name} cannot be imported")
-                role.tags = sorted(set(role.tags or []) | set(spec.permissions))
-                for permission_name in dict.fromkeys(spec.permissions):
-                    permission = db.scalar(select(Permission).where(Permission.name == permission_name, Permission.status == "Active"))
+                norm_perms = list(dict.fromkeys(normalize_permission_name(p) for p in spec.permissions if str(p or "").strip()))
+                role.tags = sorted(set(role.tags or []) | set(norm_perms))
+                for permission_name in norm_perms:
+                    permission = db.scalar(select(Permission).where(func.lower(Permission.name) == permission_name, Permission.status == "Active"))
                     if not permission:
                         raise HTTPException(status_code=422, detail=f"Unknown permission: {permission_name}")
                     if not db.scalar(select(RolePermission).where(RolePermission.role_id == role.id, RolePermission.permission_id == permission.id)):

@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.db import get_central_db
 from app.core.security import Principal, decrypt, encrypt, require_admin
 from app.models.central import AuthSecurityPolicy, IdentityProvider, PlatformAuditLog
+from app.services.directory_connectors import build_directory_connector, validate_kerberos_config
 from app.services.identity_brokering import IdentityBroker, LDAP_TYPES, OIDC_TYPES, SAML_TYPES, test_oidc_provider, test_saml_provider
 from app.services.keycloak import KeycloakAdminClient
 from app.services.ldap_connector import LDAPConnector
@@ -19,20 +20,27 @@ router = APIRouter(prefix="/identity", tags=["Identity & Authentication"])
 
 
 PROVIDER_TEMPLATES = {
-    "Keycloak": {"protocol": "OIDC", "modes": ["local", "on-premises"], "fields": ["url", "realm", "clientId", "clientSecret", "adminClientId", "adminClientSecret"]},
-    "AD / LDAP / LDAPS": {"protocol": "LDAP", "modes": ["on-premises", "local"], "fields": ["url", "useSsl", "startTls", "tlsVerify", "caCertPath", "authMethod", "bindDn", "bindPassword", "baseDn", "userBaseDn", "groupBaseDn", "userFilter", "groupFilter", "groupScope", "selectedGroupDns", "userIdAttr", "emailAttr", "nameAttr", "groupNameAttr", "groupMemberAttr", "pageSize"]},
-    "Microsoft Entra ID": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["tenantId", "url", "clientId", "clientSecret", "scopes"]},
-    "Okta": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["domain", "authServerId", "url", "clientId", "clientSecret", "apiToken", "scopes"]},
-    "Google Workspace": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["domain", "url", "clientId", "clientSecret", "adminEmail", "scopes"]},
-    "Other OIDC": {"protocol": "OIDC", "modes": ["on-premises", "local"], "fields": ["url", "clientId", "clientSecret", "scopes", "authorizationEndpoint", "tokenEndpoint", "userinfoEndpoint", "jwksUri"]},
-    "SAML 2.0": {"protocol": "SAML", "modes": ["on-premises", "local"], "fields": ["entityId", "metadataUrl", "ssoUrl", "sloUrl", "acsUrl", "idpCert", "nameIdFormat", "signRequests", "wantAssertionsSigned"]},
+    "Keycloak": {"protocol": "OIDC", "modes": ["local", "on-premises"], "syncMethod": "Admin REST API", "status": "Available", "fields": ["url", "realm", "clientId", "clientSecret", "adminClientId", "adminClientSecret"]},
+    "Active Directory": {"protocol": "LDAP", "modes": ["on-premises", "local"], "syncMethod": "Active Directory (LDAP/LDAPS)", "status": "Available", "defaults": {"directoryFlavor": "active_directory", "userFilter": "(objectClass=user)", "groupFilter": "(objectClass=group)", "userIdAttr": "objectGUID", "usernameAttr": "sAMAccountName", "groupIdAttr": "objectGUID", "groupNameAttr": "cn", "groupMemberAttr": "member"}, "fields": ["url", "useSsl", "startTls", "tlsVerify", "tlsMinVersion", "caCertPath", "authMethod", "bindDn", "bindPassword", "baseDn", "userBaseDn", "groupBaseDn", "userFilter", "groupFilter", "groupScope", "selectedGroupDns", "nestedGroups", "referralHandling", "kerberosRealm", "adManagedPolicies", "userIdAttr", "usernameAttr", "groupIdAttr", "emailAttr", "nameAttr", "groupNameAttr", "groupMemberAttr", "pageSize", "connectTimeout", "receiveTimeout"]},
+    "LDAP / LDAPS": {"protocol": "LDAP", "modes": ["on-premises", "local"], "syncMethod": "LDAP / LDAPS Directory Sync", "status": "Available", "defaults": {"directoryFlavor": "ldap", "userFilter": "(objectClass=inetOrgPerson)", "groupFilter": "(objectClass=groupOfNames)", "userIdAttr": "entryUUID", "usernameAttr": "uid", "groupIdAttr": "entryUUID", "groupNameAttr": "cn", "groupMemberAttr": "member"}, "fields": ["url", "useSsl", "startTls", "tlsVerify", "tlsMinVersion", "caCertPath", "authMethod", "bindDn", "bindPassword", "baseDn", "userBaseDn", "groupBaseDn", "userFilter", "groupFilter", "groupScope", "selectedGroupDns", "nestedGroups", "referralHandling", "userIdAttr", "usernameAttr", "groupIdAttr", "emailAttr", "nameAttr", "groupNameAttr", "groupMemberAttr", "pageSize", "connectTimeout", "receiveTimeout"]},
+    "Microsoft Entra ID": {"protocol": "OIDC", "modes": ["on-premises", "local"], "syncMethod": "Microsoft Graph API", "status": "Available", "fields": ["tenantId", "authorityUrl", "graphBaseUrl", "url", "clientId", "clientSecret", "scopes"]},
+    "Okta": {"protocol": "OIDC", "modes": ["on-premises", "local"], "syncMethod": "Okta Directory API", "status": "Available", "fields": ["domain", "authServerId", "url", "clientId", "clientSecret", "apiToken", "scopes"]},
+    "Google Workspace": {"protocol": "OIDC", "modes": ["on-premises", "local"], "syncMethod": "Google Admin SDK", "status": "Available", "fields": ["domain", "directoryApiUrl", "url", "clientId", "clientSecret", "apiToken", "adminEmail", "scopes"]},
+    "JumpCloud": {"protocol": "OIDC", "modes": ["on-premises", "local"], "syncMethod": "JumpCloud Directory API", "status": "Available", "fields": ["directoryApiUrl", "orgId", "url", "clientId", "clientSecret", "apiToken", "scopes"]},
+    "OneLogin": {"protocol": "OIDC", "modes": ["on-premises", "local"], "syncMethod": "OneLogin API v2", "status": "Available", "fields": ["region", "directoryApiUrl", "url", "clientId", "clientSecret", "scopes"]},
+    "Ping Identity": {"protocol": "OIDC", "modes": ["on-premises", "local"], "syncMethod": "PingOne Directory API", "status": "Available", "fields": ["environmentId", "region", "authorityUrl", "directoryApiUrl", "url", "clientId", "clientSecret", "scopes"]},
+    "Other OIDC": {"protocol": "OIDC", "modes": ["on-premises", "local"], "syncMethod": "Claims Mapping / REST API", "status": "Available", "fields": ["url", "clientId", "clientSecret", "apiToken", "scopes", "authorizationEndpoint", "tokenEndpoint", "userinfoEndpoint", "jwksUri", "userIdClaim", "emailClaim", "nameClaim", "groupsClaim", "directoryUsersUrl", "directoryGroupsUrl"]},
+    "SAML 2.0": {"protocol": "SAML", "modes": ["on-premises", "local"], "syncMethod": "Attribute Mapping / REST API", "status": "Available", "fields": ["entityId", "metadataUrl", "ssoUrl", "sloUrl", "acsUrl", "idpCert", "apiToken", "nameIdFormat", "signRequests", "wantAssertionsSigned", "userIdAttr", "emailAttr", "nameAttr", "groupsAttr", "directoryUsersUrl", "directoryGroupsUrl"]},
+    "CSV": {"protocol": "CSV", "modes": ["on-premises", "local"], "syncMethod": "Bulk CSV Import", "status": "Available", "fields": ["csvDelimiter", "defaultStatus"]},
+    "SCIM 2.0": {"protocol": "SCIM", "modes": ["on-premises", "local"], "syncMethod": "Automated Provisioning (/api/v1/scim/v2)", "status": "Available", "fields": ["apiToken", "scimBasePath"]},
+    "Kerberos": {"protocol": "KERBEROS", "modes": ["on-premises", "local"], "syncMethod": "SPNEGO auth + LDAP Directory Sync", "status": "Available", "fields": ["kerberosRealm", "kdcHost", "servicePrincipal", "keytabPath", "allowFallbackLdap"]},
 }
 
 
 class IdentityProviderWrite(BaseModel):
     name: str = Field(min_length=2, max_length=180)
     type: str = Field(min_length=2, max_length=80)
-    protocol: Literal["OIDC", "SAML", "LDAP"] = "OIDC"
+    protocol: Literal["OIDC", "SAML", "LDAP", "CSV", "SCIM", "KERBEROS"] = "OIDC"
     status: Literal["Active", "Draft", "Paused"] = "Active"
     isPrimary: bool = False
     description: str = ""
@@ -224,8 +232,26 @@ def test_provider(provider_id: str, central: Session = Depends(get_central_db), 
     if row.protocol == "LDAP" or row.type in LDAP_TYPES:
         bind_pwd = decrypt(row.encrypted_bind_password) if row.encrypted_bind_password else None
         result = LDAPConnector(config=cfg, bind_password=bind_pwd).test_connection()
+    elif row.protocol == "KERBEROS" or row.type == "Kerberos":
+        result = validate_kerberos_config(cfg)
+    elif row.protocol == "SCIM" or row.type == "SCIM 2.0":
+        result = {
+            "success": bool(row.encrypted_api_token),
+            "message": (
+                "SCIM 2.0 bearer token configured. Endpoint ready at /api/v1/scim/v2."
+                if row.encrypted_api_token
+                else "Configure a SCIM 2.0 Bearer Token (API Token) to activate automated provisioning."
+            ),
+        }
+    elif row.protocol == "CSV" or row.type == "CSV":
+        result = {"success": True, "message": "CSV bulk import source ready. Upload a file under Directory Sync & History -> Bulk CSV Import."}
     elif row.protocol == "SAML" or row.type in SAML_TYPES:
         result = test_saml_provider(cfg)
+        if not result.get("success") and cfg.get("directoryUsersUrl"):
+            api_token = decrypt(row.encrypted_api_token) if row.encrypted_api_token else None
+            conn = build_directory_connector(row.type, cfg, None, api_token)
+            if conn:
+                result = conn.test_connection()
     elif row.type == "Keycloak":
         secret = decrypt(row.encrypted_secret) if row.encrypted_secret else None
         if secret and cfg.get("adminClientId"):
@@ -238,7 +264,13 @@ def test_provider(provider_id: str, central: Session = Depends(get_central_db), 
         else:
             result = test_oidc_provider("Keycloak", cfg)
     else:
-        result = test_oidc_provider(row.type, cfg)
+        secret = decrypt(row.encrypted_secret) if row.encrypted_secret else None
+        api_token = decrypt(row.encrypted_api_token) if row.encrypted_api_token else None
+        conn = build_directory_connector(row.type, cfg, secret, api_token)
+        if conn and (secret or api_token or cfg.get("directoryUsersUrl")):
+            result = conn.test_connection()
+        else:
+            result = test_oidc_provider(row.type, cfg)
 
     row.last_tested_at = datetime.now(timezone.utc)
     row.last_test_status = "Success" if result.get("success") else "Failed"

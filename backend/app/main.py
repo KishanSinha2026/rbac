@@ -11,14 +11,13 @@ from app.api import (
     catalog,
     directory,
     discovery,
-    external_connections,
-    external_grants,
     governance,
     governance_flows,
     identity,
     operations,
     provisioning,
     rbac,
+    scim,
 )
 from app.core.config import get_settings
 
@@ -57,9 +56,8 @@ for router in (
     discovery.router,
     governance.router,
     operations.router,
-    external_connections.router,
-    external_grants.router,
     governance_flows.router,
+    scim.router,
 ):
     app.include_router(router, prefix="/api/v1")
 

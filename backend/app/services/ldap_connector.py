@@ -33,21 +33,39 @@ class LDAPConnector:
     def __init__(self, config: dict | None = None, bind_password: str | None = None):
         settings = get_settings()
         cfg = config or {}
+        flavor = str(cfg.get("directoryFlavor") or "").strip().lower()
+        is_generic_ldap = flavor == "ldap"
+        default_user_filter = "(objectClass=inetOrgPerson)" if is_generic_ldap else "(objectClass=user)"
+        default_group_filter = "(objectClass=groupOfNames)" if is_generic_ldap else "(objectClass=group)"
+        default_uid_attr = "entryUUID" if is_generic_ldap else settings.ldap_user_id_attr
+        default_username_attr = "uid" if is_generic_ldap else "sAMAccountName"
+        default_gid_attr = "entryUUID" if is_generic_ldap else settings.ldap_user_id_attr
+        self.directory_flavor = "ldap" if is_generic_ldap else "active_directory"
         self.url = str(cfg.get("url") or settings.ldap_url or "").strip()
         parsed = urlparse(self.url) if self.url else None
         self.use_ssl = _as_bool(cfg.get("useSsl", parsed.scheme == "ldaps" if parsed else settings.ldap_use_ssl))
         self.start_tls = _as_bool(cfg.get("startTls", settings.ldap_starttls))
         self.tls_verify = _as_bool(cfg.get("tlsVerify", settings.ldap_tls_verify))
+        self.tls_min_version = str(cfg.get("tlsMinVersion") or "TLSv1.2").strip()
         self.ca_cert_path = str(cfg.get("caCertPath") or settings.ldap_ca_cert_path or "").strip()
+        self.referral_handling = str(cfg.get("referralHandling") or "follow").strip().lower()
+        self.nested_groups = _as_bool(cfg.get("nestedGroups", True))
+        try:
+            self.connect_timeout = max(1, min(int(cfg.get("connectTimeout") or 8), 60))
+            self.receive_timeout = max(1, min(int(cfg.get("receiveTimeout") or 10), 120))
+        except (TypeError, ValueError):
+            self.connect_timeout, self.receive_timeout = 8, 10
         self.auth_method = str(cfg.get("authMethod") or "Simple").strip()
         self.bind_dn = str(cfg.get("bindDn") or settings.ldap_bind_dn or "").strip()
         self.bind_password = bind_password if bind_password is not None else settings.ldap_bind_password
         self.base_dn = str(cfg.get("baseDn") or settings.ldap_base_dn or "").strip()
         self.user_base_dn = str(cfg.get("userBaseDn") or settings.ldap_user_base_dn or self.base_dn).strip()
         self.group_base_dn = str(cfg.get("groupBaseDn") or settings.ldap_group_base_dn or self.base_dn).strip()
-        self.user_filter = str(cfg.get("userFilter") or settings.ldap_user_filter).strip()
-        self.group_filter = str(cfg.get("groupFilter") or settings.ldap_group_filter).strip()
-        self.user_id_attr = str(cfg.get("userIdAttr") or settings.ldap_user_id_attr).strip()
+        self.user_filter = str(cfg.get("userFilter") or (default_user_filter if is_generic_ldap else (settings.ldap_user_filter or default_user_filter))).strip()
+        self.group_filter = str(cfg.get("groupFilter") or (default_group_filter if is_generic_ldap else (settings.ldap_group_filter or default_group_filter))).strip()
+        self.user_id_attr = str(cfg.get("userIdAttr") or default_uid_attr).strip()
+        self.username_attr = str(cfg.get("usernameAttr") or default_username_attr).strip()
+        self.group_id_attr = str(cfg.get("groupIdAttr") or default_gid_attr).strip()
         self.email_attr = str(cfg.get("emailAttr") or settings.ldap_email_attr).strip()
         self.name_attr = str(cfg.get("nameAttr") or settings.ldap_name_attr).strip()
         self.group_name_attr = str(cfg.get("groupNameAttr") or settings.ldap_group_name_attr).strip()
@@ -96,8 +114,11 @@ class LDAPConnector:
         parsed = urlparse(self.url)
         port = parsed.port or (636 if self.use_ssl else 389)
         validate = ssl.CERT_REQUIRED if self.tls_verify else ssl.CERT_NONE
-        tls = ldap3.Tls(validate=validate, ca_certs_file=self.ca_cert_path or None) if (self.use_ssl or self.start_tls) else None
-        server = ldap3.Server(parsed.hostname, port=port, use_ssl=self.use_ssl, tls=tls, connect_timeout=8, get_info=ldap3.BASE)
+        tls_ver = ssl.PROTOCOL_TLSv1_2
+        if self.tls_min_version == "TLSv1.3" and hasattr(ssl, "PROTOCOL_TLS_CLIENT"):
+            tls_ver = ssl.PROTOCOL_TLS_CLIENT
+        tls = ldap3.Tls(validate=validate, version=tls_ver, ca_certs_file=self.ca_cert_path or None) if (self.use_ssl or self.start_tls) else None
+        server = ldap3.Server(parsed.hostname, port=port, use_ssl=self.use_ssl, tls=tls, connect_timeout=self.connect_timeout, get_info=ldap3.BASE)
         conn = ldap3.Connection(
             server,
             user=self.bind_dn if self.auth_method != "Anonymous" else None,
@@ -105,7 +126,8 @@ class LDAPConnector:
             authentication={"Simple": ldap3.SIMPLE, "NTLM": ldap3.NTLM, "Anonymous": ldap3.ANONYMOUS}[self.auth_method],
             auto_bind=False,
             raise_exceptions=False,
-            receive_timeout=10,
+            receive_timeout=self.receive_timeout,
+            auto_referrals=(self.referral_handling == "follow"),
         )
         if not conn.open():
             raise HTTPException(status_code=503, detail="Unable to connect to AD/LDAP server")
@@ -194,24 +216,25 @@ class LDAPConnector:
                 conn,
                 self.user_base_dn,
                 user_filter,
-                [self.user_id_attr, "uid", "sAMAccountName", self.email_attr, self.name_attr, "userAccountControl", "whenChanged", "modifyTimestamp"],
+                list(dict.fromkeys([self.user_id_attr, self.username_attr, "uid", "sAMAccountName", self.email_attr, self.name_attr, "userAccountControl", "whenChanged", "modifyTimestamp"])),
             )
             raw_groups = self._paged_search(
                 conn,
                 self.group_base_dn,
                 group_filter,
-                [self.user_id_attr, self.group_name_attr, "description", self.group_member_attr, "whenChanged", "modifyTimestamp"],
+                list(dict.fromkeys([self.group_id_attr, self.user_id_attr, self.group_name_attr, "description", self.group_member_attr, "whenChanged", "modifyTimestamp"])),
             )
 
             users_by_dn: dict[str, dict] = {}
             users: list[dict] = []
             for raw in raw_users:
                 dn = raw.get("_dn", "")
-                subject = _normalize_ldap_guid((raw.get(self.user_id_attr) or raw.get("uid") or raw.get("sAMAccountName") or [dn])[0])
+                subject = _normalize_ldap_guid((raw.get(self.user_id_attr) or raw.get(self.username_attr) or raw.get("uid") or raw.get("sAMAccountName") or [dn])[0])
                 if not subject:
                     continue
+                username = str((raw.get(self.username_attr) or raw.get("uid") or raw.get("sAMAccountName") or [subject])[0] or subject).strip()
                 email = str((raw.get(self.email_attr) or [""])[0] or "").strip() or None
-                name = str((raw.get(self.name_attr) or raw.get("sAMAccountName") or [email or subject])[0] or subject).strip()
+                name = str((raw.get(self.name_attr) or raw.get(self.username_attr) or [email or username or subject])[0] or subject).strip()
                 uac = raw.get("userAccountControl") or []
                 enabled = True
                 if uac:
@@ -219,7 +242,7 @@ class LDAPConnector:
                         enabled = (int(uac[0]) & 2) == 0
                     except (ValueError, TypeError):
                         enabled = True
-                user_obj = {"id": subject, "dn": dn, "email": email, "name": name, "enabled": enabled}
+                user_obj = {"id": subject, "username": username, "dn": dn, "email": email, "name": name, "enabled": enabled}
                 users.append(user_obj)
                 if dn:
                     users_by_dn[dn.lower()] = user_obj
@@ -230,7 +253,7 @@ class LDAPConnector:
                 dn = raw.get("_dn", "")
                 if self.group_scope == "selected" and str(dn).strip().lower() not in self.selected_group_dns:
                     continue
-                gid = _normalize_ldap_guid((raw.get(self.user_id_attr) or [dn])[0])
+                gid = _normalize_ldap_guid((raw.get(self.group_id_attr) or raw.get(self.user_id_attr) or [dn])[0])
                 gname = str((raw.get(self.group_name_attr) or [gid])[0] or gid).strip()
                 desc = str((raw.get("description") or ["Synced from AD/LDAP"])[0] or "Synced from AD/LDAP")
                 groups.append({"id": gid, "dn": dn, "name": gname, "description": desc})

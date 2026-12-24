@@ -14,7 +14,6 @@ import {
   GitBranch,
   KeyRound,
   Layers3,
-  Link2,
   ListChecks,
   LockKeyhole,
   Menu,
@@ -69,7 +68,6 @@ const groups: { label: string; items: NavItem[] }[] = [
       { label: 'API Discovery', path: '/api-discovery', icon: Database },
       { label: 'Authz Discovery', path: '/authz-discovery', icon: Compass },
       { label: 'Enforcement', path: '/enforcement', icon: Shield },
-      { label: 'External Grants', path: '/external-grants', icon: Link2 },
       { label: 'Governance', path: '/governance', icon: ShieldAlert },
       { label: 'Policy Simulator', path: '/simulator', icon: Workflow },
     ],
@@ -210,6 +208,7 @@ export function AppLayout() {
                   </div>
                   <button className="w-full rounded px-3 py-2 text-left text-xs hover:bg-slate-50 dark:hover:bg-slate-800" onClick={() => { navigate('/settings'); setProfileOpen(false) }}>Platform settings</button>
                   <button className="w-full rounded px-3 py-2 text-left text-xs hover:bg-slate-50 dark:hover:bg-slate-800" onClick={() => { toggleTheme(); setProfileOpen(false) }}>Toggle appearance</button>
+                  {auth.live && <button className="w-full rounded px-3 py-2 text-left text-xs hover:bg-slate-50 dark:hover:bg-slate-800" onClick={() => { setProfileOpen(false); auth.login(true) }}>Switch account (login)</button>}
                   {auth.live && <button className="w-full rounded px-3 py-2 text-left text-xs text-red-600 hover:bg-slate-50 dark:hover:bg-slate-800" onClick={() => auth.logout()}>Sign out</button>}
                 </div>
               )}

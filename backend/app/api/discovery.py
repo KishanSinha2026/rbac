@@ -10,7 +10,7 @@ from app.models.tenant import Action, AuditEvent, Resource, ResourceAction, Reso
 from app.services.apisix import normalize_path, reconcile_discovered_endpoints
 from app.services.cache import cache
 from app.services.endpoint_rules import is_authentication_endpoint
-from app.services.external_connections import validate_http_url
+from app.core.url_validation import validate_http_url
 from app.services.tenants import resolve_app_id, tenant_db
 
 

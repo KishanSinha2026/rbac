@@ -140,7 +140,7 @@ export interface IdentityProviderRecord {
   name: string
   alias: string
   type: string
-  protocol: 'OIDC'|'SAML'|'LDAP'
+  protocol: 'OIDC'|'SAML'|'LDAP'|'CSV'|'SCIM'|'KERBEROS'
   deploymentMode: string
   status: 'Active'|'Draft'|'Paused'
   isPrimary: boolean
@@ -288,71 +288,6 @@ export interface MetricsSummary {
   lastDirectorySync?: string|null
   lastDiscoverySync?: string|null
   cache: { available: boolean; hits: number; misses: number; hitRate: number; invalidations: number }
-}
-
-export type ExternalConnectionProvider = 'github'|'jira'|'confluence'|'aws'
-
-export interface ExternalConnectionRecord {
-  provider: ExternalConnectionProvider
-  configured: boolean
-  enabled: boolean
-  baseUrl: string
-  verifyTls: boolean
-  config: Record<string, string>
-  secrets: {
-    hasAccessToken?: boolean
-    hasWebhookSecret?: boolean
-    hasApiToken?: boolean
-    hasAccessKeyId?: boolean
-    accessKeyIdHint?: string
-    hasSecretAccessKey?: boolean
-    hasSessionToken?: boolean
-    hasExternalId?: boolean
-  }
-  lastTestedAt?: string|null
-  lastTestStatus?: 'Success'|'Failed'|null
-  lastTestMessage?: string|null
-  lastTestDetails?: Record<string, unknown>
-  updatedAt?: string|null
-}
-
-export interface ExternalConnectionTestResult {
-  success: boolean
-  message: string
-  testedAt: string
-  status: 'Success'|'Failed'
-  details: Record<string, unknown>
-  connection: ExternalConnectionRecord
-}
-
-export interface ConnectorScopeRecord {
-  id: string
-  connector: string
-  scopeKey: string
-  displayName: string
-  description: string
-  actionType: 'read'|'write'|'admin'|'delegate'
-  status: string
-}
-
-export interface ExternalGrantRecord {
-  id: string
-  tenantKey?: string|null
-  connector: string
-  principalType: 'user'|'group'|'role'|'service_account'
-  principalId: string
-  scopeKey: string
-  resourceBoundary: string
-  oauthScopes: string[]
-  effect: 'Allow'|'Deny'
-  maxTtlSeconds: number
-  expiresAt?: string|null
-  status: string
-  grantedBy: string
-  revokedAt?: string|null
-  revokedBy?: string|null
-  revokedReason?: string|null
-  createdAt?: string|null
 }
 
 export interface ServiceAccountRecord {

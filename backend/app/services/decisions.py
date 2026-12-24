@@ -3,6 +3,7 @@ import re
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.api.schemas import DecisionRequest, DecisionResponse
+from app.core.naming import to_snake_case
 from app.models.tenant import (
     Action,
     Group,
@@ -22,6 +23,7 @@ from app.models.tenant import (
     RoleScopeAssignment,
     Scope,
     ScopeInstance,
+    ScopeType,
     User,
     UserIdentity,
     UserGroup,
@@ -155,6 +157,62 @@ def _build_trusted_context(
             "time": server_time,
         },
     }
+
+
+def _scope_type_ancestors(session: Session, scope_ids: set[str]) -> set[str]:
+    """Expand scope IDs upward through inheriting ScopeType parent links (higher authority flows down)."""
+    if not scope_ids:
+        return set()
+    expanded: set[str] = set(scope_ids)
+    all_scopes = session.scalars(select(Scope)).all()
+    scopes_by_id = {s.id: s for s in all_scopes}
+    scopes_by_type: dict[str, list[Scope]] = {}
+    for s in all_scopes:
+        if s.scope_type_id:
+            scopes_by_type.setdefault(s.scope_type_id, []).append(s)
+    types_by_id = {st.id: st for st in session.scalars(select(ScopeType)).all()}
+
+    for sid in list(scope_ids):
+        scope = scopes_by_id.get(sid)
+        if not scope or not scope.inherit_permissions or not scope.scope_type_id:
+            continue
+        current_type = types_by_id.get(scope.scope_type_id)
+        visited: set[str] = {current_type.id} if current_type else set()
+        while current_type and current_type.parent_id and current_type.inherit_permissions:
+            if current_type.parent_id in visited:
+                break
+            visited.add(current_type.parent_id)
+            parent_type = types_by_id.get(current_type.parent_id)
+            if not parent_type:
+                break
+            for parent_scope in scopes_by_type.get(parent_type.id, []):
+                expanded.add(parent_scope.id)
+            current_type = parent_type
+    return expanded
+
+
+def _resolve_resource(session: Session, raw_name: str) -> Resource | None:
+    """Resolve resource canonically in snake_case, preferring exact match then singleton normalized match."""
+    canonical = to_snake_case(raw_name)
+    exact = session.scalar(select(Resource).where(Resource.name == canonical, Resource.status == "Active"))
+    if exact:
+        return exact
+    for row in session.scalars(select(Resource).where(Resource.status == "Active")).all():
+        if row.name == raw_name or to_snake_case(row.name) == canonical:
+            return row
+    return None
+
+
+def _resolve_action(session: Session, raw_name: str) -> Action | None:
+    """Resolve action canonically in snake_case, preferring exact match then singleton normalized match."""
+    canonical = to_snake_case(raw_name)
+    exact = session.scalar(select(Action).where(Action.name == canonical, Action.status == "Active"))
+    if exact:
+        return exact
+    for row in session.scalars(select(Action).where(Action.status == "Active")).all():
+        if row.name == raw_name or to_snake_case(row.name) == canonical:
+            return row
+    return None
 
 
 def _scope_instance_ancestors(session: Session, scope_value: str) -> tuple[set[str], ScopeInstance | None]:
@@ -341,8 +399,8 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
         )
         return (resp, None) if return_policy_id else resp
 
-    resource = session.scalar(select(Resource).where(Resource.name == request.resource, Resource.status == "Active"))
-    action = session.scalar(select(Action).where(Action.name == request.action, Action.status == "Active"))
+    resource = _resolve_resource(session, request.resource)
+    action = _resolve_action(session, request.action)
     if not resource or not action:
         resp = DecisionResponse(
             decision="DENY",
@@ -367,19 +425,20 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
     # Resolve scope hierarchy ancestors (with cycle protection)
     ancestor_instance_ids, scope_instance = _scope_instance_ancestors(session, request.scope)
 
-    # Check resource-level scope restrictions
+    # Check resource-level scope restrictions (higher authority ancestor scopes flow down to child scopes)
     restricted_scope_ids = set(
         session.scalars(select(ResourceScopeAction.scope_id).where(ResourceScopeAction.resource_action_id == link.id))
     )
     if restricted_scope_ids:
-        matched_scope = session.scalar(select(Scope.id).where(Scope.id.in_(restricted_scope_ids), Scope.name == request.scope))
-        matched_instance = session.scalar(
-            select(ScopeInstance.id).where(
-                ScopeInstance.scope_id.in_(restricted_scope_ids),
-                ScopeInstance.value == request.scope,
-            )
-        )
-        if not matched_scope and not matched_instance:
+        req_scope_ids: set[str] = set()
+        if scope_instance:
+            req_scope_ids.add(scope_instance.scope_id)
+        if request.scope:
+            direct_scope = session.scalar(select(Scope.id).where((Scope.name == request.scope) | (Scope.id == request.scope)))
+            if direct_scope:
+                req_scope_ids.add(direct_scope)
+        effective_scope_ids = _scope_type_ancestors(session, req_scope_ids)
+        if not (effective_scope_ids & restricted_scope_ids):
             resp = DecisionResponse(
                 decision="DENY",
                 reason="Resource action is unavailable in this scope",
@@ -481,8 +540,29 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
         )
         return (resp, top_deny.id) if return_policy_id else resp
 
-    # Check RBAC role/group permission grant
+    # Check RBAC role/group permission grant (write implies read on the same resource)
+    grant_link_ids = [link.id]
+    if to_snake_case(action.name) == "read":
+        write_action = _resolve_action(session, "write")
+        if write_action and write_action.id != action.id:
+            write_link = session.scalar(
+                select(ResourceAction).where(
+                    ResourceAction.resource_id == resource.id,
+                    ResourceAction.action_id == write_action.id,
+                )
+            )
+            if write_link:
+                grant_link_ids.append(write_link.id)
+
     permission_ids = set(
+        session.scalars(
+            select(Permission.id).where(
+                Permission.resource_action_id.in_(grant_link_ids),
+                Permission.status == "Active",
+            )
+        )
+    )
+    direct_perm_ids = set(
         session.scalars(select(Permission.id).where(Permission.resource_action_id == link.id, Permission.status == "Active"))
     )
     granted_roles = (
@@ -495,6 +575,19 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
         )
         if permission_ids else set()
     )
+    if granted_roles and len(grant_link_ids) > 1:
+        direct_roles = (
+            set(
+                session.scalars(
+                    select(RolePermission.role_id)
+                    .join(Role, Role.id == RolePermission.role_id)
+                    .where(RolePermission.permission_id.in_(direct_perm_ids), Role.status == "Active")
+                )
+            )
+            if direct_perm_ids else set()
+        )
+        if granted_roles - direct_roles:
+            trace.append("Write access implies read access on this resource")
 
     # Apply optional scope-wise role toggles (role_scopes): roles with no rows stay unrestricted.
     if granted_roles:
@@ -510,6 +603,8 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
                 direct_scope = session.scalar(select(Scope.id).where((Scope.name == request.scope) | (Scope.id == request.scope)))
                 if direct_scope:
                     req_scope_ids.add(direct_scope)
+            # Higher-authority ancestor scopes flow down to child scopes.
+            req_scope_ids = _scope_type_ancestors(session, req_scope_ids)
             filtered_roles: set[str] = set()
             for rid in granted_roles:
                 allowed = role_scope_map.get(rid)
