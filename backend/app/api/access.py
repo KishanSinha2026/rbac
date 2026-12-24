@@ -267,18 +267,7 @@ def apisix_forward_auth(request: Request, central: Session = Depends(get_central
 def simulate(body: DecisionRequest, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app_id = resolve_app_id(body.appId, central)
     with tenant_db(app_id, central) as db:
-        result = evaluate(db, body)
-        db.add(AuditEvent(
-            actor=actor.subject,
-            action="simulator:run",
-            target=f"{body.resource}:{body.action}",
-            result="Allowed" if result.decision == "ALLOW" else "Denied",
-            source="Policy Simulator",
-            category="Simulation",
-            metadata_json=redact_sensitive({"principal": body.principal, "scope": body.scope, "matchedPolicy": result.matchedPolicy}),
-        ))
-        db.commit()
-        return result
+        return evaluate(db, body)
 
 
 @router.post("/simulate/endpoint", response_model=DecisionResponse)
@@ -295,8 +284,6 @@ def simulate_endpoint(body: EndpointSimulationRequest, central: Session = Depend
         req = DecisionRequest(appId=app_id, principal=body.principal, resource=resource.name, action=action.name, scope=body.scope, context=body.context)
         result = evaluate(db, req)
         result.trace.insert(0, f"Resolved {body.method.upper()} {body.path} -> {resource.name}:{action.name}")
-        db.add(AuditEvent(actor=actor.subject, action="simulator:run", target=f"{body.method.upper()} {body.path}", result="Allowed" if result.decision == "ALLOW" else "Denied", source="Policy Simulator", category="Simulation"))
-        db.commit()
         return result
 
 

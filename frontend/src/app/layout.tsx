@@ -56,6 +56,7 @@ const groups: { label: string; items: NavItem[] }[] = [
       { label: 'Users', path: '/users', icon: Users },
       { label: 'Groups', path: '/groups', icon: UsersRound },
       { label: 'Roles', path: '/roles', icon: ShieldCheck },
+      { label: 'Role Settings', path: '/role-settings', icon: Settings2 },
       { label: 'Permissions', path: '/permissions', icon: KeyRound },
       { label: 'Resources & Actions', path: '/resources', icon: Layers3 },
       { label: 'Scopes & Hierarchy', path: '/scopes', icon: GitBranch },

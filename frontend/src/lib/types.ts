@@ -27,7 +27,7 @@ export interface PrimaryApplication {
     environment: 'Production'|'Staging'|'Development'
     backendBaseUrl: string
     backendFramework: string
-    integrationMethod: 'SDK'|'Middleware'|'Gateway'
+    integrationMethod: 'Middleware'|'Gateway'
     healthCheckEndpoint?: string
   }
   credentials?: ApplicationCredentials
@@ -52,7 +52,7 @@ export interface ApplicationAuthentication {
 
 export interface ApplicationAuthorization {
   configured: boolean
-  integrationMethod: 'Middleware'|'SDK'|'Gateway'
+  integrationMethod: 'Middleware'|'Gateway'
   rbacApiUrl: string
   trustedScopeSource: 'server-context'|'verified-token-claim'
   scopeClaim: string

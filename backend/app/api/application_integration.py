@@ -1,12 +1,16 @@
 """App-scoped SSO contract, authorization settings, integration kit and evidence."""
 import hashlib
+import io
 import json
+import zipfile
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -52,7 +56,7 @@ class AuthenticationWrite(BaseModel):
 
 
 class AuthorizationWrite(BaseModel):
-    integrationMethod: Literal["Middleware", "SDK", "Gateway"] = "Middleware"
+    integrationMethod: Literal["Middleware", "Gateway"] = "Middleware"
     rbacApiUrl: str = ""
     trustedScopeSource: Literal["server-context", "verified-token-claim"] = "server-context"
     scopeClaim: str = ""
@@ -376,38 +380,89 @@ def integration_kit(central: Session = Depends(get_central_db), actor: Principal
         f"      {key}: ${{{key}}}" for key in variables
     ) + "\n# Attach the connected app to a network where RBAC_API_URL resolves.\n"
     doc = (
-        f"# {app.name} integration\n\n"
-        f"Framework: {framework}; method: {(app.config or {}).get('integrationMethod', 'Middleware')}\n\n"
-        f"1. Federate AD with Keycloak or configure the selected IdP; map AD objectGUID and group membership into verified token claims.\n"
-        f"2. Register OIDC client {auth.get('clientId')} with redirect {auth.get('redirectUri')}, post-logout {auth.get('postLogoutUri')}, authorization-code flow and PKCE where applicable.\n"
-        f"3. Configure the audience {auth.get('jwtAudience')} and application_id claim {app.id}. The issuer and JWKS must match the token exactly.\n"
-        f"4. In the frontend, redirect to the provider authorization endpoint and exchange the callback code using PKCE. Do not collect AD passwords.\n"
-        f"5. In the backend, validate signature, issuer, audience, expiry and application_id before calling {rbac_url}/identity/provision and {rbac_url}/decisions.\n"
-        f"6. Resolve scope from {authorization.get('trustedScopeSource', 'server-context')}; never trust a browser-supplied scope header. Deny on timeout, 401, 403, 5xx or DENY.\n"
-        f"7. Deploy and test real allow, deny, cross-scope and revocation requests before activating Enforced mode.\n\n"
-        f"The health check proves reachability only; configuration is not proof that {frontend or 'the connected application'} has deployed SSO or authorization middleware.\n"
+        f"# {app.name} — Integration Guide (2 Options)\n\n"
+        f"Framework: {framework or 'Any'} | App ID: `{app.id}`\n\n"
+        f"---\n\n"
+        f"## Option 1 — With API Gateway (Zero Code Changes in External App)\n"
+        f"Use `apisix.gateway.example.yaml` to place Apache APISIX in front of your backend.\n"
+        f"- **Code changes in external app:** **None (0 lines)**.\n"
+        f"- **How it works:** Public routes (`/health`, `/auth/login`, `/auth/signup`) pass through; "
+        f"all other routes run fail-closed `forward-auth` against `{rbac_url}/gateway/apisix/authorize`.\n"
+        f"- **API import:** Sync routes from APISIX Admin API in the RBAC console.\n\n"
+        f"---\n\n"
+        f"## Option 2 — Without Gateway (Minimal Code Change + RBAC Schema in Your App DB)\n"
+        f"Works with **any backend language** (Python, Node.js, Java, Go, .NET, PHP):\n\n"
+        f"1. **Load the RBAC schema into your existing PostgreSQL DB:**\n"
+        f"   Run `rbac_schema.sql` against your application database. It creates 24 isolated tables inside\n"
+        f"   the `rbac.*` schema (never collides with your `public.*` tables) and seeds the 2 canonical actions:\n"
+        f"   `read` (`GET`) and `write` (`POST`, `PUT`, `PATCH`, `DELETE`).\n"
+        f"2. **Add minimal auth + RBAC middleware:**\n"
+        f"   Use `fastapi_rbac.py` (or Express middleware / equivalent in your language) to validate the\n"
+        f"   Bearer JWT (`issuer`, `audience`, `exp`, `sub`, `application_id`) and enforce role & permission checks\n"
+        f"   (`401` invalid token, `403` denied/unmapped, `503` lookup error — fail closed).\n"
+        f"3. **Configure env vars:**\n"
+        f"   Copy `nexyom.env.example` (set `DATABASE_URL`, `RBAC_DB_SCHEMA=rbac`, IdP URLs, `RBAC_APP_ID`, `RBAC_API_URL`).\n"
+        f"4. **Import APIs:**\n"
+        f"   Fetch `{str((app.config or {}).get('backendBaseUrl') or 'https://api.example.com').rstrip('/')}/openapi.json` via `POST {rbac_url}/endpoints/import-url`.\n\n"
+        f"---\n\n"
+        f"## Shared Identity & Security Checklist\n"
+        f"1. Federate AD with Keycloak or configure your OIDC IdP; map `sub`, `application_id={app.id}`, `aud={auth.get('jwtAudience')}`, and `groups`.\n"
+        f"2. Register OIDC client `{auth.get('clientId')}` with redirect `{auth.get('redirectUri')}`, post-logout `{auth.get('postLogoutUri')}`, authorization-code + PKCE.\n"
+        f"3. Keep `KEYCLOAK_ISSUER_URL` identical to the token's `iss` claim; `KEYCLOAK_JWKS_URL` must be reachable from your backend container.\n"
+        f"4. Fail closed: deny on timeout, `401`, `403`, `5xx`, or `DENY`. Resolve scope from `{authorization.get('trustedScopeSource', 'server-context')}` (never browser headers).\n"
+        f"5. Test real allow, deny, cross-scope, and revocation requests before activating `Enforced` mode.\n"
     )
+    backend_base = str((app.config or {}).get("backendBaseUrl") or "http://your-backend:8000").rstrip("/")
+    parsed_backend = urlsplit(backend_base)
+    upstream_node = parsed_backend.netloc or "your-backend:8000"
+    upstream_scheme = parsed_backend.scheme or "http"
+    apisix_yaml = (
+        "# Option 1: Zero-Code Edge Gateway (Apache APISIX standalone config)\n"
+        "# No code changes required inside your external application backend.\n"
+        "routes:\n"
+        "  - id: public-health-and-auth\n"
+        "    uris:\n"
+        "      - /api/health\n"
+        "      - /api/auth/login\n"
+        "      - /api/auth/signup\n"
+        "    upstream:\n"
+        f"      scheme: {upstream_scheme}\n"
+        "      nodes:\n"
+        f'        "{upstream_node}": 1\n\n'
+        "  - id: rbac-protected-api\n"
+        "    uri: /api/*\n"
+        "    plugins:\n"
+        "      forward-auth:\n"
+        f"        uri: {rbac_url}/gateway/apisix/authorize\n"
+        "        request_headers:\n"
+        "          - Authorization\n"
+        "          - X-Original-Method\n"
+        "          - X-Original-URI\n"
+        "        upstream_headers:\n"
+        "          - X-RBAC-Decision\n"
+        "          - X-RBAC-Principal\n"
+        "        client_headers:\n"
+        "          - Content-Type\n"
+        "        allow_degradation: false\n"
+        "        status_on_error: 503\n"
+        "    upstream:\n"
+        f"      scheme: {upstream_scheme}\n"
+        "      nodes:\n"
+        f'        "{upstream_node}": 1\n'
+        "#END\n"
+    )
+    schema_path = Path(__file__).resolve().parents[1] / "templates" / "rbac_schema.sql"
+    schema_sql = schema_path.read_text(encoding="utf-8") if schema_path.is_file() else "-- rbac_schema.sql template missing\n"
     files = {
-        "nexyom.env.example": env_file,
-        "docker-compose.override.example.yml": compose,
-        "INTEGRATION.md": doc,
-        "embedded_rbac_example.py": (
-            "# Zero-extra-port embedded mode: copy backend/nexyom_rbac_sdk into your FastAPI project.\n"
-            "import os\n"
-            "from fastapi import FastAPI\n"
-            "from nexyom_rbac_sdk import EmbeddedRBAC, RBACConfig\n\n"
-            "app = FastAPI()\n"
-            "rbac = EmbeddedRBAC(RBACConfig(\n"
-            "    database_url=os.environ['DATABASE_URL'],  # uses dedicated `rbac.*` schema inside your own DB\n"
-            "    schema=os.environ.get('RBAC_DB_SCHEMA', 'rbac'),\n"
-            f"    jwt_issuer={str(auth.get('jwtIssuer') or '')!r},\n"
-            f"    jwt_audience={str(auth.get('jwtAudience') or '')!r},\n"
-            f"    jwks_url={str(auth.get('jwksUrl') or '')!r},\n"
-            "    admin_role='rbac-admin',\n"
-            "))\n"
-            "# Mounts headless Admin API at /rbac/api/v1 (build your own UI) + fail-closed middleware (no :8000 needed!)\n"
-            "rbac.attach(app, include_admin_api=True, enable_middleware=True)\n"
+        "rbac_schema.sql": schema_sql,
+        "nexyom.env.example": env_file + (
+            "\n# --- Option 2 (RBAC schema inside your existing PostgreSQL DB) ---\n"
+            "# DATABASE_URL=postgresql+psycopg://user:pass@db-host:5432/your_app_db\n"
+            "# RBAC_DB_SCHEMA=rbac\n"
         ),
+        "docker-compose.override.example.yml": compose,
+        "apisix.gateway.example.yaml": apisix_yaml,
+        "INTEGRATION.md": doc,
     }
     supported = framework.lower() in {"fastapi", "express", "express.js", "node.js"}
     if framework.lower() == "fastapi":
@@ -488,3 +543,108 @@ def generate_integration_kit(central: Session = Depends(get_central_db), actor: 
     app = ensure_primary_application(central, actor.subject)
     _record(app, "kit", True, f"Generated {len(kit['files'])} integration files for {kit['framework']}", central, actor.subject)
     return kit
+
+
+_SKIP_DIRS = {"__pycache__", "node_modules", "dist", "build", ".git", ".venv", ".pytest_cache", "mocks"}
+_BACKEND_EXTS = {".py", ".ini", ".toml", ".sql", ".md", ".mako"}
+_UI_ROOT_FILES = {
+    "package.json", "package-lock.json", "index.html", "vite.config.ts",
+    "tsconfig.json", "tailwind.config.js", "postcss.config.js", "Dockerfile", "nginx.conf",
+}
+_UI_EXTS = {".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".svg", ".png", ".json"}
+
+
+def _add_tree_to_zip(zf: zipfile.ZipFile, base_dir: Path, arc_prefix: str, allowed_exts: set[str]) -> int:
+    count = 0
+    if not base_dir.is_dir():
+        return 0
+    for item in sorted(base_dir.rglob("*")):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(base_dir)
+        if any(part in _SKIP_DIRS for part in rel.parts):
+            continue
+        if item.name.startswith(".env") or item.suffix.lower() not in allowed_exts:
+            continue
+        zf.writestr(f"{arc_prefix}/{rel.as_posix()}", item.read_bytes())
+        count += 1
+    return count
+
+
+@router.get("/integration-kit/download")
+def download_integration_kit_zip(
+    mode: Literal["all", "gateway", "direct"] = "all",
+    ui: bool = False,
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(require_admin),
+):
+    """Bundle integration kit files + RBAC backend API (and optional Console UI) into a clean secret-free ZIP."""
+    kit = integration_kit(central, actor)
+    app = ensure_primary_application(central, actor.subject)
+    gateway_files = {"apisix.gateway.example.yaml", "nexyom.env.example", "INTEGRATION.md"}
+    direct_files = {k for k in kit["files"].keys() if k != "apisix.gateway.example.yaml"}
+    selected = (
+        {k: v for k, v in kit["files"].items() if k in gateway_files}
+        if mode == "gateway"
+        else {k: v for k, v in kit["files"].items() if k in direct_files}
+        if mode == "direct"
+        else kit["files"]
+    )
+
+    backend_root = Path(__file__).resolve().parents[2]  # /app in container, backend/ locally
+    ui_candidates = [backend_root / "ui_bundle", backend_root.parent / "frontend"]
+    ui_root = next((p for p in ui_candidates if p.is_dir()), None)
+
+    variant_label = f"{'with-ui' if ui else 'backend-only'}"
+    mode_label = "With Gateway (zero external app code changes)" if mode == "gateway" else "Without Gateway (rbac_schema.sql + minimal middleware)" if mode == "direct" else "Both Gateway and Direct Backend"
+    run_readme = (
+        f"# {app.name} — RBAC Package ({mode_label} · {'With UI' if ui else 'Backend API Only'})\n\n"
+        f"No secrets, `.env` files, or `node_modules` are included.\n\n"
+        f"## Included Contents\n"
+        f"- Integration config files: {', '.join(f'`{k}`' for k in selected.keys())}\n"
+        f"- `rbac-backend/` — full RBAC FastAPI backend + Alembic migrations (OpenAPI docs at `/docs`)\n"
+        + (f"- `rbac-ui/` — React Admin Console source (build with `npm ci && npm run build` or Docker)\n" if ui else "- Headless mode (no UI included — connect your own frontend to `/api/v1/*` and `/docs`).\n")
+        + "\n## Quick Start\n"
+        "1. Configure environment variables from `nexyom.env.example` (never commit secrets).\n"
+        + ("2. Place `apisix.gateway.example.yaml` in Apache APISIX in front of your external backend (0 app code changes).\n" if mode == "gateway" else "")
+        + ("2. Run `psql \"$DATABASE_URL\" -f rbac_schema.sql` against your app DB to create the isolated `rbac.*` schema, then attach the middleware.\n" if mode == "direct" else "")
+        + "3. Run the RBAC backend from `rbac-backend/` (see `/docs` for all API endpoints).\n"
+        + ("4. Build & serve `rbac-ui/` pointing `VITE_API_BASE_URL` at your RBAC backend `/api/v1`.\n" if ui else "")
+    )
+
+    buf = io.BytesIO()
+    file_count = 0
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in selected.items():
+            zf.writestr(name, content)
+            file_count += 1
+        zf.writestr("README_RUN.md", run_readme)
+        file_count += 1
+
+        # Include clean RBAC Backend API source (no .env, __pycache__, or secrets)
+        file_count += _add_tree_to_zip(zf, backend_root / "app", "rbac-backend/app", _BACKEND_EXTS)
+        file_count += _add_tree_to_zip(zf, backend_root / "alembic", "rbac-backend/alembic", _BACKEND_EXTS)
+        for root_file in ("alembic.ini", "pyproject.toml", "Dockerfile", "requirements.txt"):
+            fpath = backend_root / root_file
+            if fpath.is_file():
+                zf.writestr(f"rbac-backend/{root_file}", fpath.read_bytes())
+                file_count += 1
+
+        # Include clean RBAC Console UI source when requested (no node_modules, dist, or .env)
+        if ui and ui_root is not None:
+            file_count += _add_tree_to_zip(zf, ui_root / "src", "rbac-ui/src", _UI_EXTS)
+            file_count += _add_tree_to_zip(zf, ui_root / "public", "rbac-ui/public", _UI_EXTS)
+            for uf in sorted(_UI_ROOT_FILES):
+                fpath = ui_root / uf
+                if fpath.is_file():
+                    zf.writestr(f"rbac-ui/{uf}", fpath.read_bytes())
+                    file_count += 1
+
+    _record(app, "kit", True, f"Downloaded integration kit ZIP ({mode}, {variant_label}, {file_count} files) for {kit['framework']}", central, actor.subject)
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "-" for c in (app.name or "app").lower()).strip("-") or "app"
+    filename = f"nexyom-rbac-{safe_name}-{mode}-{variant_label}.zip"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

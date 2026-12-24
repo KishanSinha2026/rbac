@@ -35,6 +35,7 @@ from nexyom_rbac_sdk.models import (
     Role,
     RolePermission,
     RolePolicy,
+    RoleScope,
     RoleScopeAssignment,
     Scope,
     ScopeInstance,
@@ -217,7 +218,7 @@ class EmbeddedRBAC:
         return link.id
 
     def discover_from_fastapi(self, app: FastAPI) -> dict[str, int]:
-        """Inspect host FastAPI routes directly and auto-map GET=read, POST=write, PUT/PATCH=update, DELETE=delete."""
+        """Inspect host FastAPI routes directly and auto-map GET=read, POST/PUT/PATCH/DELETE=write."""
         admin_prefix = self.config.api_prefix.rstrip("/")
         discovered = created = mapped = 0
         with self.session() as db:
@@ -380,6 +381,21 @@ class EmbeddedRBAC:
                 .where(RolePermission.permission_id.in_(perm_ids), Role.status == "Active")
             ).all()
         ) if perm_ids else set()
+
+        if granted_roles:
+            rs_rows = db.scalars(select(RoleScope).where(RoleScope.role_id.in_(granted_roles))).all()
+            if rs_rows:
+                rs_map: dict[str, set[str]] = {}
+                for rs in rs_rows:
+                    rs_map.setdefault(rs.role_id, set()).add(rs.scope_id)
+                req_sids: set[str] = set()
+                if scope_inst:
+                    req_sids.add(scope_inst.scope_id)
+                if scope:
+                    ds = db.scalar(select(Scope.id).where((Scope.name == scope) | (Scope.id == scope)))
+                    if ds:
+                        req_sids.add(ds)
+                granted_roles = {rid for rid in granted_roles if not rs_map.get(rid) or (rs_map[rid] & req_sids)}
 
         has_grant = bool((direct_roles | global_group_roles) & granted_roles)
         if not has_grant and ancestors:

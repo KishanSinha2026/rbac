@@ -75,7 +75,7 @@ def test_embedded_sdk_autodiscovery_enforcement_and_revocation(monkeypatch, tmp_
     assert {e["method"] for e in eps.json()} == {"GET", "POST", "DELETE"}
     perms = client.get("/rbac/api/v1/permissions", headers={"Authorization": "Bearer admin-tok"}).json()
     perm_names = {p["name"] for p in perms}
-    assert {"orders:read", "orders:write", "orders:delete"}.issubset(perm_names)
+    assert {"orders:read", "orders:write"}.issubset(perm_names)
 
     # 4. Create Alice + Reader role with ONLY orders:read via headless Admin API
     alice = client.post("/rbac/api/v1/users", json={"subject": "alice", "name": "Alice"}, headers={"Authorization": "Bearer admin-tok"}).json()

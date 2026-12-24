@@ -18,6 +18,8 @@ from app.models.tenant import (
     ResourceScopeAction,
     Role,
     RolePermission,
+    RolePolicy,
+    RoleScope,
     RoleScopeAssignment,
     Scope,
     ScopeInstance,
@@ -107,6 +109,14 @@ class GroupMembershipWrite(BaseModel):
 class ResourceScopeToggleWrite(BaseModel):
     resourceActionId: str
     scopeIds: list[str]
+
+
+class RoleScopesWrite(BaseModel):
+    scopeIds: list[str]
+
+
+class ScopeRoleToggleWrite(BaseModel):
+    enabled: bool
 
 
 class ScopePolicyWrite(BaseModel):
@@ -740,3 +750,328 @@ def delete_scope_policy(scope_id: str, policy_id: str, central: Session = Depend
         cache.invalidate_app(app.id)
         db.commit()
     return {"deleted": True, "id": policy_id}
+
+
+@router.get("/roles/scope-toggles")
+def list_role_scope_toggles(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        scopes = db.scalars(select(Scope).order_by(Scope.name.asc())).all()
+        roles = db.scalars(select(Role).order_by(Role.name.asc())).all()
+        toggles = db.scalars(select(RoleScope)).all()
+        toggle_map: dict[str, list[str]] = {}
+        for row in toggles:
+            toggle_map.setdefault(row.role_id, []).append(row.scope_id)
+        perm_counts: dict[str, int] = {}
+        for rp in db.scalars(select(RolePermission)).all():
+            perm_counts[rp.role_id] = perm_counts.get(rp.role_id, 0) + 1
+        return {
+            "scopes": [
+                {"id": s.id, "name": s.name, "type": s.type, "isSystem": _is_system_locked(s)}
+                for s in scopes
+            ],
+            "roles": [
+                {
+                    "id": r.id,
+                    "name": r.name,
+                    "description": r.description,
+                    "type": r.type,
+                    "status": r.status,
+                    "isSystem": _is_system_locked(r),
+                    "permissionCount": perm_counts.get(r.id, 0),
+                    "enabledScopeIds": toggle_map.get(r.id, []),
+                }
+                for r in roles
+            ],
+        }
+
+
+@router.put("/roles/{role_id}/scopes")
+def save_role_scopes(role_id: str, body: RoleScopesWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        role = db.get(Role, role_id)
+        if not role:
+            raise HTTPException(status_code=404, detail="Role not found")
+        if _is_system_locked(role):
+            raise HTTPException(status_code=403, detail="System roles cannot be modified")
+        db.query(RoleScope).filter(RoleScope.role_id == role_id).delete()
+        clean_ids = list(dict.fromkeys(body.scopeIds))
+        for sid in clean_ids:
+            if not db.get(Scope, sid):
+                raise HTTPException(status_code=422, detail=f"Unknown scope: {sid}")
+            db.add(RoleScope(role_id=role_id, scope_id=sid))
+        db.add(AuditEvent(
+            actor=actor.subject,
+            action="role-scopes:update",
+            target=role.name,
+            result="Changed",
+            source="Admin API",
+            category="RBAC",
+            metadata_json={"roleId": role_id, "scopeIds": clean_ids},
+        ))
+        cache.invalidate_app(app.id)
+        db.commit()
+    return {"updated": True, "roleId": role_id, "enabledScopeIds": clean_ids}
+
+
+@router.post("/scopes/{scope_id}/roles/{role_id}/toggle")
+def toggle_scope_role(scope_id: str, role_id: str, body: ScopeRoleToggleWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        scope = db.get(Scope, scope_id)
+        role = db.get(Role, role_id)
+        if not scope or not role:
+            raise HTTPException(status_code=404, detail="Scope or role not found")
+        if _is_system_locked(scope):
+            raise HTTPException(status_code=403, detail="System-level scopes cannot be modified")
+        if _is_system_locked(role):
+            raise HTTPException(status_code=403, detail="System roles cannot be modified")
+        existing = db.scalar(select(RoleScope).where(RoleScope.role_id == role_id, RoleScope.scope_id == scope_id))
+        if body.enabled and not existing:
+            db.add(RoleScope(role_id=role_id, scope_id=scope_id))
+        elif not body.enabled and existing:
+            db.delete(existing)
+        db.add(AuditEvent(
+            actor=actor.subject,
+            action="scope-role:toggle",
+            target=f"{scope.name}:{role.name}",
+            result="Changed",
+            source="Admin API",
+            category="RBAC",
+            metadata_json={"scopeId": scope_id, "roleId": role_id, "enabled": body.enabled},
+        ))
+        cache.invalidate_app(app.id)
+        db.commit()
+        enabled_ids = list(db.scalars(select(RoleScope.scope_id).where(RoleScope.role_id == role_id)).all())
+    return {"roleId": role_id, "scopeId": scope_id, "enabled": body.enabled, "enabledScopeIds": enabled_ids}
+
+
+_ROLE_SETTINGS_CATALOG: list[dict] = [
+    # Leaf (#3+ lowest scope) — minimal least-privilege options (4)
+    {"key": "overview", "label": "Overview", "category": "General", "description": "Read-only summary for assigned scope.", "route": "/", "minTier": "leaf"},
+    {"key": "my_permissions", "label": "Role Permissions", "category": "Access", "description": "View assigned read/write permissions.", "route": "/permissions", "minTier": "leaf"},
+    {"key": "scoped_users", "label": "Scoped Users", "category": "Directory", "description": "View users assigned inside this scope.", "route": "/users", "minTier": "leaf"},
+    {"key": "scoped_audit", "label": "Scoped Audit Log", "category": "Audit", "description": "Inspect activity events within this scope.", "route": "/audit-logs", "minTier": "leaf"},
+    # Mid (#2 middle scope) — scoped management (+4 = 8)
+    {"key": "scoped_roles", "label": "Scoped Roles & Policies", "category": "Access", "description": "Manage roles and policies within this scope.", "route": "/policies", "minTier": "mid"},
+    {"key": "scoped_groups", "label": "Scoped Groups & Mappings", "category": "Directory", "description": "Manage group memberships and role mappings.", "route": "/groups", "minTier": "mid"},
+    {"key": "api_discovery", "label": "API Discovery", "category": "Enforcement", "description": "View and map API endpoints (read/write).", "route": "/api-discovery", "minTier": "mid"},
+    {"key": "external_grants", "label": "Delegated External Grants", "category": "Integrations", "description": "Manage delegated connector access grants.", "route": "/external-grants", "minTier": "mid"},
+    # Top (#1 root / global scope) — full platform control (+4 = 12)
+    {"key": "identity_idp", "label": "Identity & IdP Connections", "category": "Platform", "description": "Configure OIDC, SAML, AD/LDAP, and JIT rules.", "route": "/identity", "minTier": "top"},
+    {"key": "security_policies", "label": "Global Security Policies", "category": "Platform", "description": "Manage MFA, passwordless, and session rules.", "route": "/governance", "minTier": "top"},
+    {"key": "hierarchy_config", "label": "Scope Hierarchy & System Locks", "category": "Platform", "description": "Configure #1 -> #N hierarchy levels and locks.", "route": "/scopes", "minTier": "top"},
+    {"key": "platform_settings", "label": "Platform Settings & Connectors", "category": "Platform", "description": "Enforcement mode, connectors, webhooks, and keys.", "route": "/settings", "minTier": "top"},
+]
+_TIER_RANK = {"leaf": 1, "mid": 2, "top": 3}
+
+
+def _level_to_tier(level: int) -> str:
+    if level <= 1:
+        return "top"
+    if level == 2:
+        return "mid"
+    return "leaf"
+
+
+_DELEGATED_CAPABILITIES: list[dict] = [
+    {"key": "users:invite", "label": "Invite Users", "category": "Users", "description": "Allow inviting new users into this application or scope."},
+    {"key": "users:add", "label": "Add Users", "category": "Users", "description": "Allow adding/creating user records directly."},
+    {"key": "users:revoke", "label": "Revoke / Restore Users", "category": "Users", "description": "Allow emergency revocation and restoration of user access."},
+    {"key": "groups:manage", "label": "Manage Groups", "category": "Groups", "description": "Allow creating and updating groups."},
+    {"key": "members:manage", "label": "Manage Group Members", "category": "Groups", "description": "Allow adding or removing users in groups."},
+    {"key": "roles:create", "label": "Create Roles", "category": "Roles", "description": "Allow creating standard assignable roles."},
+    {"key": "roles:custom_create", "label": "Create Custom Roles", "category": "Roles", "description": "Allow creating and editing custom roles (System roles stay locked)."},
+    {"key": "roles:assign", "label": "Assign Roles", "category": "Roles", "description": "Allow assigning or revoking roles on users and groups."},
+    {"key": "policies:manage", "label": "Manage Policies", "category": "Policies", "description": "Allow creating and attaching access policies (System policies stay locked)."},
+]
+_DELEGATED_KEY_SET = {c["key"]: c for c in _DELEGATED_CAPABILITIES}
+
+
+class DelegatedPolicyToggleWrite(BaseModel):
+    capability: str = Field(min_length=3, max_length=80)
+    enabled: bool
+
+
+def _policy_name_for_capability(capability: str) -> str:
+    return f"Delegated: {capability}"
+
+
+@router.get("/roles/settings-matrix")
+def role_settings_matrix(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    """Return scope-tiered settings capabilities for every role (generic across any application)."""
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        scope_types = db.scalars(select(ScopeType)).all()
+        depths = _compute_depth_map(scope_types)
+        st_by_name = {st.name.strip().lower(): st for st in scope_types}
+
+        scopes = db.scalars(select(Scope).order_by(Scope.name.asc())).all()
+        scope_info = []
+        scope_level_map: dict[str, int] = {}
+        for s in scopes:
+            level = 1
+            if s.scope_type_id and s.scope_type_id in depths:
+                level = depths[s.scope_type_id]
+            elif s.name.strip().lower() in st_by_name:
+                level = depths[st_by_name[s.name.strip().lower()].id]
+            elif len(scope_types) > 1:
+                level = 2
+            scope_level_map[s.id] = level
+            scope_info.append({
+                "id": s.id,
+                "name": s.name,
+                "type": s.type,
+                "isSystem": _is_system_locked(s),
+                "level": level,
+                "tier": _level_to_tier(level),
+            })
+        scope_info.sort(key=lambda x: (x["level"], x["name"].lower()))
+
+        toggles = db.scalars(select(RoleScope)).all()
+        role_scope_ids: dict[str, list[str]] = {}
+        for row in toggles:
+            role_scope_ids.setdefault(row.role_id, []).append(row.scope_id)
+
+        perms_by_id = {p.id: p.name for p in db.scalars(select(Permission)).all()}
+        role_perms_map: dict[str, list[str]] = {}
+        for rp in db.scalars(select(RolePermission)).all():
+            pname = perms_by_id.get(rp.permission_id)
+            if pname:
+                role_perms_map.setdefault(rp.role_id, []).append(pname)
+
+        # Map delegated governance policies attached via role_policies (M2M)
+        all_policies = {p.id: p for p in db.scalars(select(Policy)).all()}
+        delegated_by_role: dict[str, list[str]] = {}
+        for rpol in db.scalars(select(RolePolicy)).all():
+            pol = all_policies.get(rpol.policy_id)
+            if pol and pol.status == "Active" and pol.name.startswith("Delegated: "):
+                cap = pol.name.replace("Delegated: ", "", 1).strip()
+                if cap in _DELEGATED_KEY_SET:
+                    delegated_by_role.setdefault(rpol.role_id, []).append(cap)
+
+        roles = db.scalars(select(Role).order_by(Role.name.asc())).all()
+        role_rows = []
+        for r in roles:
+            enabled_ids = role_scope_ids.get(r.id, [])
+            is_sys = _is_system_locked(r)
+            if is_sys or not enabled_ids:
+                eff_level = 1
+                is_global = True
+            else:
+                eff_level = min(scope_level_map.get(sid, 1) for sid in enabled_ids)
+                is_global = False
+            tier = _level_to_tier(eff_level)
+            role_rank = _TIER_RANK[tier]
+            available_keys = [opt["key"] for opt in _ROLE_SETTINGS_CATALOG if _TIER_RANK[opt["minTier"]] <= role_rank]
+            perms = sorted(set(role_perms_map.get(r.id, [])))
+            read_count = sum(1 for p in perms if p.endswith(":read"))
+            write_count = sum(1 for p in perms if p.endswith(":write"))
+            role_rows.append({
+                "id": r.id,
+                "name": r.name,
+                "description": r.description,
+                "type": r.type,
+                "status": r.status,
+                "isSystem": is_sys,
+                "isGlobal": is_global,
+                "effectiveLevel": eff_level,
+                "tier": tier,
+                "enabledScopeIds": enabled_ids,
+                "availableOptionKeys": available_keys,
+                "availableCount": len(available_keys),
+                "totalOptions": len(_ROLE_SETTINGS_CATALOG),
+                "permissions": perms,
+                "readCount": read_count,
+                "writeCount": write_count,
+                "delegatedCapabilities": sorted(set(delegated_by_role.get(r.id, []))),
+            })
+        role_rows.sort(key=lambda x: (x["effectiveLevel"], 0 if x["isSystem"] else 1, x["name"].lower()))
+
+        return {
+            "catalog": _ROLE_SETTINGS_CATALOG,
+            "delegatedCatalog": _DELEGATED_CAPABILITIES,
+            "scopes": scope_info,
+            "roles": role_rows,
+        }
+
+
+@router.get("/roles/{role_id}/delegated-policies")
+def list_role_delegated_policies(role_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        role = db.get(Role, role_id)
+        if not role:
+            raise HTTPException(status_code=404, detail="Role not found")
+        linked_ids = set(db.scalars(select(RolePolicy.policy_id).where(RolePolicy.role_id == role_id)).all())
+        enabled_caps: set[str] = set()
+        for pid in linked_ids:
+            pol = db.get(Policy, pid)
+            if pol and pol.status == "Active" and pol.name.startswith("Delegated: "):
+                cap = pol.name.replace("Delegated: ", "", 1).strip()
+                if cap in _DELEGATED_KEY_SET:
+                    enabled_caps.add(cap)
+        return {
+            "roleId": role.id,
+            "roleName": role.name,
+            "isSystem": _is_system_locked(role),
+            "capabilities": [
+                {**c, "enabled": c["key"] in enabled_caps}
+                for c in _DELEGATED_CAPABILITIES
+            ],
+        }
+
+
+@router.post("/roles/{role_id}/delegated-policies")
+def toggle_role_delegated_policy(
+    role_id: str,
+    body: DelegatedPolicyToggleWrite,
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(require_admin),
+):
+    """Map/unmap delegated admin policies (invite/add users, manage groups/members, create/assign custom roles) to any derived role."""
+    cap = _DELEGATED_KEY_SET.get(body.capability)
+    if not cap:
+        raise HTTPException(status_code=422, detail=f"Unknown delegated capability: {body.capability}")
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        role = db.get(Role, role_id)
+        if not role:
+            raise HTTPException(status_code=404, detail="Role not found")
+        if _is_system_locked(role):
+            raise HTTPException(status_code=403, detail="System roles cannot be modified")
+        pol_name = _policy_name_for_capability(body.capability)
+        policy = db.scalar(select(Policy).where(Policy.name == pol_name))
+        if not policy:
+            policy = Policy(
+                name=pol_name,
+                description=cap["description"],
+                type="Delegated",
+                effect="Allow",
+                priority=50,
+                unconditional=True,
+                allow_without_role=False,
+                status="Active",
+                oauth_scopes=[body.capability],
+            )
+            db.add(policy)
+            db.flush()
+        link = db.scalar(select(RolePolicy).where(RolePolicy.role_id == role_id, RolePolicy.policy_id == policy.id))
+        if body.enabled and not link:
+            db.add(RolePolicy(role_id=role_id, policy_id=policy.id, attached_by=actor.subject))
+        elif not body.enabled and link:
+            db.delete(link)
+        db.add(AuditEvent(
+            actor=actor.subject,
+            action="delegated-policy:toggle",
+            target=f"{role.name}:{body.capability}",
+            result="Changed",
+            source="Admin API",
+            category="RBAC",
+            policy_id=policy.id,
+            metadata_json={"roleId": role_id, "capability": body.capability, "enabled": body.enabled},
+        ))
+        cache.invalidate_app(app.id)
+        db.commit()
+        return {"roleId": role_id, "capability": body.capability, "enabled": body.enabled, "policyId": policy.id}

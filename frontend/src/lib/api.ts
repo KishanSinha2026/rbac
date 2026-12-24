@@ -72,6 +72,22 @@ export const api = {
   saveApplicationAuthorization: (payload: Record<string, unknown>) => request<ApplicationAuthorization>('/application/authorization', { method: 'PUT', body: json(payload) }),
   getIntegrationKit: () => request<IntegrationKit>('/application/integration-kit'),
   generateIntegrationKit: () => request<IntegrationKit>('/application/integration-kit/generate', { method: 'POST' }),
+  downloadIntegrationKitZip: async (mode: 'all'|'gateway'|'direct' = 'all', includeUi = false) => {
+    const response = await fetch(`${base}/application/integration-kit/download?mode=${encodeURIComponent(mode)}&ui=${includeUi ? 'true' : 'false'}`, {
+      headers: auth.token ? { Authorization: `Bearer ${auth.token}` } : {},
+    })
+    if (response.status === 401 && auth.live) {
+      sessionStorage.removeItem('nexyom-access-token')
+      location.reload()
+      throw new Error('Session expired')
+    }
+    if (!response.ok) {
+      throw new Error(`Download failed (HTTP ${response.status})`)
+    }
+    const disposition = response.headers.get('content-disposition') || ''
+    const match = disposition.match(/filename="?([^";]+)"?/i)
+    return { blob: await response.blob(), filename: match?.[1] || `nexyom-rbac-${mode}-${includeUi ? 'with-ui' : 'backend-only'}.zip` }
+  },
   getIntegrationValidation: () => request<IntegrationValidation>('/application/validation'),
   runIntegrationValidation: (id: string) => request<{ status: string; reason: string }>('/application/validation/run/' + encodeURIComponent(id), { method: 'POST' }),
   probeApplicationRuntime: (payload: { checkId: 'authorized'|'unauthorized'|'cross_scope'|'revocation'; bearerToken: string; path: string; deniedPath?: string }) => request<{ status: string; reason: string }>('/application/validation/runtime', { method: 'POST', body: json(payload) }),
@@ -141,6 +157,22 @@ export const api = {
   restoreUserAccess: (userId: string) => request<{ restored: boolean; status: string }>(`/users/${encodeURIComponent(userId)}/restore-access`, { method: 'POST' }),
   resourceScopeActions: () => request<{ scopes: { id: string; name: string; inheritPermissions: boolean }[]; resourceActions: { resourceActionId: string; resourceId: string; resource: string; actionId: string; action: string; allowedScopeIds: string[] }[] }>('/resource-scope-actions'),
   saveResourceScopeActions: (resourceActionId: string, scopeIds: string[]) => request<{ updated: boolean }>('/resource-scope-actions', { method: 'PUT', body: json({ resourceActionId, scopeIds }) }),
+  roleScopeToggles: () => request<{ scopes: { id: string; name: string; type: string; isSystem: boolean }[]; roles: { id: string; name: string; description: string; type: string; status: string; isSystem: boolean; permissionCount: number; enabledScopeIds: string[] }[] }>('/roles/scope-toggles'),
+  saveRoleScopes: (roleId: string, scopeIds: string[]) => request<{ updated: boolean; roleId: string; enabledScopeIds: string[] }>(`/roles/${encodeURIComponent(roleId)}/scopes`, { method: 'PUT', body: json({ scopeIds }) }),
+  toggleScopeRole: (scopeId: string, roleId: string, enabled: boolean) => request<{ roleId: string; scopeId: string; enabled: boolean; enabledScopeIds: string[] }>(`/scopes/${encodeURIComponent(scopeId)}/roles/${encodeURIComponent(roleId)}/toggle`, { method: 'POST', body: json({ enabled }) }),
+  roleSettingsMatrix: () => request<{
+    catalog: { key: string; label: string; category: string; description: string; route: string; minTier: 'top'|'mid'|'leaf' }[]
+    delegatedCatalog: { key: string; label: string; category: string; description: string }[]
+    scopes: { id: string; name: string; type: string; isSystem: boolean; level: number; tier: 'top'|'mid'|'leaf' }[]
+    roles: {
+      id: string; name: string; description: string; type: string; status: string; isSystem: boolean; isGlobal: boolean
+      effectiveLevel: number; tier: 'top'|'mid'|'leaf'; enabledScopeIds: string[]
+      availableOptionKeys: string[]; availableCount: number; totalOptions: number
+      permissions: string[]; readCount: number; writeCount: number; delegatedCapabilities: string[]
+    }[]
+  }>('/roles/settings-matrix'),
+  toggleDelegatedPolicy: (roleId: string, capability: string, enabled: boolean) =>
+    request<{ roleId: string; capability: string; enabled: boolean; policyId: string }>(`/roles/${encodeURIComponent(roleId)}/delegated-policies`, { method: 'POST', body: json({ capability, enabled }) }),
   listAssignments: () => request<{ userAssignments: Array<Record<string, string | boolean | null>>; groupAssignments: Array<Record<string, string | boolean | null>> }>('/assignments'),
   assignUserRole: (payload: { userId: string; roleId: string; scopeInstanceId?: string | null }) => request<{ id: string; assigned: boolean }>('/assignments/users', { method: 'POST', body: json(payload) }),
   assignGroupRole: (payload: { groupId: string; roleId: string; scopeInstanceId?: string | null }) => request<{ id: string; mapped: boolean }>('/assignments/groups', { method: 'POST', body: json(payload) }),

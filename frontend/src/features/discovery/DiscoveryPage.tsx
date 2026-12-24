@@ -10,28 +10,24 @@ type Modal = 'import'|'manual'|'map'|'bulk'|'bulkJson'|'directGuide'|null
 type Tab = 'endpoints'|'apisix'|'history'
 type ImportSourceMode = 'url'|'json'
 
-const EMBEDDED_SDK_SNIPPET = `from fastapi import FastAPI
-from nexyom_rbac_sdk import EmbeddedRBAC, RBACConfig
+const DB_SCHEMA_SNIPPET = `# 1. Load RBAC tables directly into your existing PostgreSQL DB (zero collisions):
+psql "$DATABASE_URL" -f rbac_schema.sql
 
-app = FastAPI()
+# Creates isolated rbac.* schema with 24 tables:
+#   rbac.users, rbac.groups, rbac.roles, rbac.permissions, rbac.role_permissions,
+#   rbac.role_scopes, rbac.scope_types, rbac.scopes, rbac.scope_instances,
+#   rbac.policies, rbac.resource_endpoints, rbac.audit_events, ...
+# Seeds canonical actions: read (GET) and write (POST, PUT, PATCH, DELETE)`
 
-# Your existing application routes stay unchanged
-@app.get("/api/items")
-def list_items():
-    return []
-
-rbac = EmbeddedRBAC(RBACConfig.from_env())
-# Creates isolated rbac.* schema in your app DB, auto-discovers routes
-# (GET=read, POST=write, PUT/PATCH=update, DELETE=delete), enforces JWT/RBAC,
-# and mounts headless Admin API at /rbac/api/v1/*
-rbac.attach(app, include_admin_api=True, enable_middleware=True)`
-
-const MIDDLEWARE_PUSH_SNIPPET = `# In your external backend (no API gateway):
-# 1. Expose /openapi.json (or call POST /api/v1/discovery/bulk-import)
-# 2. Enforce each request via RBAC Control Plane:
-#    POST {RBAC_API_URL}/decisions/check-endpoint
-#    Body: { "principal": jwt.sub, "method": req.method, "path": req.path, "scope": scope }
-# 3. Fail closed: 401 (invalid token), 403 (denied/unmapped), 503 (RBAC/DB error)`
+const MIDDLEWARE_PUSH_SNIPPET = `# 2. Minimal auth + RBAC middleware in your backend (no gateway needed):
+# - Validate Bearer JWT (issuer, audience, exp, sub, application_id)
+# - Check role & permission (read = GET, write = POST / PUT / PATCH / DELETE)
+# - Enforce fail-closed responses:
+#     401 = invalid/missing token
+#     403 = denied or unmapped endpoint
+#     503 = RBAC / DB lookup error
+# Download the complete bundle (rbac_schema.sql + middleware + env template)
+# from Application Configuration -> Integration Kit -> Download ZIP.`
 
 export function DiscoveryPage() {
   const { showToast } = useUI()
@@ -140,7 +136,7 @@ export function DiscoveryPage() {
   const bulkActions = resources.data?.find(item => item.name === bulkResource)?.tags || []
   const mappingActions = resources.data?.find(item => item.name === resource)?.tags || []
   const suggestActionForMethod = (verb: string, available: string[]) => {
-    const map: Record<string, string[]> = { GET: ['read', 'view', 'list'], POST: ['write', 'create'], PUT: ['update', 'edit', 'write'], PATCH: ['update', 'edit', 'write'], DELETE: ['delete', 'remove'] }
+    const map: Record<string, string[]> = { GET: ['read'], POST: ['write'], PUT: ['write'], PATCH: ['write'], DELETE: ['write'] }
     return (map[verb.toUpperCase()] || []).find(candidate => available.includes(candidate)) || available[0] || ''
   }
   const handleBulkResourceChange = (nextResource: string) => {
@@ -197,7 +193,7 @@ export function DiscoveryPage() {
                 <div className="flex items-center gap-2 text-sm font-bold"><Code2 size={16} className="text-blue-600" />Option 2: Without Gateway</div>
                 <Badge tone="info">Backend setup required</Badge>
               </div>
-              <p className="mb-3 text-xs muted">Import directly from your external application backend via OpenAPI URL/JSON, or embed <span className="font-mono">nexyom_rbac_sdk</span> for in-app auto-discovery and enforcement.</p>
+              <p className="mb-3 text-xs muted">Import directly from your external application backend via OpenAPI URL/JSON, then apply <span className="font-mono">rbac_schema.sql</span> into your app DB and attach minimal auth/RBAC middleware.</p>
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="primary" onClick={() => { setImportMode('url'); setOpen('import') }}><Globe size={13} />Import from Backend URL</Button>
                 <Button size="sm" onClick={() => { setImportMode('json'); setOpen('import') }}><UploadCloud size={13} />Paste OpenAPI JSON</Button>
@@ -320,7 +316,7 @@ export function DiscoveryPage() {
         </form>
       </Dialog>
 
-      <Dialog open={open === 'import'} onOpenChange={() => setOpen(null)} title="Import without Gateway (Direct Backend)" description="Fetch OpenAPI directly from your external backend URL or paste an OpenAPI/Swagger JSON contract. HTTP verbs auto-map (GET=read, POST=write, PUT/PATCH=update, DELETE=delete).">
+      <Dialog open={open === 'import'} onOpenChange={() => setOpen(null)} title="Import without Gateway (Direct Backend)" description="Fetch OpenAPI directly from your external backend URL or paste an OpenAPI/Swagger JSON contract. HTTP verbs auto-map (GET=read, POST/PUT/PATCH/DELETE=write).">
         <div className="space-y-4">
           <div className="flex gap-2">
             <Button size="sm" variant={importMode === 'url' ? 'primary' : 'secondary'} onClick={() => setImportMode('url')}><Globe size={13} />Fetch from Backend URL</Button>
@@ -346,20 +342,20 @@ export function DiscoveryPage() {
         </div>
       </Dialog>
 
-      <Dialog open={open === 'directGuide'} onOpenChange={() => setOpen(null)} title="Direct Backend Integration (Without Gateway)" description="Small changes needed inside your external application backend when not using an API gateway." wide>
+      <Dialog open={open === 'directGuide'} onOpenChange={() => setOpen(null)} title="Direct Backend Integration (Without Gateway)" description="Minimal setup to integrate the RBAC schema directly inside your external application DB with auth, roles, and permissions." wide>
         <div className="space-y-5 text-xs">
           <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-3 dark:border-blue-500/20 dark:bg-blue-500/10">
-            <p className="font-semibold text-blue-900 dark:text-blue-200">Option A: Embedded SDK (Recommended — no separate RBAC server needed)</p>
-            <p className="mt-1 muted">Add these lines in your external FastAPI backend. It creates an isolated <span className="font-mono">rbac.*</span> schema in your app database, auto-discovers routes on startup, enforces fail-closed RBAC, and exposes <span className="font-mono">/rbac/api/v1/*</span> for custom UIs.</p>
+            <p className="font-semibold text-blue-900 dark:text-blue-200">Step 1: Load RBAC Schema into Your Existing App Database</p>
+            <p className="mt-1 muted">Works with any backend language on PostgreSQL. Creates an isolated <span className="font-mono">rbac.*</span> schema so tables never collide with your application tables.</p>
             <div className="relative mt-2">
-              <pre className="overflow-x-auto rounded-md bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100">{EMBEDDED_SDK_SNIPPET}</pre>
-              <Button size="sm" className="absolute right-2 top-2" onClick={() => copySnippet(EMBEDDED_SDK_SNIPPET, 'Embedded SDK snippet')}><Copy size={12} />Copy</Button>
+              <pre className="overflow-x-auto rounded-md bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100">{DB_SCHEMA_SNIPPET}</pre>
+              <Button size="sm" className="absolute right-2 top-2" onClick={() => copySnippet(DB_SCHEMA_SNIPPET, 'DB schema snippet')}><Copy size={12} />Copy</Button>
             </div>
           </div>
 
           <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
-            <p className="font-semibold">Option B: External Control Plane Middleware (Any language / framework)</p>
-            <p className="mt-1 muted">Keep using this central RBAC console by importing endpoints from your backend <span className="font-mono">/openapi.json</span> (or <span className="font-mono">/discovery/bulk-import</span>) and calling the decision API from middleware.</p>
+            <p className="font-semibold">Step 2: Add Minimal Auth + Role &amp; Permission Middleware</p>
+            <p className="mt-1 muted">Validate the Bearer JWT, enforce <span className="font-mono">read</span> / <span className="font-mono">write</span> permissions, and fail closed (<span className="font-mono">401/403/503</span>).</p>
             <div className="relative mt-2">
               <pre className="overflow-x-auto rounded-md bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100">{MIDDLEWARE_PUSH_SNIPPET}</pre>
               <Button size="sm" className="absolute right-2 top-2" onClick={() => copySnippet(MIDDLEWARE_PUSH_SNIPPET, 'Middleware snippet')}><Copy size={12} />Copy</Button>

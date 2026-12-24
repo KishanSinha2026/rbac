@@ -33,7 +33,7 @@ class ApplicationIntegrationConfig(BaseModel):
     environment: Literal["Production", "Staging", "Development"]
     backendBaseUrl: str = Field(min_length=1)
     backendFramework: str = Field(min_length=2, max_length=80)
-    integrationMethod: Literal["SDK", "Middleware", "Gateway"]
+    integrationMethod: Literal["Middleware", "Gateway"]
     healthCheckEndpoint: str = ""
 
     @field_validator("url", "backendBaseUrl")

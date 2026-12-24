@@ -15,14 +15,14 @@ VALID_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 METHOD_ACTION_MAP = {
     "GET": "read",
     "POST": "write",
-    "PUT": "update",
-    "PATCH": "update",
-    "DELETE": "delete",
+    "PUT": "write",
+    "PATCH": "write",
+    "DELETE": "write",
 }
 
 
 def http_method_to_action(method: str) -> str:
-    """Map HTTP verbs to canonical RBAC actions (GET=read, POST=write, PUT/PATCH=update, DELETE=delete)."""
+    """Map HTTP verbs to canonical 2-action RBAC model (GET=read, POST/PUT/PATCH/DELETE=write)."""
     return METHOD_ACTION_MAP.get(str(method or "").upper(), "read")
 
 
@@ -210,7 +210,7 @@ def reconcile_discovered_endpoints(
     mark_missing_deprecated: bool = True,
     auto_map: bool = True,
 ) -> dict:
-    """Normalize, deduplicate, insert/update endpoints, auto-map HTTP verbs (GET=read, POST=write, PUT/PATCH=update, DELETE=delete), reconcile removed routes, and record sync history."""
+    """Normalize, deduplicate, insert/update endpoints, auto-map HTTP verbs (GET=read, POST/PUT/PATCH/DELETE=write), reconcile removed routes, and record sync history."""
     started = time.monotonic()
     now = datetime.now(timezone.utc)
     created = updated = unchanged = deprecated = mapped = 0

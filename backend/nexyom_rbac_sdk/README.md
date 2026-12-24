@@ -3,7 +3,7 @@
 Run full RBAC directly **inside any FastAPI + PostgreSQL application** — **no separate `:8000` RBAC server and no Redis required**.
 
 - **Dedicated PostgreSQL schema (`rbac.*`)** inside your app's existing `DATABASE_URL` (never collides with your `public.*` tables).
-- **Auto-discovers FastAPI routes** on startup (`GET=read`, `POST=write`, `PUT/PATCH=update`, `DELETE=delete`).
+- **Auto-discovers FastAPI routes** on startup (`GET=read`, `POST/PUT/PATCH/DELETE=write`).
 - **Fail-closed enforcement** (`401` invalid JWT, `403` denied/unmapped, `503` DB error).
 - **Headless Admin API router** mounted at `/rbac/api/v1/*` so teams can build their **own custom UI screens** for Users, Groups, Roles, Permissions, Scopes (`#1` hierarchy + System locks), Policies, External Grants, Decisions, and Audit Logs.
 

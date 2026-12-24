@@ -77,7 +77,7 @@ export function AuthorizationPanel({ app }: { app: PrimaryApplication }) {
     <h2 className="text-sm font-bold">RBAC authorization</h2>
     <div className="grid gap-4 sm:grid-cols-2">
       <Field label="Application ID"><input className="field font-mono" readOnly value={app.id} /></Field>
-      <Field label="Integration method"><select className="field" value={config.integrationMethod} onChange={e => update('integrationMethod', e.target.value)}><option>Middleware</option><option>SDK</option><option>Gateway</option></select></Field>
+      <Field label="Integration method"><select className="field" value={config.integrationMethod} onChange={e => update('integrationMethod', e.target.value)}><option value="Gateway">With Gateway (Zero app code changes)</option><option value="Middleware">Without Gateway (Minimal backend code + rbac_schema.sql)</option></select></Field>
       <Field label="RBAC API URL reachable by connected backend" hint="Use service DNS on a shared Docker network or a reachable gateway URL, not container localhost"><input className="field" placeholder="https://rbac.example.com/api/v1" value={config.rbacApiUrl || ''} onChange={e => update('rbacApiUrl', e.target.value)} /></Field>
       <Field label="Decision endpoint"><input className="field font-mono" readOnly value={config.rbacApiUrl ? `${config.rbacApiUrl.replace(/\/$/, '')}/decisions` : ''} /></Field>
       <Field label="Trusted scope resolution"><select className="field" value={config.trustedScopeSource || 'server-context'} onChange={e => update('trustedScopeSource', e.target.value)}><option value="server-context">Connected backend context</option><option value="verified-token-claim">Verified JWT claim</option></select></Field>
@@ -94,8 +94,10 @@ export function AuthorizationPanel({ app }: { app: PrimaryApplication }) {
 }
 
 export function IntegrationKitPanel() {
+  const { showToast } = useUI()
   const qc = useQueryClient()
   const [kit, setKit] = useState<Awaited<ReturnType<typeof api.generateIntegrationKit>> | null>(null)
+  const [downloadingKey, setDownloadingKey] = useState<string | null>(null)
   const generate = useMutation({ mutationFn: api.generateIntegrationKit,
     onSuccess: result => { setKit(result); qc.invalidateQueries({ queryKey: ['application-validation'] }) } })
   function download(name: string, content: string) {
@@ -104,10 +106,65 @@ export function IntegrationKitPanel() {
     link.href = url; link.download = name; link.click()
     URL.revokeObjectURL(url)
   }
+  async function downloadZip(mode: 'all'|'gateway'|'direct', includeUi: boolean) {
+    const key = `${mode}-${includeUi ? 'ui' : 'api'}`
+    setDownloadingKey(key)
+    try {
+      const { blob, filename } = await api.downloadIntegrationKitZip(mode, includeUi)
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url; link.download = filename; link.click()
+      URL.revokeObjectURL(url)
+      qc.invalidateQueries({ queryKey: ['application-validation'] })
+      showToast(`Downloaded ${filename}`)
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Unable to download ZIP')
+    } finally {
+      setDownloadingKey(null)
+    }
+  }
+  const busy = downloadingKey !== null
   return <section className="surface space-y-4 rounded-lg p-6">
-    <h2 className="text-sm font-bold">Application-specific integration kit</h2>
-    <p className="text-xs muted">Generated from saved application, authentication and authorization settings. Files contain no stored secrets. Generating a kit does not deploy the connected application.</p>
-    <Button onClick={() => generate.mutate()} disabled={generate.isPending}><RefreshCw size={14} />Generate kit</Button>
+    <h2 className="text-sm font-bold">Application-specific integration kit (4 separate ZIP packages)</h2>
+    <p className="text-xs muted">Every package is secret-free (no <code>.env</code> or <code>node_modules</code>). Choose <strong>With UI</strong> (Backend API + React Console) or <strong>Without UI</strong> (headless Backend API + OpenAPI <code>/docs</code>) for either option:</p>
+
+    <div className="grid gap-4 md:grid-cols-2">
+      <div className="flex flex-col justify-between gap-4 rounded-lg border border-emerald-200 bg-emerald-50/40 p-4 text-xs dark:border-emerald-500/25 dark:bg-emerald-500/10">
+        <div>
+          <p className="text-sm font-bold text-emerald-800 dark:text-emerald-200">Option 1: With Gateway</p>
+          <p className="mt-1 muted"><strong>Zero code changes</strong> in the external app. Includes <code>apisix.gateway.example.yaml</code>, <code>nexyom.env.example</code>, <code>INTEGRATION.md</code>, and full <code>rbac-backend/</code> API.</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="primary" onClick={() => downloadZip('gateway', true)} disabled={busy}>
+            <Download size={13} />{downloadingKey === 'gateway-ui' ? 'Preparing...' : 'With UI ZIP'}
+          </Button>
+          <Button size="sm" onClick={() => downloadZip('gateway', false)} disabled={busy}>
+            <Download size={13} />{downloadingKey === 'gateway-api' ? 'Preparing...' : 'Without UI (API Only) ZIP'}
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-col justify-between gap-4 rounded-lg border border-blue-200 bg-blue-50/40 p-4 text-xs dark:border-blue-500/25 dark:bg-blue-500/10">
+        <div>
+          <p className="text-sm font-bold text-blue-800 dark:text-blue-200">Option 2: Without Gateway</p>
+          <p className="mt-1 muted"><strong>Minimal backend change.</strong> Includes <code>rbac_schema.sql</code> (24 isolated <code>rbac.*</code> tables), auth/RBAC middleware, env template, and full <code>rbac-backend/</code> API.</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="primary" onClick={() => downloadZip('direct', true)} disabled={busy}>
+            <Download size={13} />{downloadingKey === 'direct-ui' ? 'Preparing...' : 'With UI ZIP'}
+          </Button>
+          <Button size="sm" onClick={() => downloadZip('direct', false)} disabled={busy}>
+            <Download size={13} />{downloadingKey === 'direct-api' ? 'Preparing...' : 'Without UI (API Only) ZIP'}
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 dark:border-slate-700">
+      <Button size="sm" onClick={() => downloadZip('all', true)} disabled={busy}><Download size={13} />{downloadingKey === 'all-ui' ? 'Preparing...' : 'All Options + UI ZIP'}</Button>
+      <Button size="sm" onClick={() => downloadZip('all', false)} disabled={busy}><Download size={13} />{downloadingKey === 'all-api' ? 'Preparing...' : 'All Options (API Only) ZIP'}</Button>
+      <Button size="sm" onClick={() => generate.mutate()} disabled={generate.isPending}><RefreshCw size={13} />Preview config files</Button>
+    </div>
     {generate.isError && <p className="text-xs text-red-600">{generate.error.message}</p>}
     {kit && <><p className="text-xs muted">Framework: {kit.framework} · Deployment: {kit.deploymentState}</p>
       {kit.warnings.map(warning => <p key={warning} className="text-xs text-amber-700">{warning}</p>)}

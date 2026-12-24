@@ -8,9 +8,9 @@ import os
 DEFAULT_METHOD_ACTION_MAP: dict[str, str] = {
     "GET": "read",
     "POST": "write",
-    "PUT": "update",
-    "PATCH": "update",
-    "DELETE": "delete",
+    "PUT": "write",
+    "PATCH": "write",
+    "DELETE": "write",
 }
 
 

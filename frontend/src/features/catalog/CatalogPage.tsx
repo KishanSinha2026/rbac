@@ -44,7 +44,7 @@ export function CatalogPage({ kind }: { kind:EntityKind }) {
     if(!values.backendBaseUrl?.trim()||!validUrl(values.backendBaseUrl)){form.setError('backendBaseUrl',{message:'Enter an absolute backend HTTP(S) URL'});valid=false}
     else if(values.environment==='Production'&&!values.backendBaseUrl.startsWith('https://')){form.setError('backendBaseUrl',{message:'Production backend URLs must use HTTPS'});valid=false}
     if(!values.backendFramework?.trim()||values.backendFramework.trim().length<2){form.setError('backendFramework',{message:'Enter the backend framework'});valid=false}
-    if(!['SDK','Middleware','Gateway'].includes(values.integrationMethod||'')){form.setError('integrationMethod',{message:'Choose an integration method'});valid=false}
+    if(!['Middleware','Gateway'].includes(values.integrationMethod||'')){form.setError('integrationMethod',{message:'Choose an integration method'});valid=false}
     if(values.healthCheckEndpoint&&(!values.healthCheckEndpoint.startsWith('/')||values.healthCheckEndpoint.startsWith('//')||values.healthCheckEndpoint.split('/').includes('..'))){form.setError('healthCheckEndpoint',{message:'Use a relative path starting with /'});valid=false}
     return valid
   }
@@ -100,6 +100,7 @@ export function CatalogPage({ kind }: { kind:EntityKind }) {
       {kind==='applications'&&detail&&<ApplicationIntegration key={detail.id} item={detail}/>}
       {kind==='identity-providers'&&detail?.config?.brokerCallbackUrl&&<div className="mt-5"><p className="section-title mb-2">Keycloak callback URL</p><code className="block select-all break-all rounded-md bg-slate-50 p-3 text-xs dark:bg-slate-800">{detail.config.brokerCallbackUrl}</code></div>}
       {detail?.tags?.length?<div className="mt-5"><p className="section-title mb-2">{kind==='roles'?'Permission grants':'Actions'}</p><div className="flex flex-wrap gap-2">{detail.tags.map(tag=><Badge key={tag} tone="info">{tag}</Badge>)}</div></div>:null}
+      {kind==='roles'&&detail&&<RoleScopeToggles key={detail.id} role={detail}/>}
       {kind==='groups'&&detail&&<div className="mt-5 space-y-4"><div><p className="section-title mb-2">Mapped roles</p>{splitList(detail.config?.mappedRoles).length?<div className="flex flex-wrap gap-2">{splitList(detail.config?.mappedRoles).map(r=><Badge key={r} tone="info">{r}</Badge>)}</div>:<p className="text-xs muted">No role mapped yet.</p>}</div><div><p className="section-title mb-2">Members</p>{splitList(detail.config?.memberNames).length?<div className="flex flex-wrap gap-2">{splitList(detail.config?.memberNames).map(m=><Badge key={m} tone="neutral">{m}</Badge>)}</div>:<p className="text-xs muted">No users in this group yet.</p>}</div></div>}
       {kind==='users'&&detail&&<div className="mt-5 space-y-4"><div><p className="section-title mb-2">Member of groups</p>{splitList(detail.config?.memberGroups).length?<div className="flex flex-wrap gap-2">{splitList(detail.config?.memberGroups).map(g=><Badge key={g} tone="info">{g}</Badge>)}</div>:<p className="text-xs muted">Not a member of any group.</p>}</div><div><p className="section-title mb-2">Assigned roles</p>{splitList(detail.config?.assignedRoles).length?<div className="flex flex-wrap gap-2">{splitList(detail.config?.assignedRoles).map(r=><Badge key={r} tone="success">{r}</Badge>)}</div>:<p className="text-xs muted">No direct roles assigned.</p>}</div></div>}
       {kind==='users'&&detail&&<div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4 text-xs dark:border-slate-700"><div><p className="font-semibold">Emergency access control</p><p className="muted">Overrides immutable system-managed assignments immediately.</p></div>{detail.config?.accessRevoked==='true'?<Button size="sm" variant="primary" onClick={async()=>{try{await api.restoreUserAccess(detail.id);invalidate();setDetail(null);showToast('User access restored')}catch(err){showToast(err instanceof Error?err.message:'Restore failed')}}}>Restore access</Button>:<Button size="sm" variant="danger" onClick={async()=>{try{await api.revokeUserAccess(detail.id,'Emergency revocation by admin');invalidate();setDetail(null);showToast('User access revoked immediately')}catch(err){showToast(err instanceof Error?err.message:'Revoke failed')}}}>Revoke access</Button>}</div>}
@@ -112,6 +113,68 @@ export function CatalogPage({ kind }: { kind:EntityKind }) {
     </Dialog>
     <Dialog open={!!deleting} onOpenChange={()=>setDeleting(null)} title={`Delete ${config.singular}?`} description={`This removes ${deleting?.name} from the configuration.`} footer={<><Button onClick={()=>setDeleting(null)}>Cancel</Button><Button variant="danger" disabled={remove.isPending} onClick={()=>deleting&&remove.mutate(deleting)}>{remove.isPending?'Deleting...':'Delete'}</Button></>}><p className="text-sm muted">This action cannot be undone. Related configuration should be reviewed separately.</p></Dialog>
   </>
+}
+
+function RoleScopeToggles({ role }: { role: RecordItem }) {
+  const { showToast } = useUI()
+  const qc = useQueryClient()
+  const togglesQ = useQuery({ queryKey: ['role-scope-toggles'], queryFn: api.roleScopeToggles, enabled: auth.live })
+  const save = useMutation({
+    mutationFn: (scopeIds: string[]) => api.saveRoleScopes(role.id, scopeIds),
+    onSuccess: res => {
+      qc.invalidateQueries({ queryKey: ['role-scope-toggles'] })
+      showToast(res.enabledScopeIds.length ? `Restricted '${role.name}' to ${res.enabledScopeIds.length} scope(s)` : `'${role.name}' enabled for all scopes`)
+    },
+    onError: (err: Error) => showToast(err.message),
+  })
+  const lockedRole = role.type === 'System' || role.type === 'Built-in'
+  const scopes = togglesQ.data?.scopes || []
+  const enabledIds = togglesQ.data?.roles.find(r => r.id === role.id)?.enabledScopeIds || []
+
+  if (!auth.live) return null
+  return (
+    <div className="mt-5 border-t border-slate-100 pt-4 dark:border-slate-700">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <p className="section-title">Scope-wise access toggles</p>
+        <Badge tone={enabledIds.length ? 'info' : 'neutral'}>{enabledIds.length ? `${enabledIds.length} selected` : 'All scopes (default)'}</Badge>
+      </div>
+      <p className="mb-3 text-[11px] muted">
+        {lockedRole ? 'System roles are locked and cannot be changed.' : 'Toggle scopes ON to restrict this custom role to only those scopes. Leave all OFF to keep existing unrestricted behavior.'}
+      </p>
+      {scopes.length === 0 ? (
+        <p className="text-xs muted">No scopes created yet.</p>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          {scopes.map(s => {
+            const on = enabledIds.includes(s.id)
+            return (
+              <button
+                key={s.id}
+                type="button"
+                role="switch"
+                aria-checked={on}
+                disabled={lockedRole || save.isPending}
+                onClick={() => {
+                  const next = on ? enabledIds.filter(id => id !== s.id) : [...enabledIds, s.id]
+                  save.mutate(next)
+                }}
+                className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  on
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-blue-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                <span className={`relative inline-flex h-4 w-7 items-center rounded-full transition ${on ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                  <span className={`inline-block h-3 w-3 transform rounded-full bg-white transition ${on ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                </span>
+                <span>{s.name}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
 }
 
 function ApplicationIntegration({item}:{item:RecordItem}) {
@@ -150,7 +213,7 @@ function SpecialFields({kind,form,resources,roles,providers,existingCallback,sel
       form.setValue('integrationMethod','Middleware',{shouldValidate:true})
     }
   },[kind,backendFramework,form])
-  if(kind==='applications')return <div className="space-y-4"><Field label="Application URL" hint="Optional frontend URL; it does not configure authentication." error={form.formState.errors.url?.message}><input className="field" placeholder="https://app.example.com" {...form.register('url')}/></Field><div className="grid gap-4 sm:grid-cols-2"><Field label="External client reference" hint="Optional. Nexyom generates the application ID."><input className="field" placeholder="Application client reference" {...form.register('clientId')}/></Field><Field label="Environment"><select className="field" {...form.register('environment')}><option>Development</option><option>Staging</option><option>Production</option></select></Field></div><Field label="Backend Base URL" hint="Required. Use HTTPS for production environments." error={form.formState.errors.backendBaseUrl?.message}><input className="field" placeholder="https://api.example.com" {...form.register('backendBaseUrl')}/></Field><div className="grid gap-4 sm:grid-cols-2"><Field label="Backend Framework" hint="Enter the framework used by this application." error={form.formState.errors.backendFramework?.message}><input className="field" placeholder="e.g. FastAPI" {...form.register('backendFramework')}/></Field><Field label="Integration Method" error={form.formState.errors.integrationMethod?.message}><select className="field" {...form.register('integrationMethod')}><option value="">Choose method</option><option>SDK</option><option>Middleware</option><option>Gateway</option></select></Field></div><Field label="Health Check Endpoint" hint="Optional path relative to the backend URL." error={form.formState.errors.healthCheckEndpoint?.message}><input className="field" placeholder="/health/ready" {...form.register('healthCheckEndpoint')}/></Field></div>
+  if(kind==='applications')return <div className="space-y-4"><Field label="Application URL" hint="Optional frontend URL; it does not configure authentication." error={form.formState.errors.url?.message}><input className="field" placeholder="https://app.example.com" {...form.register('url')}/></Field><div className="grid gap-4 sm:grid-cols-2"><Field label="External client reference" hint="Optional. Nexyom generates the application ID."><input className="field" placeholder="Application client reference" {...form.register('clientId')}/></Field><Field label="Environment"><select className="field" {...form.register('environment')}><option>Development</option><option>Staging</option><option>Production</option></select></Field></div><Field label="Backend Base URL" hint="Required. Use HTTPS for production environments." error={form.formState.errors.backendBaseUrl?.message}><input className="field" placeholder="https://api.example.com" {...form.register('backendBaseUrl')}/></Field><div className="grid gap-4 sm:grid-cols-2"><Field label="Backend Framework" hint="Enter the framework used by this application." error={form.formState.errors.backendFramework?.message}><input className="field" placeholder="e.g. FastAPI" {...form.register('backendFramework')}/></Field><Field label="Integration Method" error={form.formState.errors.integrationMethod?.message}><select className="field" {...form.register('integrationMethod')}><option value="">Choose method</option><option value="Gateway">With Gateway (Zero app code changes)</option><option value="Middleware">Without Gateway (Minimal backend code + rbac_schema.sql)</option></select></Field></div><Field label="Health Check Endpoint" hint="Optional path relative to the backend URL." error={form.formState.errors.healthCheckEndpoint?.message}><input className="field" placeholder="/health/ready" {...form.register('healthCheckEndpoint')}/></Field></div>
   if(kind==='identity-providers'){
     const alias=form.watch('name').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,110)
     const callback=existingCallback||`${import.meta.env.VITE_KEYCLOAK_URL||'http://localhost:8080'}/realms/${import.meta.env.VITE_KEYCLOAK_REALM||'nexyom'}/broker/${alias}/endpoint`
@@ -158,8 +221,8 @@ function SpecialFields({kind,form,resources,roles,providers,existingCallback,sel
   }
   if(kind==='groups')return <div className="space-y-4"><Field label="Directory group ID"><input className="field" placeholder="e.g. cn=commerce-ops" {...form.register('mapping')}/></Field><Field label="Mapped role"><select className="field" {...form.register('owner')}><option value="">No role mapped</option>{roles.map(role=><option key={role.id}>{role.name}</option>)}</select></Field><Button type="button" size="sm" onClick={onSync} disabled={syncing}><RefreshCw size={14} className={syncing?'animate-spin':''}/>{syncing?'Synchronizing...':'Run directory sync'}</Button><p className="text-xs muted">Live sync refreshes members of Keycloak groups already imported into this application.</p></div>
   if(kind==='roles')return <div><p className="mb-2 text-xs font-semibold">Resource-action permission matrix</p><div className="max-h-52 overflow-y-auto rounded-md border border-slate-200 dark:border-slate-700">{resources.length?resources.map(resource=><div key={resource.id} className="flex items-center justify-between gap-3 border-b border-slate-100 px-3 py-2 last:border-0 dark:border-slate-700"><span className="text-xs font-semibold">{resource.name}</span><div className="flex flex-wrap gap-3">{(resource.tags||[]).map(action=>{const key=`${resource.name.toLowerCase()}:${action}`;return <label key={key} className="flex cursor-pointer items-center gap-1.5 text-xs muted"><input type="checkbox" className="accent-blue-600" checked={selectedActions.includes(key)} onChange={event=>setSelectedActions(event.target.checked?[...selectedActions,key]:selectedActions.filter(item=>item!==key))}/>{action}</label>})}</div></div>):<p className="p-4 text-xs muted">Create a resource to define permission grants.</p>}</div></div>
-  if(kind==='permissions')return <div className="grid gap-4 sm:grid-cols-2"><Field label="Resource"><select className="field" {...form.register('mapping')}><option value="">Choose resource</option>{resources.map(item=><option key={item.id}>{item.name}</option>)}</select></Field><Field label="Action"><input className="field" placeholder="read, write, approve..." {...form.register('detail')}/></Field></div>
-  if(kind==='resources')return <Field label="Available actions" hint="Comma-separated actions, for example: read, create, update, delete"><input className="field" placeholder="read, create, update" {...form.register('actions')}/></Field>
+  if(kind==='permissions')return <div className="grid gap-4 sm:grid-cols-2"><Field label="Resource"><select className="field" {...form.register('mapping')}><option value="">Choose resource</option>{resources.map(item=><option key={item.id}>{item.name}</option>)}</select></Field><Field label="Action" hint="read = GET · write = POST, PUT, PATCH, DELETE"><select className="field" {...form.register('detail')}><option value="read">read (GET)</option><option value="write">write (POST, PUT, PATCH, DELETE)</option></select></Field></div>
+  if(kind==='resources')return <Field label="Available actions" hint="Two canonical actions: read (GET) and write (POST, PUT, PATCH, DELETE)"><div className="flex flex-wrap gap-4 pt-1">{(['read','write'] as const).map(act=>{const current=(form.watch('actions')||'').split(',').map(s=>s.trim()).filter(Boolean);const checked=current.includes(act);return <label key={act} className="flex cursor-pointer items-center gap-2 text-xs font-medium"><input type="checkbox" className="accent-blue-600" checked={checked} onChange={e=>{const next=e.target.checked?[...new Set([...current,act])]:current.filter(v=>v!==act);form.setValue('actions',next.join(', '),{shouldValidate:true})}}/><span>{act === 'read' ? 'read (GET)' : 'write (POST, PUT, PATCH, DELETE)'}</span></label>})}</div></Field>
   if(kind==='scopes')return <div className="grid gap-4 sm:grid-cols-2"><Field label="Context key"><input className="field" placeholder="e.g. resource.region" {...form.register('scopeKey')}/></Field><Field label="Resolution strategy"><select className="field" {...form.register('mapping')}><option>Exact match</option><option>Hierarchy</option><option>Owner match</option></select></Field></div>
   if(kind==='policies')return <div className="space-y-4"><div className="grid gap-4 sm:grid-cols-3"><Field label="Effect"><select className="field" {...form.register('effect')}><option>Deny</option><option>Allow</option></select></Field><Field label="Priority (lower = first)"><input type="number" min="1" max="10000" className="field" defaultValue="100" {...form.register('priority')}/></Field><Field label="Applies to resource"><select className="field" {...form.register('mapping')}><option value="">All resources</option>{resources.map(item=><option key={item.id}>{item.name}</option>)}</select></Field></div><div className="grid gap-4 sm:grid-cols-2"><Field label="Unconditional rule"><select className="field" {...form.register('unconditional')}><option value="false">No (evaluate conditions)</option><option value="true">Yes (always applies)</option></select></Field><Field label="Allow without role grant"><select className="field" {...form.register('allowWithoutRole')}><option value="false">No (require role grant)</option><option value="true">Yes (standalone allow policy)</option></select></Field></div><Field label="Condition expression" hint="Operators: =, !=, >, >=, <, <=, in, not_in, contains, starts_with, exists. Join with AND."><textarea className="textarea font-mono" placeholder="user.region = resource.region AND time.hour >= 9" {...form.register('condition')}/></Field></div>
   if(kind==='users')return <div className="grid gap-4 sm:grid-cols-2"><Field label="Role assignment"><select className="field" {...form.register('owner')}><option value="">No role assigned</option>{roles.filter(role=>role.status==='Active'&&role.type!=='System').map(role=><option key={role.id}>{role.name}</option>)}</select></Field><Field label="Identity provider"><select className="field" {...form.register('mapping')}><option value="">No provider selected</option>{providers.map(provider=><option key={provider.id}>{provider.name}</option>)}</select></Field></div>

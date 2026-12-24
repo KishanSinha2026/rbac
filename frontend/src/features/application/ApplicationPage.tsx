@@ -27,7 +27,7 @@ export function ApplicationPage() {
   const [environment, setEnvironment] = useState<'Development'|'Staging'|'Production'>('Development')
   const [backendBaseUrl, setBackendBaseUrl] = useState('')
   const [backendFramework, setBackendFramework] = useState('FastAPI')
-  const [integrationMethod, setIntegrationMethod] = useState<'SDK'|'Middleware'|'Gateway'>('Middleware')
+  const [integrationMethod, setIntegrationMethod] = useState<'Middleware'|'Gateway'>('Middleware')
   const [healthCheckEndpoint, setHealthCheckEndpoint] = useState('/health/live')
   const [checkResult, setCheckResult] = useState<{ success: boolean; message: string } | null>(null)
 

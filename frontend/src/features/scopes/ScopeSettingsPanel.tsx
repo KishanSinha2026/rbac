@@ -24,6 +24,7 @@ export function ScopeSettingsPanel({ scope, instances, users, groups, roles, res
 
   const assignmentsQ = useQuery({ queryKey: ['assignments'], queryFn: api.listAssignments })
   const rsaQ = useQuery({ queryKey: ['resource-scope-actions'], queryFn: api.resourceScopeActions })
+  const roleTogglesQ = useQuery({ queryKey: ['role-scope-toggles'], queryFn: api.roleScopeToggles })
   const policiesQ = useQuery({ queryKey: ['scope-policies', scope.id], queryFn: () => api.listScopePolicies(scope.id) })
 
   const activeRoles = roles.filter(r => r.status === 'Active' && r.type !== 'System')
@@ -73,6 +74,15 @@ export function ScopeSettingsPanel({ scope, instances, users, groups, roles, res
   const delInstance = useMutation({
     mutationFn: (id: string) => api.deleteScopeInstance(id),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['scope-instances', scope.id] }); showToast('Scope instance deleted') },
+    onError: (e: Error) => showToast(e.message),
+  })
+
+  const toggleScopeRole = useMutation({
+    mutationFn: ({ roleId, enabled }: { roleId: string; enabled: boolean }) => api.toggleScopeRole(scope.id, roleId, enabled),
+    onSuccess: (_res, vars) => {
+      qc.invalidateQueries({ queryKey: ['role-scope-toggles'] })
+      showToast(vars.enabled ? `Role enabled in ${scope.name}` : `Role removed from ${scope.name}`)
+    },
     onError: (e: Error) => showToast(e.message),
   })
 
@@ -248,21 +258,54 @@ export function ScopeSettingsPanel({ scope, instances, users, groups, roles, res
               </select>
               <Button variant="primary" size="sm" onClick={() => createRole.mutate()} disabled={!newRoleName.trim()}><Plus size={14} />Create Role</Button>
             </div>
+            <p className="text-xs muted">Toggle which <strong>Custom</strong> roles are enabled in <strong>{scope.name}</strong>. Roles with no scope toggles stay unrestricted (existing flow). <strong>System</strong> roles are locked.</p>
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {roles.filter(r => r.status === 'Active').map(role => {
                 const lockedRole = role.type === 'System' || role.type === 'Built-in'
                 const uCount = scopedUserAssignments.filter(a => String(a.roleId) === role.id).length
                 const gCount = scopedGroupAssignments.filter(a => String(a.roleId) === role.id).length
+                const toggleInfo = roleTogglesQ.data?.roles.find(item => item.id === role.id)
+                const enabledScopeIds = toggleInfo?.enabledScopeIds || []
+                const isEnabledHere = enabledScopeIds.includes(scope.id)
+                const isUnrestricted = enabledScopeIds.length === 0
                 return (
-                  <div key={role.id} className="flex items-center justify-between py-2.5 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold">{role.name}</span>
-                      {lockedRole && <Badge tone="warning"><Lock size={10} />System · Locked</Badge>}
-                      <span className="muted">— {role.description}</span>
+                  <div key={role.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold">{role.name}</span>
+                        {lockedRole ? (
+                          <Badge tone="warning"><Lock size={10} />System · Locked</Badge>
+                        ) : isUnrestricted ? (
+                          <Badge tone="neutral">All scopes (default)</Badge>
+                        ) : (
+                          <Badge tone="info">{enabledScopeIds.length} scope(s)</Badge>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] muted">{role.description}</p>
                     </div>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap items-center gap-2.5">
                       <Badge tone={uCount ? 'success' : 'neutral'}>{uCount} user(s)</Badge>
                       <Badge tone={gCount ? 'info' : 'neutral'}>{gCount} group(s)</Badge>
+                      {!lockedRole && (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isEnabledHere}
+                          aria-label={`Toggle ${role.name} in ${scope.name}`}
+                          disabled={isSystemLocked || toggleScopeRole.isPending}
+                          onClick={() => toggleScopeRole.mutate({ roleId: role.id, enabled: !isEnabledHere })}
+                          className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                            isEnabledHere
+                              ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300'
+                              : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-blue-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          <span className={`relative inline-flex h-4 w-7 items-center rounded-full transition ${isEnabledHere ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-600'}`}>
+                            <span className={`inline-block h-3 w-3 transform rounded-full bg-white transition ${isEnabledHere ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+                          </span>
+                          <span>{isEnabledHere ? 'Enabled' : 'Enable'}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )

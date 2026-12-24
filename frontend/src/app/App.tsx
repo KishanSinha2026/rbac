@@ -12,6 +12,7 @@ import { ApplicationPage } from '../features/application/ApplicationPage'
 import { IdentityPage } from '../features/identity/IdentityPage'
 import { AuthzDiscoveryPage } from '../features/authz-discovery/AuthzDiscoveryPage'
 import { ScopesPage } from '../features/scopes/ScopesPage'
+import { RoleSettingsPage } from '../features/roles/RoleSettingsPage'
 import { EnforcementPage } from '../features/enforcement/EnforcementPage'
 import { ExternalGrantsPage } from '../features/external-grants/ExternalGrantsPage'
 import { GovernancePage } from '../features/governance/GovernancePage'
@@ -41,6 +42,7 @@ export function App() {
             <Route key={route.path} path={route.path} element={<CatalogPage kind={route.kind} />} />
           ))}
           <Route path="scopes" element={<ScopesPage />} />
+          <Route path="role-settings" element={<RoleSettingsPage />} />
           <Route path="api-discovery" element={<DiscoveryPage />} />
           <Route path="authz-discovery" element={<AuthzDiscoveryPage />} />
           <Route path="enforcement" element={<EnforcementPage />} />

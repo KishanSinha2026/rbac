@@ -18,6 +18,7 @@ from app.models.tenant import (
     Role,
     RolePermission,
     RolePolicy,
+    RoleScope,
     RoleScopeAssignment,
     Scope,
     ScopeInstance,
@@ -494,6 +495,29 @@ def evaluate(session: Session, request: DecisionRequest, return_policy_id: bool 
         )
         if permission_ids else set()
     )
+
+    # Apply optional scope-wise role toggles (role_scopes): roles with no rows stay unrestricted.
+    if granted_roles:
+        role_scope_rows = session.scalars(select(RoleScope).where(RoleScope.role_id.in_(granted_roles))).all()
+        if role_scope_rows:
+            role_scope_map: dict[str, set[str]] = {}
+            for rs in role_scope_rows:
+                role_scope_map.setdefault(rs.role_id, set()).add(rs.scope_id)
+            req_scope_ids: set[str] = set()
+            if scope_instance:
+                req_scope_ids.add(scope_instance.scope_id)
+            if request.scope:
+                direct_scope = session.scalar(select(Scope.id).where((Scope.name == request.scope) | (Scope.id == request.scope)))
+                if direct_scope:
+                    req_scope_ids.add(direct_scope)
+            filtered_roles: set[str] = set()
+            for rid in granted_roles:
+                allowed = role_scope_map.get(rid)
+                if not allowed or (allowed & req_scope_ids):
+                    filtered_roles.add(rid)
+                else:
+                    trace.append(f"Role {rid[:8]} excluded by scope-wise toggle")
+            granted_roles = filtered_roles
 
     matching_global_roles = (global_direct_roles | global_group_roles) & granted_roles
     matching_scoped_user_roles = scoped_user_roles & granted_roles

@@ -167,6 +167,15 @@ class ResourceScopeAction(IdMixin, TimestampMixin, TenantBase):
     scope_id: Mapped[str] = mapped_column(ForeignKey("scopes.id", ondelete="CASCADE"), nullable=False)
 
 
+class RoleScope(IdMixin, TimestampMixin, TenantBase):
+    """Optional scope-wise allowlist for a custom role (empty = unrestricted, preserving current flow)."""
+
+    __tablename__ = "role_scopes"
+    __table_args__ = (UniqueConstraint("role_id", "scope_id", name="uq_role_scope"),)
+    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True)
+    scope_id: Mapped[str] = mapped_column(ForeignKey("scopes.id", ondelete="CASCADE"), nullable=False, index=True)
+
+
 class GroupRoleMapping(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "group_role_mappings"
     __table_args__ = (UniqueConstraint("group_id", "role_id", name="uq_group_role_mapping"),)

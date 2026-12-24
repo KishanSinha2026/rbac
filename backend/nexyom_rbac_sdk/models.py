@@ -168,6 +168,13 @@ class ResourceScopeAction(_IdTime, RBACBase):
     scope_id: Mapped[str] = mapped_column(ForeignKey("scopes.id", ondelete="CASCADE"), nullable=False)
 
 
+class RoleScope(_IdTime, RBACBase):
+    __tablename__ = "role_scopes"
+    __table_args__ = (UniqueConstraint("role_id", "scope_id", name="uq_sdk_role_scope_toggle"),)
+    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True)
+    scope_id: Mapped[str] = mapped_column(ForeignKey("scopes.id", ondelete="CASCADE"), nullable=False, index=True)
+
+
 class Policy(_IdTime, RBACBase):
     __tablename__ = "policies"
     name: Mapped[str] = mapped_column(String(180), nullable=False)
