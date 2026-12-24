@@ -24,7 +24,6 @@ const catalogRoutes: { path: string; kind: EntityKind }[] = [
   { path: 'permissions', kind: 'permissions' },
   { path: 'resources', kind: 'resources' },
   { path: 'policies', kind: 'policies' },
-  { path: 'integrations', kind: 'integrations' },
 ]
 
 export function App() {

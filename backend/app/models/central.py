@@ -71,19 +71,6 @@ class IdentityProvider(DisplayMixin, CentralBase):
     last_test_message: Mapped[str | None] = mapped_column(Text)
 
 
-class ApplicationIdentityProvider(IdMixin, TimestampMixin, CentralBase):
-    __tablename__ = "application_identity_providers"
-    __table_args__ = (UniqueConstraint("application_id", "provider_id", name="uq_application_provider"),)
-    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"), nullable=False, index=True)
-    provider_id: Mapped[str] = mapped_column(ForeignKey("identity_providers.id", ondelete="CASCADE"), nullable=False)
-
-
-class IntegrationConfig(DisplayMixin, CentralBase):
-    __tablename__ = "integration_configs"
-    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"), nullable=False, index=True)
-    encrypted_secret: Mapped[str | None] = mapped_column(Text)
-
-
 class PlatformSetting(IdMixin, TimestampMixin, CentralBase):
     __tablename__ = "platform_settings"
     key: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)

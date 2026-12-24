@@ -1,13 +1,37 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, FileJson, History, Link2, Plus, RefreshCw, Search, Server, Trash2, UploadCloud } from 'lucide-react'
+import { Check, Code2, Copy, FileJson, Globe, History, Link2, Plus, RefreshCw, Search, Server, ShieldCheck, Trash2, UploadCloud } from 'lucide-react'
 import { api } from '../../lib/api'
 import type { Endpoint } from '../../lib/types'
 import { Badge, Button, Dialog, EmptyState, ErrorState, Field, Loading, PageHeading, statusTone } from '../../components/ui'
 import { useUI } from '../../app/store'
 
-type Modal = 'import'|'manual'|'map'|'bulk'|'bulkJson'|null
+type Modal = 'import'|'manual'|'map'|'bulk'|'bulkJson'|'directGuide'|null
 type Tab = 'endpoints'|'apisix'|'history'
+type ImportSourceMode = 'url'|'json'
+
+const EMBEDDED_SDK_SNIPPET = `from fastapi import FastAPI
+from nexyom_rbac_sdk import EmbeddedRBAC, RBACConfig
+
+app = FastAPI()
+
+# Your existing application routes stay unchanged
+@app.get("/api/items")
+def list_items():
+    return []
+
+rbac = EmbeddedRBAC(RBACConfig.from_env())
+# Creates isolated rbac.* schema in your app DB, auto-discovers routes
+# (GET=read, POST=write, PUT/PATCH=update, DELETE=delete), enforces JWT/RBAC,
+# and mounts headless Admin API at /rbac/api/v1/*
+rbac.attach(app, include_admin_api=True, enable_middleware=True)`
+
+const MIDDLEWARE_PUSH_SNIPPET = `# In your external backend (no API gateway):
+# 1. Expose /openapi.json (or call POST /api/v1/discovery/bulk-import)
+# 2. Enforce each request via RBAC Control Plane:
+#    POST {RBAC_API_URL}/decisions/check-endpoint
+#    Body: { "principal": jwt.sub, "method": req.method, "path": req.path, "scope": scope }
+# 3. Fail closed: 401 (invalid token), 403 (denied/unmapped), 503 (RBAC/DB error)`
 
 export function DiscoveryPage() {
   const { showToast } = useUI()
@@ -34,6 +58,9 @@ export function DiscoveryPage() {
   const [bulkMode, setBulkMode] = useState<'per-endpoint'|'same'>('per-endpoint')
   const [bulkPerEndpoint, setBulkPerEndpoint] = useState<Record<string, string>>({})
   const [spec, setSpec] = useState('')
+  const [specUrl, setSpecUrl] = useState('')
+  const [specVerifyTls, setSpecVerifyTls] = useState(true)
+  const [importMode, setImportMode] = useState<ImportSourceMode>('url')
   const [bulkJson, setBulkJson] = useState('')
 
   // APISIX state
@@ -82,6 +109,14 @@ export function DiscoveryPage() {
     onSuccess: count => { invalidate(); setOpen(null); setSpec(''); showToast(`Imported ${count} new endpoints`) },
     onError: (error: Error) => showToast(error.message),
   })
+  const importSpecUrl = useMutation({
+    mutationFn: async () => api.importOpenAPIUrl(appId, specUrl.trim(), specVerifyTls),
+    onSuccess: res => { invalidate(); setOpen(null); setSpecUrl(''); showToast(`Imported ${res.imported} new endpoints from backend URL`) },
+    onError: (error: Error) => showToast(error.message),
+  })
+  const copySnippet = async (text: string, label: string) => {
+    try { await navigator.clipboard.writeText(text); showToast(`${label} copied`) } catch { showToast('Copy failed — select and copy manually') }
+  }
   const importBulkJson = useMutation({
     mutationFn: async () => {
       const list = JSON.parse(bulkJson) as { method: string; path: string; operation?: string; serviceName?: string }[]
@@ -105,13 +140,13 @@ export function DiscoveryPage() {
   const bulkActions = resources.data?.find(item => item.name === bulkResource)?.tags || []
   const mappingActions = resources.data?.find(item => item.name === resource)?.tags || []
   const suggestActionForMethod = (verb: string, available: string[]) => {
-    const map: Record<string, string[]> = { GET: ['read', 'view', 'list'], POST: ['create', 'write'], PUT: ['update', 'edit', 'write'], PATCH: ['update', 'edit', 'write'], DELETE: ['delete', 'remove'] }
+    const map: Record<string, string[]> = { GET: ['read', 'view', 'list'], POST: ['write', 'create'], PUT: ['update', 'edit', 'write'], PATCH: ['update', 'edit', 'write'], DELETE: ['delete', 'remove'] }
     return (map[verb.toUpperCase()] || []).find(candidate => available.includes(candidate)) || available[0] || ''
   }
   const handleBulkResourceChange = (nextResource: string) => {
     setBulkResource(nextResource)
-    setBulkAction('')
     const available = resources.data?.find(item => item.name === nextResource)?.tags || []
+    setBulkAction(bulkMode === 'same' ? (available.includes('read') ? 'read' : available[0] || '') : '')
     const suggested: Record<string, string> = {}
     selectedRows.forEach(row => { suggested[row.id] = suggestActionForMethod(row.method, available) })
     setBulkPerEndpoint(suggested)
@@ -144,6 +179,33 @@ export function DiscoveryPage() {
 
       {tab === 'endpoints' && (
         <>
+          <div className="mb-5 grid gap-4 md:grid-cols-2">
+            <div className="surface rounded-lg border border-emerald-200/80 p-4 dark:border-emerald-500/25">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-bold"><Server size={16} className="text-emerald-600" />Option 1: With Gateway</div>
+                <Badge tone="success">No app code changes</Badge>
+              </div>
+              <p className="mb-3 text-xs muted">Sync routes automatically from an API gateway (e.g., Apache APISIX Admin API) or bulk-import gateway routes. Enforcement runs at the gateway edge.</p>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="primary" onClick={() => setTab('apisix')}><Server size={13} />Configure / Sync Gateway</Button>
+                <Button size="sm" onClick={() => setOpen('bulkJson')}><FileJson size={13} />Bulk Import Routes</Button>
+              </div>
+            </div>
+
+            <div className="surface rounded-lg border border-blue-200/80 p-4 dark:border-blue-500/25">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-bold"><Code2 size={16} className="text-blue-600" />Option 2: Without Gateway</div>
+                <Badge tone="info">Backend setup required</Badge>
+              </div>
+              <p className="mb-3 text-xs muted">Import directly from your external application backend via OpenAPI URL/JSON, or embed <span className="font-mono">nexyom_rbac_sdk</span> for in-app auto-discovery and enforcement.</p>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="primary" onClick={() => { setImportMode('url'); setOpen('import') }}><Globe size={13} />Import from Backend URL</Button>
+                <Button size="sm" onClick={() => { setImportMode('json'); setOpen('import') }}><UploadCloud size={13} />Paste OpenAPI JSON</Button>
+                <Button size="sm" onClick={() => setOpen('directGuide')}><ShieldCheck size={13} />Backend Code Guide</Button>
+              </div>
+            </div>
+          </div>
+
           <div className="mb-5 flex flex-wrap items-center gap-3 rounded-lg border border-blue-100 bg-blue-50/60 px-5 py-4 dark:border-blue-500/20 dark:bg-blue-500/10">
             <FileJson size={20} className="text-blue-600" />
             <div>
@@ -258,10 +320,55 @@ export function DiscoveryPage() {
         </form>
       </Dialog>
 
-      <Dialog open={open === 'import'} onOpenChange={() => setOpen(null)} title="Import OpenAPI contract" description="Paste an OpenAPI or Swagger JSON document.">
+      <Dialog open={open === 'import'} onOpenChange={() => setOpen(null)} title="Import without Gateway (Direct Backend)" description="Fetch OpenAPI directly from your external backend URL or paste an OpenAPI/Swagger JSON contract. HTTP verbs auto-map (GET=read, POST=write, PUT/PATCH=update, DELETE=delete).">
         <div className="space-y-4">
-          <Field label="OpenAPI JSON"><textarea className="textarea min-h-48 font-mono text-xs" placeholder='{"openapi":"3.0.0","paths":{"/v1/items":{"get":{"summary":"List items"}}}}' value={spec} onChange={e => setSpec(e.target.value)} /></Field>
-          <div className="flex justify-end gap-2"><Button onClick={() => setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!spec.trim() || importSpec.isPending} onClick={() => importSpec.mutate()}>Import endpoints</Button></div>
+          <div className="flex gap-2">
+            <Button size="sm" variant={importMode === 'url' ? 'primary' : 'secondary'} onClick={() => setImportMode('url')}><Globe size={13} />Fetch from Backend URL</Button>
+            <Button size="sm" variant={importMode === 'json' ? 'primary' : 'secondary'} onClick={() => setImportMode('json')}><UploadCloud size={13} />Paste OpenAPI JSON</Button>
+          </div>
+          {importMode === 'url' ? (
+            <>
+              <Field label="Backend OpenAPI URL" hint="Must return valid OpenAPI/Swagger JSON (e.g. https://api.example.com/openapi.json).">
+                <input className="field font-mono text-xs" placeholder="https://api.example.com/openapi.json" value={specUrl} onChange={e => setSpecUrl(e.target.value)} />
+              </Field>
+              <label className="flex items-center gap-2 text-xs font-medium"><input type="checkbox" className="accent-blue-600" checked={specVerifyTls} onChange={e => setSpecVerifyTls(e.target.checked)} />Verify TLS certificates</label>
+              <div className="flex justify-end gap-2">
+                <Button onClick={() => setOpen(null)}>Cancel</Button>
+                <Button variant="primary" disabled={!specUrl.trim() || importSpecUrl.isPending} onClick={() => importSpecUrl.mutate()}>{importSpecUrl.isPending ? 'Fetching...' : 'Fetch & Import'}</Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <Field label="OpenAPI JSON"><textarea className="textarea min-h-48 font-mono text-xs" placeholder='{"openapi":"3.0.0","paths":{"/v1/items":{"get":{"summary":"List items"}}}}' value={spec} onChange={e => setSpec(e.target.value)} /></Field>
+              <div className="flex justify-end gap-2"><Button onClick={() => setOpen(null)}>Cancel</Button><Button variant="primary" disabled={!spec.trim() || importSpec.isPending} onClick={() => importSpec.mutate()}>{importSpec.isPending ? 'Importing...' : 'Import endpoints'}</Button></div>
+            </>
+          )}
+        </div>
+      </Dialog>
+
+      <Dialog open={open === 'directGuide'} onOpenChange={() => setOpen(null)} title="Direct Backend Integration (Without Gateway)" description="Small changes needed inside your external application backend when not using an API gateway." wide>
+        <div className="space-y-5 text-xs">
+          <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-3 dark:border-blue-500/20 dark:bg-blue-500/10">
+            <p className="font-semibold text-blue-900 dark:text-blue-200">Option A: Embedded SDK (Recommended — no separate RBAC server needed)</p>
+            <p className="mt-1 muted">Add these lines in your external FastAPI backend. It creates an isolated <span className="font-mono">rbac.*</span> schema in your app database, auto-discovers routes on startup, enforces fail-closed RBAC, and exposes <span className="font-mono">/rbac/api/v1/*</span> for custom UIs.</p>
+            <div className="relative mt-2">
+              <pre className="overflow-x-auto rounded-md bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100">{EMBEDDED_SDK_SNIPPET}</pre>
+              <Button size="sm" className="absolute right-2 top-2" onClick={() => copySnippet(EMBEDDED_SDK_SNIPPET, 'Embedded SDK snippet')}><Copy size={12} />Copy</Button>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+            <p className="font-semibold">Option B: External Control Plane Middleware (Any language / framework)</p>
+            <p className="mt-1 muted">Keep using this central RBAC console by importing endpoints from your backend <span className="font-mono">/openapi.json</span> (or <span className="font-mono">/discovery/bulk-import</span>) and calling the decision API from middleware.</p>
+            <div className="relative mt-2">
+              <pre className="overflow-x-auto rounded-md bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100">{MIDDLEWARE_PUSH_SNIPPET}</pre>
+              <Button size="sm" className="absolute right-2 top-2" onClick={() => copySnippet(MIDDLEWARE_PUSH_SNIPPET, 'Middleware snippet')}><Copy size={12} />Copy</Button>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <Button variant="primary" onClick={() => setOpen(null)}>Done</Button>
+          </div>
         </div>
       </Dialog>
 
@@ -284,7 +391,12 @@ export function DiscoveryPage() {
         <div className="space-y-4">
           <div className="flex gap-2">
             <Button size="sm" variant={bulkMode === 'per-endpoint' ? 'primary' : 'secondary'} onClick={() => setBulkMode('per-endpoint')}>Per-endpoint actions (recommended)</Button>
-            <Button size="sm" variant={bulkMode === 'same' ? 'primary' : 'secondary'} onClick={() => setBulkMode('same')}>Same action for all</Button>
+            <Button size="sm" variant={bulkMode === 'same' ? 'primary' : 'secondary'} onClick={() => {
+              setBulkMode('same')
+              if (bulkResource && !bulkAction && bulkActions.length > 0) {
+                setBulkAction(bulkActions.includes('read') ? 'read' : bulkActions[0])
+              }
+            }}>Same action for all</Button>
           </div>
 
           <Field label="Resource">
@@ -319,10 +431,10 @@ export function DiscoveryPage() {
               <div className="max-h-32 overflow-y-auto rounded-md border border-slate-200 p-3 text-xs dark:border-slate-700">
                 {selectedRows.map(item => <div key={item.id} className="py-1 font-mono">{item.method} {item.path}</div>)}
               </div>
-              <Field label="Action">
-                <select className="field" value={bulkAction} onChange={e => setBulkAction(e.target.value)} disabled={!bulkResource}>
+              <Field label="Action" hint={bulkResource && !bulkActions.length ? 'This resource has no actions defined yet.' : !bulkAction ? 'Choose an action to enable bulk mapping.' : undefined}>
+                <select className="field" value={bulkAction} onChange={e => setBulkAction(e.target.value)} disabled={!bulkResource || !bulkActions.length}>
                   <option value="">Choose an action</option>
-                  {bulkActions.map(item => <option key={item}>{item}</option>)}
+                  {bulkActions.map(item => <option key={item} value={item}>{item}</option>)}
                 </select>
               </Field>
             </>

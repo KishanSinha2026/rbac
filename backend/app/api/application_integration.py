@@ -387,8 +387,28 @@ def integration_kit(central: Session = Depends(get_central_db), actor: Principal
         f"7. Deploy and test real allow, deny, cross-scope and revocation requests before activating Enforced mode.\n\n"
         f"The health check proves reachability only; configuration is not proof that {frontend or 'the connected application'} has deployed SSO or authorization middleware.\n"
     )
-    files = {"nexyom.env.example": env_file, "docker-compose.override.example.yml": compose,
-             "INTEGRATION.md": doc}
+    files = {
+        "nexyom.env.example": env_file,
+        "docker-compose.override.example.yml": compose,
+        "INTEGRATION.md": doc,
+        "embedded_rbac_example.py": (
+            "# Zero-extra-port embedded mode: copy backend/nexyom_rbac_sdk into your FastAPI project.\n"
+            "import os\n"
+            "from fastapi import FastAPI\n"
+            "from nexyom_rbac_sdk import EmbeddedRBAC, RBACConfig\n\n"
+            "app = FastAPI()\n"
+            "rbac = EmbeddedRBAC(RBACConfig(\n"
+            "    database_url=os.environ['DATABASE_URL'],  # uses dedicated `rbac.*` schema inside your own DB\n"
+            "    schema=os.environ.get('RBAC_DB_SCHEMA', 'rbac'),\n"
+            f"    jwt_issuer={str(auth.get('jwtIssuer') or '')!r},\n"
+            f"    jwt_audience={str(auth.get('jwtAudience') or '')!r},\n"
+            f"    jwks_url={str(auth.get('jwksUrl') or '')!r},\n"
+            "    admin_role='rbac-admin',\n"
+            "))\n"
+            "# Mounts headless Admin API at /rbac/api/v1 (build your own UI) + fail-closed middleware (no :8000 needed!)\n"
+            "rbac.attach(app, include_admin_api=True, enable_middleware=True)\n"
+        ),
+    }
     supported = framework.lower() in {"fastapi", "express", "express.js", "node.js"}
     if framework.lower() == "fastapi":
         files["fastapi_rbac.py"] = """# Install fastapi, pyjwt[crypto], httpx. Bind this dependency to protected routes.

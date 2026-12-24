@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.db import get_central_db
 from app.core.security import Principal, require_admin
-from app.models.central import Application, ApplicationIdentityProvider, IdentityProvider, PlatformAuditLog, PlatformRole, PlatformRoleAssignment, PlatformUser
+from app.models.central import PlatformAuditLog, PlatformRole, PlatformRoleAssignment, PlatformUser
 from app.models.tenant import Scope, ScopeInstance
 from app.services.tenants import tenant_db
 
@@ -65,17 +65,6 @@ def assign_platform_role(body: PlatformAssignmentInput, central: Session = Depen
     central.add(PlatformAuditLog(actor_subject=actor.subject, action="platform-role:assign", target=f"{user.id}:{role.id}", result="Changed"))
     central.commit()
     return {"assigned": True}
-
-
-@router.post("/apps/{app_id}/identity-providers/{provider_id}", status_code=201)
-def attach_identity_provider(app_id: str, provider_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    if not central.get(Application, app_id) or not central.get(IdentityProvider, provider_id):
-        raise HTTPException(status_code=404, detail="Application or provider not found")
-    if central.scalar(select(ApplicationIdentityProvider.id).where(ApplicationIdentityProvider.application_id == app_id, ApplicationIdentityProvider.provider_id == provider_id)):
-        raise HTTPException(status_code=409, detail="Provider already attached")
-    central.add(ApplicationIdentityProvider(application_id=app_id, provider_id=provider_id))
-    central.commit()
-    return {"attached": True}
 
 
 @router.get("/apps/{app_id}/scopes/{scope_id}/instances")

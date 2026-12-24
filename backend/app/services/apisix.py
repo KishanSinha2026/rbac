@@ -7,11 +7,76 @@ import httpx
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.models.tenant import AuditEvent, DiscoverySyncRun, ResourceEndpoint
+from app.models.tenant import Action, AuditEvent, DiscoverySyncRun, Permission, Resource, ResourceAction, ResourceEndpoint
 from app.services.endpoint_rules import is_authentication_endpoint
 
 
 VALID_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+METHOD_ACTION_MAP = {
+    "GET": "read",
+    "POST": "write",
+    "PUT": "update",
+    "PATCH": "update",
+    "DELETE": "delete",
+}
+
+
+def http_method_to_action(method: str) -> str:
+    """Map HTTP verbs to canonical RBAC actions (GET=read, POST=write, PUT/PATCH=update, DELETE=delete)."""
+    return METHOD_ACTION_MAP.get(str(method or "").upper(), "read")
+
+
+def infer_resource_from_path(path: str) -> str | None:
+    """Derive a clean RBAC resource name from a normalized API path (skipping health/auth routes)."""
+    cleaned = normalize_path(path)
+    if is_authentication_endpoint(cleaned) or cleaned in {"/", "/health", "/health/live", "/health/ready", "/api/health"}:
+        return None
+    segments = [s for s in cleaned.split("/") if s and not s.startswith("{")]
+    # Skip common API version/prefix segments
+    while segments and re.match(r"^(api|v\d+)$", segments[0], re.IGNORECASE):
+        segments.pop(0)
+    if not segments:
+        return None
+    return segments[0].lower()
+
+
+def _ensure_resource_action_permission(db: Session, resource_name: str, action_name: str, service_name: str = "") -> str:
+    res = db.scalar(select(Resource).where(Resource.name == resource_name))
+    if not res:
+        res = Resource(
+            name=resource_name,
+            description=f"Auto-discovered from {service_name or 'API discovery'}",
+            status="Active",
+            type="API resource",
+        )
+        db.add(res)
+        db.flush()
+    act = db.scalar(select(Action).where(Action.name == action_name))
+    if not act:
+        act = Action(
+            name=action_name,
+            description=f"HTTP {action_name} operation",
+            status="Active",
+            type="Standard",
+        )
+        db.add(act)
+        db.flush()
+    link = db.scalar(select(ResourceAction).where(ResourceAction.resource_id == res.id, ResourceAction.action_id == act.id))
+    if not link:
+        link = ResourceAction(resource_id=res.id, action_id=act.id)
+        db.add(link)
+        db.flush()
+    perm_name = f"{resource_name}:{action_name}"
+    if not db.scalar(select(Permission).where(Permission.name == perm_name)):
+        db.add(Permission(
+            name=perm_name,
+            resource_action_id=link.id,
+            description=f"Allows {action_name} on {resource_name}",
+            status="Active",
+            type="Resource action",
+        ))
+        db.flush()
+    return link.id
 
 
 def normalize_path(raw: str) -> str:
@@ -143,11 +208,12 @@ def reconcile_discovered_endpoints(
     discovered: list[dict],
     actor_subject: str,
     mark_missing_deprecated: bool = True,
+    auto_map: bool = True,
 ) -> dict:
-    """Normalize, deduplicate, insert/update endpoints, reconcile removed routes, and record sync history."""
+    """Normalize, deduplicate, insert/update endpoints, auto-map HTTP verbs (GET=read, POST=write, PUT/PATCH=update, DELETE=delete), reconcile removed routes, and record sync history."""
     started = time.monotonic()
     now = datetime.now(timezone.utc)
-    created = updated = unchanged = deprecated = 0
+    created = updated = unchanged = deprecated = mapped = 0
     seen_keys: set[tuple[str, str]] = set()
 
     for item in discovered:
@@ -167,12 +233,21 @@ def reconcile_discovered_endpoints(
         fp = endpoint_fingerprint(method, path, operation, service_name or "")
         meta = item.get("metadata_json") or {}
 
+        link_id = None
+        if auto_map:
+            res_name = infer_resource_from_path(path)
+            if res_name:
+                act_name = http_method_to_action(method)
+                link_id = _ensure_resource_action_permission(db, res_name, act_name, service_name or "")
+                mapped += 1
+
         existing = db.scalar(select(ResourceEndpoint).where(ResourceEndpoint.method == method, ResourceEndpoint.path == path))
         if not existing:
             db.add(ResourceEndpoint(
                 method=method,
                 path=path,
                 operation=operation,
+                resource_action_id=link_id,
                 source=source,
                 source_ref=source_ref,
                 service_name=service_name,
@@ -183,9 +258,12 @@ def reconcile_discovered_endpoints(
             ))
             created += 1
         else:
-            changed = (existing.fingerprint != fp) or (existing.sync_status != "Active")
+            needs_map = bool(auto_map and link_id and not existing.resource_action_id)
+            changed = (existing.fingerprint != fp) or (existing.sync_status != "Active") or needs_map
             existing.last_seen_at = now
             existing.sync_status = "Active"
+            if needs_map:
+                existing.resource_action_id = link_id
             if changed:
                 existing.operation = operation
                 existing.source = source if existing.source == "manual" or existing.source == source else existing.source
@@ -240,5 +318,6 @@ def reconcile_discovered_endpoints(
         "updated": updated,
         "deprecated": deprecated,
         "unchanged": unchanged,
+        "mapped": mapped,
         "durationMs": duration_ms,
     }

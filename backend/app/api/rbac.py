@@ -12,6 +12,7 @@ from app.models.tenant import (
     GroupRoleMapping,
     GroupRoleScopeAssignment,
     Permission,
+    Policy,
     Resource,
     ResourceAction,
     ResourceScopeAction,
@@ -39,7 +40,43 @@ class ScopeTypeWrite(BaseModel):
     resolverKey: str = Field(min_length=1, max_length=180)
     parentId: str | None = None
     inheritPermissions: bool = True
-    hierarchyOrder: int = 0
+    hierarchyOrder: int = 1
+    type: str = Field(default="Dynamic", pattern="^(Dynamic|Custom|System)$")
+
+
+class ScopeTypePatch(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=180)
+    description: str | None = None
+    resolverKey: str | None = Field(default=None, min_length=1, max_length=180)
+    parentId: str | None = None
+    inheritPermissions: bool | None = None
+
+
+def _is_system_locked(row) -> bool:
+    return str(getattr(row, "type", "") or "").strip().lower() in {"system", "built-in"}
+
+
+def _compute_depth_map(rows: list) -> dict[str, int]:
+    """Compute 1-indexed hierarchy depth (top/root = 1, child = 2, grandchild = 3, ...) with cycle protection."""
+    by_id = {r.id: r for r in rows}
+    cache_depth: dict[str, int] = {}
+
+    def depth(node_id: str, seen: set[str]) -> int:
+        if node_id in cache_depth:
+            return cache_depth[node_id]
+        if node_id in seen:
+            return 1
+        node = by_id.get(node_id)
+        if not node or not node.parent_id or node.parent_id not in by_id:
+            cache_depth[node_id] = 1
+            return 1
+        d = 1 + depth(node.parent_id, seen | {node_id})
+        cache_depth[node_id] = d
+        return d
+
+    for r in rows:
+        depth(r.id, set())
+    return cache_depth
 
 
 class ScopeInstanceWrite(BaseModel):
@@ -72,6 +109,22 @@ class ResourceScopeToggleWrite(BaseModel):
     scopeIds: list[str]
 
 
+class ScopePolicyWrite(BaseModel):
+    name: str = Field(min_length=2, max_length=180)
+    description: str = ""
+    effect: str = Field(default="Allow", pattern="^(Allow|Deny)$")
+    type: str = Field(default="Scope", pattern="^(Conditional|Unconditional|Scope|Time-based|System)$")
+    priority: int = Field(default=100, ge=1, le=10000)
+    unconditional: bool = True
+    allowWithoutRole: bool = False
+    scopeInstanceId: str | None = None
+    resourceId: str | None = None
+    actionId: str | None = None
+    roleId: str | None = None
+    groupId: str | None = None
+    subjectId: str | None = None
+
+
 def _would_create_cycle(db: Session, model, item_id: str | None, parent_id: str | None) -> bool:
     if not parent_id:
         return False
@@ -93,7 +146,8 @@ def list_scope_types(central: Session = Depends(get_central_db), actor: Principa
     app = ensure_primary_application(central, actor.subject)
     with tenant_db(app.id, central) as db:
         rows = db.scalars(select(ScopeType).order_by(ScopeType.hierarchy_order.asc(), ScopeType.name.asc())).all()
-        return [
+        depths = _compute_depth_map(rows)
+        items = [
             {
                 "id": r.id,
                 "name": r.name,
@@ -101,38 +155,80 @@ def list_scope_types(central: Session = Depends(get_central_db), actor: Principa
                 "resolverKey": r.resolver_key,
                 "parentId": r.parent_id,
                 "inheritPermissions": r.inherit_permissions,
-                "hierarchyOrder": r.hierarchy_order,
+                "hierarchyOrder": depths.get(r.id, 1),
+                "level": depths.get(r.id, 1),
+                "type": r.type,
+                "isSystem": _is_system_locked(r),
                 "status": r.status,
             }
             for r in rows
         ]
+        items.sort(key=lambda x: (x["level"], x["name"].lower()))
+        return items
 
 
 @router.post("/scope-types", status_code=201)
 def create_scope_type(body: ScopeTypeWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
     with tenant_db(app.id, central) as db:
-        if body.parentId and not db.get(ScopeType, body.parentId):
-            raise HTTPException(status_code=422, detail="Parent scope type not found")
+        all_types = db.scalars(select(ScopeType)).all()
+        depths = _compute_depth_map(all_types)
+        level = 1
+        if body.parentId:
+            if not db.get(ScopeType, body.parentId):
+                raise HTTPException(status_code=422, detail="Parent scope type not found")
+            level = depths.get(body.parentId, 1) + 1
         row = ScopeType(
             name=body.name,
             description=body.description,
             resolver_key=body.resolverKey,
             parent_id=body.parentId,
             inherit_permissions=body.inheritPermissions,
-            hierarchy_order=body.hierarchyOrder,
+            hierarchy_order=level,
             status="Active",
-            type="Dynamic",
+            type=body.type,
         )
         db.add(row)
         try:
             db.flush()
-            db.add(AuditEvent(actor=actor.subject, action="scope-type:create", target=row.id, result="Changed", source="Admin API", category="RBAC"))
+            db.add(AuditEvent(actor=actor.subject, action="scope-type:create", target=row.id, result="Changed", source="Admin API", category="RBAC", metadata_json={"level": level}))
             db.commit()
         except IntegrityError as exc:
             db.rollback()
             raise HTTPException(status_code=409, detail="Scope type already exists") from exc
-        return {"id": row.id, "name": row.name}
+        return {"id": row.id, "name": row.name, "level": level, "hierarchyOrder": level, "type": row.type, "isSystem": _is_system_locked(row)}
+
+
+@router.patch("/scope-types/{type_id}")
+def update_scope_type(type_id: str, body: ScopeTypePatch, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        row = db.get(ScopeType, type_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Scope type not found")
+        if _is_system_locked(row):
+            raise HTTPException(status_code=403, detail="System scope types cannot be edited")
+        if body.parentId is not None:
+            if body.parentId and not db.get(ScopeType, body.parentId):
+                raise HTTPException(status_code=422, detail="Parent scope type not found")
+            if _would_create_cycle(db, ScopeType, row.id, body.parentId or None):
+                raise HTTPException(status_code=422, detail="Hierarchy cycle detected")
+            row.parent_id = body.parentId or None
+        if body.name is not None:
+            row.name = body.name.strip()
+        if body.description is not None:
+            row.description = body.description.strip()
+        if body.resolverKey is not None:
+            row.resolver_key = body.resolverKey.strip()
+        if body.inheritPermissions is not None:
+            row.inherit_permissions = body.inheritPermissions
+        all_types = db.scalars(select(ScopeType)).all()
+        depths = _compute_depth_map(all_types)
+        row.hierarchy_order = depths.get(row.id, 1)
+        db.add(AuditEvent(actor=actor.subject, action="scope-type:update", target=row.id, result="Changed", source="Admin API", category="RBAC", metadata_json={"level": row.hierarchy_order}))
+        cache.invalidate_app(app.id)
+        db.commit()
+        return {"id": row.id, "name": row.name, "level": row.hierarchy_order, "hierarchyOrder": row.hierarchy_order, "isSystem": False}
 
 
 @router.delete("/scope-types/{type_id}")
@@ -142,7 +238,7 @@ def delete_scope_type(type_id: str, central: Session = Depends(get_central_db), 
         row = db.get(ScopeType, type_id)
         if not row:
             raise HTTPException(status_code=404, detail="Scope type not found")
-        if row.type in {"System", "Built-in"}:
+        if _is_system_locked(row):
             raise HTTPException(status_code=403, detail="System scope types cannot be deleted")
         db.delete(row)
         db.add(AuditEvent(actor=actor.subject, action="scope-type:delete", target=type_id, result="Changed", source="Admin API", category="RBAC"))
@@ -154,10 +250,13 @@ def delete_scope_type(type_id: str, central: Session = Depends(get_central_db), 
 def list_primary_scope_instances(scope_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
     with tenant_db(app.id, central) as db:
-        if not db.get(Scope, scope_id):
+        scope = db.get(Scope, scope_id)
+        if not scope:
             raise HTTPException(status_code=404, detail="Scope not found")
         rows = db.scalars(select(ScopeInstance).where(ScopeInstance.scope_id == scope_id).order_by(ScopeInstance.value.asc())).all()
-        return [
+        depths = _compute_depth_map(rows)
+        is_sys = _is_system_locked(scope)
+        items = [
             {
                 "id": r.id,
                 "scopeId": r.scope_id,
@@ -165,18 +264,25 @@ def list_primary_scope_instances(scope_id: str, central: Session = Depends(get_c
                 "displayName": r.display_name or r.value,
                 "parentId": r.parent_id,
                 "inheritFromParent": r.inherit_from_parent,
+                "level": depths.get(r.id, 1),
+                "isSystem": is_sys,
                 "metadata": r.metadata_json or {},
             }
             for r in rows
         ]
+        items.sort(key=lambda x: (x["level"], x["value"].lower()))
+        return items
 
 
 @router.post("/scopes/{scope_id}/instances", status_code=201)
 def create_primary_scope_instance(scope_id: str, body: ScopeInstanceWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
     with tenant_db(app.id, central) as db:
-        if not db.get(Scope, scope_id):
+        scope = db.get(Scope, scope_id)
+        if not scope:
             raise HTTPException(status_code=404, detail="Scope not found")
+        if _is_system_locked(scope):
+            raise HTTPException(status_code=403, detail="System-level scopes cannot be modified")
         if body.parentId:
             parent = db.get(ScopeInstance, body.parentId)
             if not parent:
@@ -207,20 +313,25 @@ def create_primary_scope_instance(scope_id: str, body: ScopeInstanceWrite, centr
 def list_all_scope_instances(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
     with tenant_db(app.id, central) as db:
-        scopes = {s.id: s.name for s in db.scalars(select(Scope)).all()}
+        scopes_by_id = {s.id: s for s in db.scalars(select(Scope)).all()}
         rows = db.scalars(select(ScopeInstance).order_by(ScopeInstance.value.asc())).all()
-        return [
+        depths = _compute_depth_map(rows)
+        items = [
             {
                 "id": r.id,
                 "scopeId": r.scope_id,
-                "scopeName": scopes.get(r.scope_id, ""),
+                "scopeName": scopes_by_id[r.scope_id].name if r.scope_id in scopes_by_id else "",
                 "value": r.value,
                 "displayName": r.display_name or r.value,
                 "parentId": r.parent_id,
                 "inheritFromParent": r.inherit_from_parent,
+                "level": depths.get(r.id, 1),
+                "isSystem": _is_system_locked(scopes_by_id.get(r.scope_id)),
             }
             for r in rows
         ]
+        items.sort(key=lambda x: (x["level"], x["value"].lower()))
+        return items
 
 
 @router.delete("/scope-instances/{instance_id}")
@@ -230,6 +341,9 @@ def delete_scope_instance(instance_id: str, central: Session = Depends(get_centr
         row = db.get(ScopeInstance, instance_id)
         if not row:
             raise HTTPException(status_code=404, detail="Scope instance not found")
+        scope = db.get(Scope, row.scope_id)
+        if scope and _is_system_locked(scope):
+            raise HTTPException(status_code=403, detail="System-level scope instances cannot be deleted")
         if scope_instance_has_immutable_references(db, instance_id):
             db.add(AuditEvent(actor=actor.subject, action="scope-instance:delete-blocked-immutable", target=instance_id, result="Denied", source="Admin API", category="Security"))
             db.commit()
@@ -277,6 +391,15 @@ def set_resource_scope_actions(body: ResourceScopeToggleWrite, central: Session 
     with tenant_db(app.id, central) as db:
         if not db.get(ResourceAction, body.resourceActionId):
             raise HTTPException(status_code=404, detail="Resource-action pair not found")
+        existing_scope_ids = {
+            t.scope_id for t in db.scalars(select(ResourceScopeAction).where(ResourceScopeAction.resource_action_id == body.resourceActionId)).all()
+        }
+        next_scope_ids = set(body.scopeIds)
+        changed_ids = existing_scope_ids.symmetric_difference(next_scope_ids)
+        for cid in changed_ids:
+            sc = db.get(Scope, cid)
+            if sc and _is_system_locked(sc):
+                raise HTTPException(status_code=403, detail=f"System-level scope '{sc.name}' permissions cannot be modified")
         db.query(ResourceScopeAction).filter(ResourceScopeAction.resource_action_id == body.resourceActionId).delete()
         for sid in dict.fromkeys(body.scopeIds):
             if not db.get(Scope, sid):
@@ -494,3 +617,126 @@ def remove_group_membership(membership_id: str, central: Session = Depends(get_c
         cache.invalidate_app(app.id)
         db.commit()
     return {"success": True}
+
+
+@router.get("/scopes/{scope_id}/policies")
+def list_scope_policies(scope_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        scope = db.get(Scope, scope_id)
+        if not scope:
+            raise HTTPException(status_code=404, detail="Scope not found")
+        instance_map = {
+            i.id: (i.display_name or i.value)
+            for i in db.scalars(select(ScopeInstance).where(ScopeInstance.scope_id == scope_id)).all()
+        }
+        roles = {r.id: r.name for r in db.scalars(select(Role)).all()}
+        groups = {g.id: g.name for g in db.scalars(select(Group)).all()}
+        resources = {r.id: r.name for r in db.scalars(select(Resource)).all()}
+        actions = {a.id: a.name for a in db.scalars(select(Action)).all()}
+        rows = [
+            p for p in db.scalars(select(Policy).order_by(Policy.priority.asc(), Policy.name.asc())).all()
+            if p.scope_id == scope_id or (p.scope_instance_id and p.scope_instance_id in instance_map)
+        ]
+        return [
+            {
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+                "effect": p.effect,
+                "type": p.type,
+                "isSystem": _is_system_locked(p),
+                "priority": p.priority,
+                "unconditional": p.unconditional,
+                "allowWithoutRole": p.allow_without_role,
+                "status": p.status,
+                "scopeId": p.scope_id,
+                "scopeInstanceId": p.scope_instance_id,
+                "scopeInstanceLabel": instance_map.get(p.scope_instance_id) if p.scope_instance_id else "All instances",
+                "resourceName": resources.get(p.resource_id) if p.resource_id else "All resources",
+                "actionName": actions.get(p.action_id) if p.action_id else "All actions",
+                "roleName": roles.get(p.role_id) if p.role_id else None,
+                "groupName": groups.get(p.group_id) if p.group_id else None,
+                "subjectId": p.subject_id,
+            }
+            for p in rows
+        ]
+
+
+@router.post("/scopes/{scope_id}/policies", status_code=201)
+def create_scope_policy(scope_id: str, body: ScopePolicyWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        scope = db.get(Scope, scope_id)
+        if not scope:
+            raise HTTPException(status_code=404, detail="Scope not found")
+        if _is_system_locked(scope):
+            raise HTTPException(status_code=403, detail="System-level scopes cannot be modified")
+        if body.scopeInstanceId:
+            inst = db.get(ScopeInstance, body.scopeInstanceId)
+            if not inst or inst.scope_id != scope_id:
+                raise HTTPException(status_code=422, detail="Scope instance does not belong to this scope")
+        if body.resourceId and not db.get(Resource, body.resourceId):
+            raise HTTPException(status_code=422, detail="Unknown resource")
+        if body.actionId and not db.get(Action, body.actionId):
+            raise HTTPException(status_code=422, detail="Unknown action")
+        if body.roleId and not db.get(Role, body.roleId):
+            raise HTTPException(status_code=422, detail="Unknown role")
+        if body.groupId and not db.get(Group, body.groupId):
+            raise HTTPException(status_code=422, detail="Unknown group")
+        row = Policy(
+            name=body.name.strip(),
+            description=body.description.strip(),
+            effect=body.effect,
+            priority=body.priority,
+            unconditional=body.unconditional,
+            allow_without_role=body.allowWithoutRole,
+            status="Active",
+            type=body.type,
+            scope_id=scope_id,
+            scope_instance_id=body.scopeInstanceId or None,
+            resource_id=body.resourceId or None,
+            action_id=body.actionId or None,
+            role_id=body.roleId or None,
+            group_id=body.groupId or None,
+            subject_id=(body.subjectId or "").strip() or None,
+        )
+        db.add(row)
+        db.flush()
+        db.add(AuditEvent(
+            actor=actor.subject,
+            action="scope-policy:create",
+            target=f"{scope.name}:{row.name}",
+            result="Changed",
+            source="Admin API",
+            category="RBAC",
+            policy_id=row.id,
+        ))
+        cache.invalidate_app(app.id)
+        db.commit()
+        return {"id": row.id, "name": row.name, "effect": row.effect, "type": row.type, "isSystem": _is_system_locked(row)}
+
+
+@router.delete("/scopes/{scope_id}/policies/{policy_id}")
+def delete_scope_policy(scope_id: str, policy_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = ensure_primary_application(central, actor.subject)
+    with tenant_db(app.id, central) as db:
+        row = db.get(Policy, policy_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Policy not found")
+        belongs = row.scope_id == scope_id
+        if not belongs and row.scope_instance_id:
+            inst = db.get(ScopeInstance, row.scope_instance_id)
+            belongs = bool(inst and inst.scope_id == scope_id)
+        if not belongs:
+            raise HTTPException(status_code=404, detail="Policy does not belong to this scope")
+        if _is_system_locked(row):
+            raise HTTPException(status_code=403, detail="System policies cannot be deleted")
+        scope = db.get(Scope, scope_id)
+        if scope and _is_system_locked(scope):
+            raise HTTPException(status_code=403, detail="System-level scope policies cannot be deleted")
+        db.delete(row)
+        db.add(AuditEvent(actor=actor.subject, action="scope-policy:delete", target=policy_id, result="Changed", source="Admin API", category="RBAC", policy_id=policy_id))
+        cache.invalidate_app(app.id)
+        db.commit()
+    return {"deleted": True, "id": policy_id}

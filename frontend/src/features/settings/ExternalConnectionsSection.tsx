@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookOpen,
+  Check,
   CheckCircle2,
+  ChevronDown,
   Cloud,
   GitBranch,
   KeyRound,
   Layers,
   Loader2,
   Save,
+  Search,
   Trash2,
   XCircle,
   Zap,
@@ -17,20 +20,163 @@ import { useUI } from '../../app/store'
 import { api } from '../../lib/api'
 import type { ExternalConnectionProvider, ExternalConnectionRecord } from '../../lib/types'
 
-const AWS_REGIONS = [
-  'us-east-1',
-  'us-east-2',
-  'us-west-1',
-  'us-west-2',
-  'eu-west-1',
-  'eu-west-2',
-  'eu-central-1',
-  'ap-south-1',
-  'ap-southeast-1',
-  'ap-southeast-2',
-  'ap-northeast-1',
-  'ca-central-1',
+interface AwsRegionOption {
+  code: string
+  label: string
+  group: string
+}
+
+const AWS_REGIONS: AwsRegionOption[] = [
+  // North America
+  { code: 'us-east-1', label: 'US East (N. Virginia)', group: 'North America' },
+  { code: 'us-east-2', label: 'US East (Ohio)', group: 'North America' },
+  { code: 'us-west-1', label: 'US West (N. California)', group: 'North America' },
+  { code: 'us-west-2', label: 'US West (Oregon)', group: 'North America' },
+  { code: 'ca-central-1', label: 'Canada (Central)', group: 'North America' },
+  { code: 'ca-west-1', label: 'Canada West (Calgary)', group: 'North America' },
+  { code: 'mx-central-1', label: 'Mexico (Central)', group: 'North America' },
+  // South America
+  { code: 'sa-east-1', label: 'South America (São Paulo)', group: 'South America' },
+  // Europe
+  { code: 'eu-central-1', label: 'Europe (Frankfurt)', group: 'Europe' },
+  { code: 'eu-central-2', label: 'Europe (Zurich)', group: 'Europe' },
+  { code: 'eu-west-1', label: 'Europe (Ireland)', group: 'Europe' },
+  { code: 'eu-west-2', label: 'Europe (London)', group: 'Europe' },
+  { code: 'eu-west-3', label: 'Europe (Paris)', group: 'Europe' },
+  { code: 'eu-south-1', label: 'Europe (Milan)', group: 'Europe' },
+  { code: 'eu-south-2', label: 'Europe (Spain)', group: 'Europe' },
+  { code: 'eu-north-1', label: 'Europe (Stockholm)', group: 'Europe' },
+  // Middle East & Africa
+  { code: 'il-central-1', label: 'Israel (Tel Aviv)', group: 'Middle East & Africa' },
+  { code: 'me-south-1', label: 'Middle East (Bahrain)', group: 'Middle East & Africa' },
+  { code: 'me-central-1', label: 'Middle East (UAE)', group: 'Middle East & Africa' },
+  { code: 'af-south-1', label: 'Africa (Cape Town)', group: 'Middle East & Africa' },
+  // Asia Pacific
+  { code: 'ap-south-1', label: 'Asia Pacific (Mumbai, India)', group: 'Asia Pacific' },
+  { code: 'ap-south-2', label: 'Asia Pacific (Hyderabad, India)', group: 'Asia Pacific' },
+  { code: 'ap-southeast-1', label: 'Asia Pacific (Singapore)', group: 'Asia Pacific' },
+  { code: 'ap-southeast-2', label: 'Asia Pacific (Sydney)', group: 'Asia Pacific' },
+  { code: 'ap-southeast-3', label: 'Asia Pacific (Jakarta)', group: 'Asia Pacific' },
+  { code: 'ap-southeast-4', label: 'Asia Pacific (Melbourne)', group: 'Asia Pacific' },
+  { code: 'ap-southeast-5', label: 'Asia Pacific (Malaysia)', group: 'Asia Pacific' },
+  { code: 'ap-southeast-6', label: 'Asia Pacific (New Zealand)', group: 'Asia Pacific' },
+  { code: 'ap-southeast-7', label: 'Asia Pacific (Thailand)', group: 'Asia Pacific' },
+  { code: 'ap-northeast-1', label: 'Asia Pacific (Tokyo)', group: 'Asia Pacific' },
+  { code: 'ap-northeast-2', label: 'Asia Pacific (Seoul)', group: 'Asia Pacific' },
+  { code: 'ap-northeast-3', label: 'Asia Pacific (Osaka)', group: 'Asia Pacific' },
+  { code: 'ap-east-1', label: 'Asia Pacific (Hong Kong)', group: 'Asia Pacific' },
+  { code: 'ap-east-2', label: 'Asia Pacific (Taipei)', group: 'Asia Pacific' },
+  // GovCloud
+  { code: 'us-gov-east-1', label: 'AWS GovCloud (US-East)', group: 'GovCloud' },
+  { code: 'us-gov-west-1', label: 'AWS GovCloud (US-West)', group: 'GovCloud' },
+  // China
+  { code: 'cn-north-1', label: 'China (Beijing)', group: 'China' },
+  { code: 'cn-northwest-1', label: 'China (Ningxia)', group: 'China' },
 ]
+
+function AwsRegionPicker({ value, onChange }: { value: string; onChange: (code: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const containerRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const handleClickOutside = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false)
+      }
+    }
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', handleClickOutside)
+    document.addEventListener('keydown', handleEscape)
+    inputRef.current?.focus()
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+      document.removeEventListener('keydown', handleEscape)
+    }
+  }, [open])
+
+  const selected = AWS_REGIONS.find(r => r.code === value)
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return AWS_REGIONS
+    return AWS_REGIONS.filter(r =>
+      r.code.toLowerCase().includes(q) ||
+      r.label.toLowerCase().includes(q) ||
+      r.group.toLowerCase().includes(q),
+    )
+  }, [query])
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        onClick={() => { setOpen(curr => !curr); setQuery('') }}
+        className="field flex w-full items-center justify-between gap-2 text-left"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+      >
+        <span className="truncate text-xs">
+          <span className="font-mono font-semibold">{value}</span>
+          {selected && <span className="ml-2 muted">— {selected.label}</span>}
+        </span>
+        <ChevronDown size={14} className={`shrink-0 text-slate-400 transition ${open ? 'rotate-180' : ''}`} />
+      </button>
+
+      {open && (
+        <div className="absolute left-0 right-0 z-50 mt-1 overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-[#0f1d32]">
+          <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
+            <Search size={14} className="shrink-0 text-slate-400" />
+            <input
+              ref={inputRef}
+              type="text"
+              className="w-full bg-transparent text-xs outline-none placeholder:text-slate-400"
+              placeholder="Search code or location (e.g. mumbai, eu-, gov)..."
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+            />
+            <span className="shrink-0 text-[10px] font-medium muted">{filtered.length}/{AWS_REGIONS.length}</span>
+          </div>
+          <div role="listbox" className="max-h-64 overflow-y-auto p-1">
+            {filtered.length === 0 ? (
+              <p className="px-3 py-4 text-center text-xs muted">No matching AWS region found.</p>
+            ) : (
+              filtered.map(region => {
+                const active = region.code === value
+                return (
+                  <button
+                    key={region.code}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    onClick={() => { onChange(region.code); setOpen(false); setQuery('') }}
+                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition ${
+                      active
+                        ? 'bg-blue-600 text-white'
+                        : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="font-mono font-semibold">{region.code}</span>
+                      <span className={`ml-2 ${active ? 'text-blue-100' : 'muted'}`}>{region.label}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span className={`text-[10px] ${active ? 'text-blue-100' : 'muted'}`}>{region.group}</span>
+                      {active && <Check size={13} />}
+                    </div>
+                  </button>
+                )
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
 
 const PROVIDER_META: Record<
   ExternalConnectionProvider,
@@ -482,18 +628,11 @@ function ConnectionCard({ record, onUpdated }: ConnectionCardProps) {
               <option value="assume_role">IAM Access Key + Assume Role (STS)</option>
             </select>
           </Field>
-          <Field label="AWS region">
-            <select
-              className="field"
+          <Field label="AWS region" hint={`${AWS_REGIONS.length} AWS regions (commercial, GovCloud, China)`}>
+            <AwsRegionPicker
               value={config.region || 'us-east-1'}
-              onChange={event => updateConfig('region', event.target.value)}
-            >
-              {AWS_REGIONS.map(region => (
-                <option key={region} value={region}>
-                  {region}
-                </option>
-              ))}
-            </select>
+              onChange={code => updateConfig('region', code)}
+            />
           </Field>
           <Field
             label={<SecretLabel text="Access Key ID" saved={record.secrets.hasAccessKeyId} hint={record.secrets.accessKeyIdHint} />}

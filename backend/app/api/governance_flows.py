@@ -552,8 +552,14 @@ def list_role_policies(role_id: str, central: Session = Depends(get_central_db),
 def attach_role_policy(role_id: str, body: RolePolicyAttach, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
     with tenant_db(app.id, central) as db:
-        if not db.get(Role, role_id) or not db.get(Policy, body.policyId):
+        role = db.get(Role, role_id)
+        policy = db.get(Policy, body.policyId)
+        if not role or not policy:
             raise HTTPException(status_code=404, detail="Role or policy not found")
+        if role.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System roles cannot be modified")
+        if policy.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System policies cannot be modified")
         existing = db.scalar(select(RolePolicy.id).where(RolePolicy.role_id == role_id, RolePolicy.policy_id == body.policyId))
         if existing:
             raise HTTPException(status_code=409, detail="Policy is already attached to this role")
@@ -569,6 +575,12 @@ def attach_role_policy(role_id: str, body: RolePolicyAttach, central: Session = 
 def detach_role_policy(role_id: str, policy_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
     with tenant_db(app.id, central) as db:
+        role = db.get(Role, role_id)
+        policy = db.get(Policy, policy_id)
+        if role and role.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System roles cannot be modified")
+        if policy and policy.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System policies cannot be modified")
         row = db.scalar(select(RolePolicy).where(RolePolicy.role_id == role_id, RolePolicy.policy_id == policy_id))
         if not row:
             raise HTTPException(status_code=404, detail="Role-policy link not found")

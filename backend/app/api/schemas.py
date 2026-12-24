@@ -198,6 +198,12 @@ class OpenAPIImport(BaseModel):
     document: dict[str, Any]
 
 
+class OpenAPIUrlImport(BaseModel):
+    appId: str = "primary"
+    url: str = Field(min_length=8, max_length=500)
+    verifyTls: bool = True
+
+
 class DecisionRequest(BaseModel):
     appId: str
     principal: str = Field(min_length=1)

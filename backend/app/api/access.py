@@ -176,26 +176,91 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
 @router.get("/gateway/apisix/authorize", operation_id="apisix_forward_auth_get")
 @router.post("/gateway/apisix/authorize", operation_id="apisix_forward_auth_post")
 def apisix_forward_auth(request: Request, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
-    """Optional Apache APISIX forward-auth endpoint. Returns 200 for ALLOW, 403 for DENY, 503 if unavailable."""
+    """Optional Apache APISIX forward-auth endpoint. Returns 200 for ALLOW, 403 for DENY/unmapped, 503 if RBAC/cache/DB is unavailable."""
     orig_method = request.headers.get("X-Forwarded-Method") or request.method
     orig_path = request.headers.get("X-Forwarded-Uri") or request.headers.get("X-Original-URI") or request.url.path
     scope = request.headers.get("X-RBAC-Scope", "")
-    app = ensure_primary_application(central)
+    try:
+        app = ensure_primary_application(central)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Authorization service unavailable") from exc
     if app.enforcement_mode == "Disabled":
         return {"decision": "ALLOW", "mode": "Disabled", "note": "Enforcement is disabled; request observed only."}
-    with tenant_db(app.id, central) as db:
-        resource, action, _ = resolve_endpoint_action(db, orig_method, orig_path)
-        if not resource or not action:
-            if app.enforcement_mode == "Shadow":
-                return {"decision": "DENY", "mode": "Shadow", "reason": "Unmapped endpoint (shadow allow)"}
-            raise HTTPException(status_code=403, detail=f"Endpoint {orig_method} {orig_path} is not mapped")
-        dec_req = DecisionRequest(appId=app.id, principal=actor.subject, resource=resource.name, action=action.name, scope=scope)
-        result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=actor.claims.get("iss"))
-        db.add(AuthorizationDecision(subject=actor.subject, resource=resource.name, action=action.name, scope=scope, method=orig_method.upper(), path=orig_path, decision=result.decision, reason=result.reason, policy_id=policy_id, enforcement_mode=app.enforcement_mode))
-        db.commit()
-        if result.decision != "ALLOW" and app.enforcement_mode == "Enforced":
-            raise HTTPException(status_code=403, detail=result.reason)
-        return {"decision": result.decision, "mode": app.enforcement_mode, "resource": resource.name, "action": action.name, "reason": result.reason}
+    try:
+        with tenant_db(app.id, central) as db:
+            resource, action, _ = resolve_endpoint_action(db, orig_method, orig_path)
+            if not resource or not action:
+                db.add(AuthorizationDecision(
+                    actor=actor.subject,
+                    subject=actor.subject,
+                    tenant_key=actor.tenant_id,
+                    resource="unmapped",
+                    action=orig_method.upper(),
+                    scope=scope,
+                    method=orig_method.upper(),
+                    path=orig_path,
+                    decision="DENY",
+                    reason=f"Endpoint {orig_method} {orig_path} is not mapped",
+                    enforcement_mode=app.enforcement_mode,
+                ))
+                db.add(AuditEvent(
+                    actor=actor.subject,
+                    subject=actor.subject,
+                    tenant_key=actor.tenant_id,
+                    action=f"{orig_method.upper()} {orig_path}",
+                    target=scope,
+                    result="Denied",
+                    source="APISIX Gateway",
+                    category="Authorization",
+                ))
+                db.commit()
+                if app.enforcement_mode == "Shadow":
+                    return {"decision": "DENY", "mode": "Shadow", "reason": "Unmapped endpoint (shadow allow)"}
+                raise HTTPException(status_code=403, detail=f"Access denied: endpoint {orig_method} {orig_path} is not mapped or granted")
+            dec_req = DecisionRequest(appId=app.id, principal=actor.subject, resource=resource.name, action=action.name, scope=scope)
+            verified_issuer = actor.claims.get("iss")
+            cache_key = cache.key(app.id, actor.subject, resource.name, action.name, scope, extra=verified_issuer or "")
+            cached = cache.get(cache_key, app_id=app.id)
+            if cached:
+                result = DecisionResponse.model_validate(cached)
+                policy_id = None
+            else:
+                result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer)
+                cache.set(cache_key, result.model_dump())
+            db.add(AuthorizationDecision(
+                actor=actor.subject,
+                subject=actor.subject,
+                tenant_key=actor.tenant_id,
+                resource=resource.name,
+                action=action.name,
+                scope=scope,
+                method=orig_method.upper(),
+                path=orig_path,
+                decision=result.decision,
+                reason=result.reason,
+                policy_id=policy_id,
+                cache_hit=bool(cached),
+                enforcement_mode=app.enforcement_mode,
+            ))
+            db.add(AuditEvent(
+                actor=actor.subject,
+                subject=actor.subject,
+                tenant_key=actor.tenant_id,
+                policy_id=policy_id,
+                action=f"{resource.name}:{action.name}",
+                target=f"{orig_method.upper()} {orig_path}",
+                result="Allowed" if result.decision == "ALLOW" else "Denied",
+                source="APISIX Gateway",
+                category="Authorization",
+            ))
+            db.commit()
+            if result.decision != "ALLOW" and app.enforcement_mode == "Enforced":
+                raise HTTPException(status_code=403, detail=result.reason)
+            return {"decision": result.decision, "mode": app.enforcement_mode, "resource": resource.name, "action": action.name, "reason": result.reason}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Authorization service unavailable") from exc
 
 
 @router.post("/simulate", response_model=DecisionResponse)
@@ -275,8 +340,10 @@ def grant_permission(app_id: str, body: PermissionGrantWrite, central: Session =
     resolved = resolve_app_id(app_id, central)
     with tenant_db(resolved, central) as db:
         role, permission = db.get(Role, body.role_id), db.get(Permission, body.permission_id)
-        if not role or not permission or role.type == "System":
+        if not role or not permission:
             raise HTTPException(status_code=422, detail="Invalid role or permission")
+        if role.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System roles cannot be modified")
         db.add(RolePermission(role_id=role.id, permission_id=permission.id))
         db.add(AuditEvent(actor=actor.subject, action="role-permission:grant", target=f"{role.id}:{permission.id}", result="Changed", source="Admin API", category="RBAC"))
         cache.invalidate_app(resolved)

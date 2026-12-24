@@ -18,7 +18,7 @@ from app.services.tenants import ensure_primary_application, provision_database,
 from app.services.vault_client import build_outbound_auth_headers
 
 
-CENTRAL_MODELS = {"applications": c.Application, "identity-providers": c.IdentityProvider, "integrations": c.IntegrationConfig}
+CENTRAL_MODELS = {"applications": c.Application, "identity-providers": c.IdentityProvider}
 TENANT_MODELS = {"users": t.User, "groups": t.Group, "roles": t.Role, "permissions": t.Permission, "resources": t.Resource, "scopes": t.Scope, "policies": t.Policy}
 ALL_KINDS = set(CENTRAL_MODELS) | set(TENANT_MODELS)
 
@@ -219,8 +219,6 @@ def list_records(kind: str, app_id: str | None, central: Session, page: int, pag
 
     if kind in CENTRAL_MODELS:
         stmt = select(model)
-        if kind == "integrations" and app_id and app_id not in {"global", "default", "primary"}:
-            stmt = stmt.where(model.application_id == app_id)
         if search:
             stmt = stmt.where(model.name.ilike(f"%{search}%"))
         if status:
@@ -450,7 +448,7 @@ def create_record(kind: str, body: RecordWrite, central: Session, actor: Princip
         return serialize(item, item.id)
 
     if kind in CENTRAL_MODELS:
-        app_id = resolve_app_id(body.appId, central) if kind == "integrations" else "global"
+        app_id = "global"
         item = model()
         broker = None
         representation = None
@@ -458,8 +456,6 @@ def create_record(kind: str, body: RecordWrite, central: Session, actor: Princip
             item.alias = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-")[:110]
             broker = IdentityBroker()
             representation, issuer, callback = broker.prepare(item.alias, body.name, body.type, body.config, str(body.config.get("clientSecret") or ""), body.status)
-        if kind == "integrations":
-            item.application_id = app_id
         _apply(item, data)
         if kind == "identity-providers":
             item.config = {**item.config, "url": issuer, "brokerCallbackUrl": callback}
@@ -526,7 +522,7 @@ def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, cen
     data = body.model_dump(exclude_unset=True)
     if kind in CENTRAL_MODELS:
         item = central.get(model, id)
-        if not item or (kind == "integrations" and app_id not in (None, "global", "primary", "default", item.application_id)):
+        if not item:
             raise HTTPException(status_code=404, detail="Record not found")
         if kind == "applications" and "config" in data:
             data["config"] = _application_config({**(item.config or {}), **data["config"]})
@@ -550,10 +546,12 @@ def update_record(kind: str, id: str, body: RecordPatch, app_id: str | None, cen
         item = db.get(model, id)
         if not item:
             raise HTTPException(status_code=404, detail="Record not found")
-        if kind == "roles" and item.type == "System":
+        if kind == "roles" and item.type in {"System", "Built-in"}:
             raise HTTPException(status_code=403, detail="System roles cannot be changed")
         if kind == "scopes" and item.type in {"System", "Built-in"}:
             raise HTTPException(status_code=403, detail="System scopes cannot be changed")
+        if kind == "policies" and item.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System policies cannot be changed")
         _apply(item, data)
         if kind == "resources" and "tags" in data:
             _sync_resource_actions(db, item, data["tags"])
@@ -594,10 +592,12 @@ def delete_record(kind: str, id: str, app_id: str | None, central: Session, acto
         item = db.get(model, id)
         if not item:
             raise HTTPException(status_code=404, detail="Record not found")
-        if kind == "roles" and item.type == "System":
+        if kind == "roles" and item.type in {"System", "Built-in"}:
             raise HTTPException(status_code=403, detail="System roles cannot be deleted")
         if kind == "scopes" and item.type in {"System", "Built-in"}:
             raise HTTPException(status_code=403, detail="System scopes cannot be deleted")
+        if kind == "policies" and item.type in {"System", "Built-in"}:
+            raise HTTPException(status_code=403, detail="System policies cannot be deleted")
         if kind == "roles" and role_has_immutable_references(db, item.id):
             db.add(t.AuditEvent(actor=actor.subject, action="role:delete-blocked-immutable", target=id, result="Denied", source="Admin API", category="Security"))
             db.commit()

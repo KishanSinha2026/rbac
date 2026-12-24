@@ -466,7 +466,8 @@ def test_aws_connection(base_url: str, config: dict, secrets: dict, verify_tls: 
     except ValueError as exc:
         return {"success": False, "message": str(exc), "details": {}}
 
-    endpoint_url = custom_endpoint or f"https://sts.{region}.amazonaws.com"
+    sts_domain = "amazonaws.com.cn" if region.startswith("cn-") else "amazonaws.com"
+    endpoint_url = custom_endpoint or f"https://sts.{region}.{sts_domain}"
     auth_method = "assume_role" if str(config.get("authMethod") or "access_key") == "assume_role" else "access_key"
     role_arn = str(config.get("roleArn") or "").strip()
 

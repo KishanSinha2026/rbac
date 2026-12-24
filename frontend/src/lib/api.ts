@@ -130,6 +130,9 @@ export const api = {
   listAllScopeInstances: () => request<ScopeInstanceItem[]>('/scope-instances'),
   createScopeInstance: (scopeId: string, payload: Record<string, unknown>) => request<{ id: string; value: string }>(`/scopes/${encodeURIComponent(scopeId)}/instances`, { method: 'POST', body: json(payload) }),
   deleteScopeInstance: (id: string) => request<{ success: boolean }>(`/scope-instances/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listScopePolicies: (scopeId: string) => request<Array<{ id: string; name: string; description: string; effect: string; type?: string; isSystem?: boolean; priority: number; status: string; scopeInstanceLabel: string; resourceName: string; actionName: string; roleName?: string|null; groupName?: string|null; subjectId?: string|null }>>(`/scopes/${encodeURIComponent(scopeId)}/policies`),
+  createScopePolicy: (scopeId: string, payload: Record<string, unknown>) => request<{ id: string; name: string; effect: string }>(`/scopes/${encodeURIComponent(scopeId)}/policies`, { method: 'POST', body: json(payload) }),
+  deleteScopePolicy: (scopeId: string, policyId: string) => request<{ deleted: boolean }>(`/scopes/${encodeURIComponent(scopeId)}/policies/${encodeURIComponent(policyId)}`, { method: 'DELETE' }),
   listProvisioningRules: () => request<ProvisioningRule[]>('/identity/provisioning-rules'),
   createProvisioningRule: (payload: Record<string, unknown>) => request<ProvisioningRule>('/identity/provisioning-rules', { method: 'POST', body: json(payload) }),
   updateProvisioningRule: (id: string, payload: Record<string, unknown>) => request<ProvisioningRule>(`/identity/provisioning-rules/${encodeURIComponent(id)}`, { method: 'PATCH', body: json(payload) }),
@@ -160,6 +163,7 @@ export const api = {
   bulkMapEndpoints: (input: { appId: string; ids: string[]; resource: string; action: string }) => request<{ mapped: number; ids: string[]; resource: string; action: string }>('/endpoints/bulk-map', { method: 'POST', body: json(input) }),
   bulkMapEndpointsMulti: (input: { appId: string; mappings: { id: string; resource: string; action: string }[] }) => request<{ mapped: number; ids: string[] }>('/endpoints/bulk-map-multi', { method: 'POST', body: json(input) }),
   importOpenAPI: (appId: string, document: object) => request<{ imported: number }>('/endpoints/import', { method: 'POST', body: json({ appId: appId || 'primary', document }) }),
+  importOpenAPIUrl: (appId: string, url: string, verifyTls = true) => request<{ imported: number; discovered?: number; created?: number; updated?: number; url?: string }>('/endpoints/import-url', { method: 'POST', body: json({ appId: appId || 'primary', url, verifyTls }) }),
 
   // Operations, Audit, Metrics, Simulation & Settings
   audit: (params?: string | { search?: string; result?: string; category?: string; from_date?: string; to_date?: string }) => {

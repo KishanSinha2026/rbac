@@ -10,7 +10,5 @@ export const catalogConfig: Record<EntityKind,CatalogConfig> = {
   resources:{title:'Resources & Actions',description:'Model protected business objects and the operations users can perform.',singular:'resource',createLabel:'Add resource',columns:['Resource','Kind','Actions'],insight:'Resources are application-specific and can be mapped to discovered API endpoints.'},
   scopes:{title:'Dynamic Scopes',description:'Configure where grants apply, from organizations to personal records.',singular:'scope',createLabel:'Create scope',columns:['Scope','Type','Bindings'],insight:'Built-in organization, project, and personal scopes can be extended with custom dimensions.'},
   policies:{title:'Access Policies',description:'Create conditional rules that refine role grants at decision time.',singular:'policy',createLabel:'Create policy',columns:['Policy','Type','Rules'],insight:'Policies are evaluated alongside role permissions and scoped access.'},
-  integrations:{title:'Integrations',description:'Connect SDKs, middleware, or optional gateway enforcement to each application.',singular:'integration',createLabel:'Add integration',columns:['Integration','Mode','Instances'],insight:'Choose the enforcement point that fits each service. Gateway enforcement is optional.'},
 }
 export const providerTypes=['Keycloak','Microsoft Entra ID','Okta','Google','LDAP','Other OIDC','Other SAML']
-export const integrationTypes=['SDK','Middleware','Gateway']

@@ -11,7 +11,6 @@ export const initialRecords: Record<EntityKind, RecordItem[]> = {
   resources: [],
   scopes: [],
   policies: [],
-  integrations: [],
 }
 
 export const initialEndpoints: Endpoint[] = []

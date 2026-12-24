@@ -1,4 +1,4 @@
-export type EntityKind = 'applications'|'identity-providers'|'users'|'groups'|'roles'|'permissions'|'resources'|'scopes'|'policies'|'integrations'
+export type EntityKind = 'applications'|'identity-providers'|'users'|'groups'|'roles'|'permissions'|'resources'|'scopes'|'policies'
 export type Status = 'Active'|'Draft'|'Paused'|'Error'|'Invited'
 export interface RecordItem { id: string; name: string; description: string; status: Status; appId: string; updatedAt?: string|null; owner?: string; type?: string; detail?: string; count?: number|null; config?: Record<string,string>; tags?: string[] }
 export interface AuditEvent { id: string; time: string; actor: string; action: string; target: string; application: string; result: 'Allowed'|'Denied'|'Changed'; source: string; category?: string; durationMs?: number|null; metadata?: Record<string,unknown> }
@@ -234,6 +234,9 @@ export interface ScopeTypeItem {
   parentId?: string|null
   inheritPermissions: boolean
   hierarchyOrder: number
+  level?: number
+  type?: string
+  isSystem?: boolean
   status: string
 }
 
@@ -245,6 +248,8 @@ export interface ScopeInstanceItem {
   displayName: string
   parentId?: string|null
   inheritFromParent: boolean
+  level?: number
+  isSystem?: boolean
   metadata?: Record<string, unknown>
 }
 

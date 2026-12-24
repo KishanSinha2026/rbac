@@ -1,14 +1,21 @@
+from urllib.parse import urlsplit
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.api.schemas import EndpointBulkMap, EndpointBulkMapMulti, EndpointPatch, EndpointWrite, OpenAPIImport
+from app.api.schemas import EndpointBulkMap, EndpointBulkMapMulti, EndpointPatch, EndpointWrite, OpenAPIImport, OpenAPIUrlImport
 from app.core.db import get_central_db
 from app.core.security import Principal, require_admin
 from app.models.tenant import Action, AuditEvent, Resource, ResourceAction, ResourceEndpoint
 from app.services.apisix import normalize_path, reconcile_discovered_endpoints
 from app.services.cache import cache
 from app.services.endpoint_rules import is_authentication_endpoint
+from app.services.external_connections import validate_http_url
 from app.services.tenants import resolve_app_id, tenant_db
+
+
+_BLOCKED_METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "0.0.0.0"}
+_MAX_OPENAPI_BYTES = 5 * 1024 * 1024
 
 
 router = APIRouter(prefix="/endpoints", tags=["API discovery"])
@@ -157,10 +164,8 @@ def bulk_map_endpoints_multi(body: EndpointBulkMapMulti, central: Session = Depe
         return {"mapped": len(body.mappings), "ids": ids}
 
 
-@router.post("/import")
-def import_openapi(body: OpenAPIImport, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    document = body.document
-    if not (document.get("openapi") or document.get("swagger")) or not isinstance(document.get("paths"), dict):
+def _extract_openapi_endpoints(document: dict) -> list[dict]:
+    if not isinstance(document, dict) or not (document.get("openapi") or document.get("swagger")) or not isinstance(document.get("paths"), dict):
         raise HTTPException(status_code=422, detail="Invalid OpenAPI/Swagger document")
     if len(document["paths"]) > 1000:
         raise HTTPException(status_code=413, detail="Document has too many paths")
@@ -178,8 +183,49 @@ def import_openapi(body: OpenAPIImport, central: Session = Depends(get_central_d
                 "operation": (operation.get("summary") or operation.get("operationId") or f"{verb} {path}")[:180],
                 "service_name": str((document.get("info") or {}).get("title") or "openapi"),
             })
+    return discovered
+
+
+@router.post("/import")
+def import_openapi(body: OpenAPIImport, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    discovered = _extract_openapi_endpoints(body.document)
     resolved = resolve_app_id(body.appId, central)
     with tenant_db(resolved, central) as db:
         summary = reconcile_discovered_endpoints(db, "openapi", discovered, actor.subject, mark_missing_deprecated=False)
     cache.invalidate_app(resolved)
     return {"imported": summary["created"], **summary}
+
+
+@router.post("/import-url")
+def import_openapi_url(body: OpenAPIUrlImport, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    """Fetch and import an OpenAPI/Swagger JSON document directly from an external backend URL (no gateway required)."""
+    try:
+        safe_url = validate_http_url(body.url, "OpenAPI")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    host = (urlsplit(safe_url).hostname or "").lower()
+    if host in _BLOCKED_METADATA_HOSTS or host.startswith("169.254."):
+        raise HTTPException(status_code=422, detail="Blocked metadata or link-local host")
+
+    try:
+        with httpx.Client(timeout=10.0, follow_redirects=False, verify=body.verifyTls) as client:
+            resp = client.get(safe_url, headers={"Accept": "application/json"})
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch OpenAPI URL: {exc}") from exc
+
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"OpenAPI URL returned HTTP {resp.status_code}")
+    if len(resp.content) > _MAX_OPENAPI_BYTES:
+        raise HTTPException(status_code=413, detail="OpenAPI document exceeds 5 MB limit")
+
+    try:
+        document = resp.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="URL did not return valid JSON") from exc
+
+    discovered = _extract_openapi_endpoints(document)
+    resolved = resolve_app_id(body.appId, central)
+    with tenant_db(resolved, central) as db:
+        summary = reconcile_discovered_endpoints(db, "openapi-url", discovered, actor.subject, mark_missing_deprecated=False)
+    cache.invalidate_app(resolved)
+    return {"imported": summary["created"], "url": safe_url, **summary}
