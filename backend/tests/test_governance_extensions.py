@@ -116,6 +116,27 @@ def test_role_policy_m2m_and_oauth_scope_enforcement(tenant_session):
 
 
 def test_saml_to_oidc_broker_representation_and_break_glass_status():
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(timezone.utc)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "adfs.example.com")])
+    cert_pem = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .sign(key, hashes.SHA256())
+        .public_bytes(serialization.Encoding.PEM)
+        .decode()
+    )
+
     broker = identity_brokering.IdentityBroker(admin=SimpleNamespace())
     rep, ref, callback = broker.prepare_saml(
         "corp-adfs",
@@ -123,7 +144,7 @@ def test_saml_to_oidc_broker_representation_and_break_glass_status():
         {
             "entityId": "https://adfs.example.com/adfs/services/trust",
             "ssoUrl": "https://adfs.example.com/adfs/ls/",
-            "idpCert": "MIID...",
+            "idpCert": cert_pem,
             "wantAssertionsSigned": True,
         },
         "Active",

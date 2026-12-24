@@ -652,6 +652,7 @@ export function IdentityPage() {
               {providerType === 'Keycloak' && <>
                 <Field label="Realm"><input className="field" placeholder="nexyom" value={cfg.realm || ''} onChange={e => setField('realm', e.target.value)} /></Field>
                 <Field label="Admin Client ID"><input className="field" placeholder="nexyom-access-admin" value={cfg.adminClientId || ''} onChange={e => setField('adminClientId', e.target.value)} /></Field>
+                <div className="sm:col-span-2"><Field label="Admin Client Secret (encrypted, separate from UI Client Secret)"><input type="password" autoComplete="new-password" className="field" placeholder={editing?.hasAdminSecret ? 'Leave blank to keep' : 'Admin client secret'} value={cfg.adminClientSecret || ''} onChange={e => setField('adminClientSecret', e.target.value)} /></Field></div>
               </>}
               {providerType === 'Microsoft Entra ID' && <>
                 <Field label="Tenant ID"><input className="field" value={cfg.tenantId || ''} onChange={e => setField('tenantId', e.target.value)} /></Field>
@@ -692,6 +693,10 @@ export function IdentityPage() {
                 </Field>
               </>}
               {providerType === 'Other OIDC' && <>
+                <Field label="Authorization Endpoint (manual override)"><input className="field" placeholder="https://idp.company.com/oauth2/authorize" value={cfg.authorizationEndpoint || ''} onChange={e => setField('authorizationEndpoint', e.target.value)} /></Field>
+                <Field label="Token Endpoint (manual override)"><input className="field" placeholder="https://idp.company.com/oauth2/token" value={cfg.tokenEndpoint || ''} onChange={e => setField('tokenEndpoint', e.target.value)} /></Field>
+                <Field label="UserInfo Endpoint (optional)"><input className="field" placeholder="https://idp.company.com/oauth2/userinfo" value={cfg.userinfoEndpoint || ''} onChange={e => setField('userinfoEndpoint', e.target.value)} /></Field>
+                <Field label="JWKS URI (manual override)"><input className="field" placeholder="https://idp.company.com/.well-known/jwks.json" value={cfg.jwksUri || ''} onChange={e => setField('jwksUri', e.target.value)} /></Field>
                 <Field label="User ID claim"><input className="field" placeholder="sub" value={cfg.userIdClaim || ''} onChange={e => setField('userIdClaim', e.target.value)} /></Field>
                 <Field label="Email claim"><input className="field" placeholder="email" value={cfg.emailClaim || ''} onChange={e => setField('emailClaim', e.target.value)} /></Field>
                 <Field label="Name claim"><input className="field" placeholder="name" value={cfg.nameClaim || ''} onChange={e => setField('nameClaim', e.target.value)} /></Field>
@@ -709,6 +714,10 @@ export function IdentityPage() {
               <Field label="Entity ID"><input className="field" value={cfg.entityId || ''} onChange={e => setField('entityId', e.target.value)} /></Field>
               <Field label="SSO URL"><input className="field" placeholder="https://idp.company.com/sso" value={cfg.ssoUrl || ''} onChange={e => setField('ssoUrl', e.target.value)} /></Field>
               <div className="sm:col-span-2"><Field label="IdP X.509 Certificate (PEM)"><textarea className="textarea font-mono text-xs" value={cfg.idpCert || ''} onChange={e => setField('idpCert', e.target.value)} /></Field></div>
+              <Field label="ACS URL (override, optional)"><input className="field" placeholder="https://rbac.company.com/broker/<alias>/endpoint" value={cfg.acsUrl || ''} onChange={e => setField('acsUrl', e.target.value)} /></Field>
+              <Field label="SLO URL (optional)"><input className="field" placeholder="https://idp.company.com/slo" value={cfg.sloUrl || ''} onChange={e => setField('sloUrl', e.target.value)} /></Field>
+              <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={cfg.signRequests !== 'false'} onChange={e => setField('signRequests', String(e.target.checked))} />Sign AuthnRequests</label>
+              <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={cfg.wantAssertionsSigned !== 'false'} onChange={e => setField('wantAssertionsSigned', String(e.target.checked))} />Require signed assertions</label>
               <Field label="User ID attribute"><input className="field" placeholder="uid" value={cfg.userIdAttr || ''} onChange={e => setField('userIdAttr', e.target.value)} /></Field>
               <Field label="Email attribute"><input className="field" placeholder="email" value={cfg.emailAttr || ''} onChange={e => setField('emailAttr', e.target.value)} /></Field>
               <Field label="Name attribute"><input className="field" placeholder="displayName" value={cfg.nameAttr || ''} onChange={e => setField('nameAttr', e.target.value)} /></Field>

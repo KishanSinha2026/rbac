@@ -146,6 +146,7 @@ export interface IdentityProviderRecord {
   isPrimary: boolean
   description: string
   hasSecret: boolean
+  hasAdminSecret?: boolean
   hasBindPassword: boolean
   hasApiToken: boolean
   lastTestedAt?: string|null

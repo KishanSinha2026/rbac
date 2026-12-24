@@ -68,7 +68,9 @@ class SecurityPolicyPayload(BaseModel):
 
 
 def _serialize_idp(row: IdentityProvider) -> dict:
-    cfg = redact_sensitive(row.config or {})
+    raw_cfg = dict(row.config or {})
+    has_admin_secret = bool(raw_cfg.pop("_encryptedAdminClientSecret", None))
+    cfg = redact_sensitive(raw_cfg)
     cfg.pop("pkceEnabled", None)
     return {
         "id": row.id,
@@ -81,6 +83,7 @@ def _serialize_idp(row: IdentityProvider) -> dict:
         "isPrimary": row.is_primary,
         "description": row.description,
         "hasSecret": bool(row.encrypted_secret),
+        "hasAdminSecret": has_admin_secret,
         "hasBindPassword": bool(row.encrypted_bind_password),
         "hasApiToken": bool(row.encrypted_api_token),
         "lastTestedAt": row.last_tested_at,
@@ -132,9 +135,14 @@ def _extract_secrets(config: dict) -> tuple[dict, dict[str, str]]:
     secrets: dict[str, str] = {}
     for key, value in (config or {}).items():
         lk = key.lower()
-        if lk in {"clientsecret", "client_secret", "secret", "adminclientsecret"}:
+        if lk in {"clientsecret", "client_secret", "secret"}:
             if value:
                 secrets["client_secret"] = str(value)
+        elif lk in {"adminclientsecret", "admin_client_secret"}:
+            if value:
+                secrets["admin_client_secret"] = str(value)
+        elif lk == "_encryptedadminclientsecret":
+            continue
         elif lk in {"bindpassword", "bind_password"}:
             if value:
                 secrets["bind_password"] = str(value)
@@ -158,6 +166,8 @@ def create_provider(body: IdentityProviderWrite, central: Session = Depends(get_
     if body.isPrimary:
         for existing in central.scalars(select(IdentityProvider).where(IdentityProvider.is_primary.is_(True))).all():
             existing.is_primary = False
+    if "admin_client_secret" in secrets:
+        clean_cfg["_encryptedAdminClientSecret"] = encrypt(secrets["admin_client_secret"])
     row = IdentityProvider(
         name=body.name,
         alias=alias,
@@ -199,7 +209,10 @@ def update_provider(provider_id: str, body: IdentityProviderWrite, central: Sess
     row.status = body.status
     row.is_primary = body.isPrimary
     row.description = body.description
-    row.config = {key: value for key, value in {**(row.config or {}), **clean_cfg}.items() if key.lower() != "pkceenabled"}
+    merged_cfg = {key: value for key, value in {**(row.config or {}), **clean_cfg}.items() if key.lower() != "pkceenabled"}
+    if "admin_client_secret" in secrets:
+        merged_cfg["_encryptedAdminClientSecret"] = encrypt(secrets["admin_client_secret"])
+    row.config = merged_cfg
     if "client_secret" in secrets:
         row.encrypted_secret = encrypt(secrets["client_secret"])
     if "bind_password" in secrets:
@@ -253,13 +266,14 @@ def test_provider(provider_id: str, central: Session = Depends(get_central_db), 
             if conn:
                 result = conn.test_connection()
     elif row.type == "Keycloak":
-        secret = decrypt(row.encrypted_secret) if row.encrypted_secret else None
-        if secret and cfg.get("adminClientId"):
+        enc_admin = cfg.get("_encryptedAdminClientSecret")
+        admin_secret = decrypt(enc_admin) if enc_admin else None
+        if admin_secret and cfg.get("adminClientId"):
             result = KeycloakAdminClient(
                 url=cfg.get("url") or get_settings().keycloak_url,
                 realm=cfg.get("realm") or get_settings().keycloak_realm,
                 client_id=cfg.get("adminClientId"),
-                client_secret=secret,
+                client_secret=admin_secret,
             ).test_connection()
         else:
             result = test_oidc_provider("Keycloak", cfg)

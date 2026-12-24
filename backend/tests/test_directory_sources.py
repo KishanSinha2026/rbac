@@ -194,3 +194,110 @@ def test_scim_server_auth_and_user_group_lifecycle(monkeypatch):
         assert grp.status_code == 201 and len(grp.json()["members"]) == 1
     finally:
         app.dependency_overrides.clear()
+
+
+def test_keycloak_separate_admin_secret_and_never_serialized(monkeypatch):
+    monkeypatch.setenv("FERNET_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    from app.core.config import get_settings
+    from app.api.identity import _extract_secrets, _serialize_idp
+    from app.core.security import decrypt
+    get_settings.cache_clear()
+
+    clean, secrets = _extract_secrets({"clientId": "ui", "clientSecret": "ui-sec", "adminClientId": "adm", "adminClientSecret": "adm-sec"})
+    assert secrets["client_secret"] == "ui-sec"
+    assert secrets["admin_client_secret"] == "adm-sec"
+    assert "clientSecret" not in clean and "adminClientSecret" not in clean
+
+    row = IdentityProvider(
+        name="KC", alias="kc", type="Keycloak", protocol="OIDC", deployment_mode="local", status="Active",
+        config={**clean, "_encryptedAdminClientSecret": encrypt(secrets["admin_client_secret"])},
+        encrypted_secret=encrypt(secrets["client_secret"]),
+    )
+    ser = _serialize_idp(row)
+    assert ser["hasSecret"] is True
+    assert ser["hasAdminSecret"] is True
+    assert "_encryptedAdminClientSecret" not in ser["config"]
+    assert decrypt(row.encrypted_secret) == "ui-sec"
+    assert decrypt(row.config["_encryptedAdminClientSecret"]) == "adm-sec"
+
+
+def test_ldap_nested_group_resolution_with_cycle_protection():
+    from types import SimpleNamespace
+    from app.services.ldap_connector import LDAPConnector
+
+    users = [
+        {"_dn": "CN=Alice,DC=co,DC=local", "objectGUID": ["u-1"], "sAMAccountName": ["alice"], "mail": ["alice@co.local"], "displayName": ["Alice"]},
+    ]
+    groups = [
+        {"_dn": "CN=Parent,DC=co,DC=local", "objectGUID": ["g-parent"], "cn": ["Parent"], "member": ["CN=Child,DC=co,DC=local"]},
+        {"_dn": "CN=Child,DC=co,DC=local", "objectGUID": ["g-child"], "cn": ["Child"], "member": ["CN=Alice,DC=co,DC=local", "CN=Parent,DC=co,DC=local"]},
+    ]
+
+    def make_connector(nested: bool):
+        c = LDAPConnector(config={"url": "ldaps://dc.co.local:636", "baseDn": "DC=co,DC=local", "bindDn": "CN=svc", "nestedGroups": nested}, bind_password="pw")
+        c._connect = lambda: SimpleNamespace(unbind=lambda: None)
+        calls = [users, groups]
+        c._paged_search = lambda *a, **kw: calls.pop(0)
+        return c
+
+    nested_result = make_connector(True).fetch_directory()
+    parent_members = nested_result["memberships"]["g-parent"]
+    assert [m["id"] for m in parent_members] == ["u-1"]
+
+    flat_result = make_connector(False).fetch_directory()
+    assert flat_result["memberships"]["g-parent"] == []
+
+
+def test_oidc_manual_endpoints_and_saml_cert_validation():
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    from app.services.identity_brokering import _resolve_oidc_endpoints, _validate_x509_cert, test_saml_provider
+
+    eps = _resolve_oidc_endpoints(
+        {
+            "authorizationEndpoint": "https://idp.example.com/auth",
+            "tokenEndpoint": "https://idp.example.com/token",
+            "userinfoEndpoint": "https://idp.example.com/me",
+            "jwksUri": "https://idp.example.com/jwks",
+        },
+        metadata=None,
+    )
+    assert eps["authorization_endpoint"] == "https://idp.example.com/auth"
+    assert eps["token_endpoint"] == "https://idp.example.com/token"
+    assert eps["userinfo_endpoint"] == "https://idp.example.com/me"
+    assert eps["jwks_uri"] == "https://idp.example.com/jwks"
+
+    # Build a valid self-signed test X.509 cert
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "idp.example.com")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .sign(key, hashes.SHA256())
+    )
+    pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+    assert "idp.example.com" in _validate_x509_cert(pem)["subject"]
+
+    bad_saml = test_saml_provider({"entityId": "urn:idp", "ssoUrl": "https://idp.example.com/sso", "idpCert": "NOT-A-CERT"})
+    assert bad_saml["success"] is False
+
+    ok_saml = test_saml_provider({
+        "entityId": "urn:idp",
+        "ssoUrl": "https://idp.example.com/sso",
+        "acsUrl": "https://rbac.example.com/broker/corp/endpoint",
+        "idpCert": pem,
+        "signRequests": True,
+        "wantAssertionsSigned": True,
+    })
+    assert ok_saml["success"] is True
+    assert ok_saml["acsUrl"] == "https://rbac.example.com/broker/corp/endpoint"
+

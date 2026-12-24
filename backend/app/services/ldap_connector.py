@@ -247,6 +247,32 @@ class LDAPConnector:
                 if dn:
                     users_by_dn[dn.lower()] = user_obj
 
+            groups_by_dn: dict[str, dict] = {}
+            all_group_member_dns: dict[str, list[str]] = {}
+            for raw in raw_groups:
+                dn = str(raw.get("_dn") or "").strip()
+                if dn:
+                    groups_by_dn[dn.lower()] = raw
+                    all_group_member_dns[dn.lower()] = [str(mdn).strip() for mdn in (raw.get(self.group_member_attr) or []) if str(mdn).strip()]
+
+            def _resolve_members(root_dn: str) -> list[dict]:
+                resolved: dict[str, dict] = {}
+                visited_groups: set[str] = set()
+                stack = [root_dn.lower()]
+                while stack:
+                    gdn = stack.pop()
+                    if gdn in visited_groups:
+                        continue
+                    visited_groups.add(gdn)
+                    for mdn in all_group_member_dns.get(gdn, []):
+                        key = mdn.lower()
+                        if key in users_by_dn:
+                            u = users_by_dn[key]
+                            resolved[u["id"]] = u
+                        elif self.nested_groups and key in groups_by_dn and key not in visited_groups:
+                            stack.append(key)
+                return list(resolved.values())
+
             groups: list[dict] = []
             memberships: dict[str, list[dict]] = {}
             for raw in raw_groups:
@@ -257,8 +283,7 @@ class LDAPConnector:
                 gname = str((raw.get(self.group_name_attr) or [gid])[0] or gid).strip()
                 desc = str((raw.get("description") or ["Synced from AD/LDAP"])[0] or "Synced from AD/LDAP")
                 groups.append({"id": gid, "dn": dn, "name": gname, "description": desc})
-                member_dns = raw.get(self.group_member_attr) or []
-                memberships[gid] = [users_by_dn[str(mdn).lower()] for mdn in member_dns if str(mdn).lower() in users_by_dn]
+                memberships[gid] = _resolve_members(str(dn))
 
             cursor = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S.0Z")
             return {"users": users, "groups": groups, "memberships": memberships, "cursor": cursor}
