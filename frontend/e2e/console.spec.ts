@@ -143,15 +143,16 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     expect(createdApp?.database?.status).toBe('Ready')
     const appHdr = { ...authHdr, 'X-Nexyom-App-Id': createdApp!.id }
 
-    // 3. Create & edit a real role, create scope, create user, revoke & restore, and verify persistence via API
+    // 3. Switch UI workspace to the new app, then create & edit a real role and verify persistence via API + UI
+    await page.evaluate((id) => localStorage.setItem('nexyom-app-id', id), createdApp!.id)
     const roleName = `e2e_role_${Date.now()}`
-    const roleCreate = await request.post(`${apiBase}/apps/${createdApp!.id}/records/roles`, {
+    const roleCreate = await request.post(`${apiBase}/records/roles?appId=${encodeURIComponent(createdApp!.id)}`, {
       headers: appHdr,
-      data: { name: roleName, description: 'Created by authenticated E2E', type: 'Custom', status: 'Active' },
+      data: { appId: createdApp!.id, name: roleName, description: 'Created by authenticated E2E', type: 'Custom', status: 'Active' },
     })
     expect([200, 201]).toContain(roleCreate.status())
     const createdRole = await roleCreate.json() as { id: string }
-    const rolePatch = await request.patch(`${apiBase}/apps/${createdApp!.id}/records/roles/${createdRole.id}`, {
+    const rolePatch = await request.patch(`${apiBase}/records/roles/${createdRole.id}?appId=${encodeURIComponent(createdApp!.id)}`, {
       headers: appHdr,
       data: { description: 'Edited by authenticated E2E' },
     })
@@ -161,9 +162,9 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
 
     // Create a user, revoke access, confirm Paused, then restore access
     const userEmail = `e2e-rev-${Date.now()}@ci.test`
-    const userCreate = await request.post(`${apiBase}/apps/${createdApp!.id}/records/users`, {
+    const userCreate = await request.post(`${apiBase}/records/users?appId=${encodeURIComponent(createdApp!.id)}`, {
       headers: appHdr,
-      data: { name: 'E2E Revoke User', description: userEmail, type: 'Human', status: 'Active', detail: `sub-${Date.now()}` },
+      data: { appId: createdApp!.id, name: 'E2E Revoke User', description: userEmail, type: 'Human', status: 'Active', detail: `sub-${Date.now()}` },
     })
     expect([200, 201]).toContain(userCreate.status())
     const createdUser = await userCreate.json() as { id: string }
