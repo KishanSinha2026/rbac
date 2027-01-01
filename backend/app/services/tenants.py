@@ -180,6 +180,76 @@ def _bind_unified_database(app: Application, db: Session) -> ApplicationDatabase
     return record
 
 
+def _verify_runtime_db_access(runtime_url: str, runtime_role: str, *, expect_restricted: bool) -> None:
+    """Verify runtime connectivity and confirm audit_events is protected against mutation."""
+    eng = create_engine(runtime_url, pool_pre_ping=True)
+    try:
+        with eng.connect() as conn:
+            conn.execute(text("SELECT 1")).scalar()
+            if expect_restricted:
+                can_update = conn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'UPDATE')"), {"r": runtime_role}).scalar()
+                can_delete = conn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'DELETE')"), {"r": runtime_role}).scalar()
+                if can_update or can_delete:
+                    raise RuntimeError(f"Runtime role '{runtime_role}' still has mutable privileges on public.audit_events")
+    finally:
+        eng.dispose()
+
+
+def provision_pending_database(app_id: str, db: Session) -> dict:
+    """Idempotently provision, migrate, grant, and verify a Pending/Failed application database.
+
+    NEVER drops an existing database if migration or retry fails.
+    """
+    from pathlib import Path
+    import re
+
+    settings = get_settings()
+    record = db.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == app_id))
+    if not record:
+        raise HTTPException(status_code=404, detail="Application database request not found")
+    name = record.database_name
+    if len(name) > 63 or not re.fullmatch(r"nexyom_app_[0-9a-f]{32}", name):
+        raise ValueError("Invalid database name")
+    if not settings.postgres_admin_url:
+        raise RuntimeError("POSTGRES_ADMIN_URL is required by the privileged provisioner worker")
+
+    admin_engine = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        with admin_engine.connect() as conn:
+            exists = conn.execute(text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": name}).scalar()
+            if not exists:
+                conn.execute(text(f'CREATE DATABASE "{name}"'))
+    finally:
+        admin_engine.dispose()
+
+    runtime_url = tenant_url(name)
+    migration_url = _tenant_migration_url(name)
+    ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
+    config = Config(str(ini_path))
+    config.set_main_option("sqlalchemy.url", migration_url.replace("%", "%%"))
+    expected_head = resolve_tenant_migration_head(config)
+
+    try:
+        command.upgrade(config, "head")
+        mig_user = getattr(settings, "migration_db_user", "") or ""
+        is_restricted = bool(mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user)
+        if is_restricted:
+            _apply_restricted_runtime_grants(migration_url, settings.tenant_database_user)
+        applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version") or expected_head
+        _verify_runtime_db_access(runtime_url, settings.tenant_database_user, expect_restricted=is_restricted)
+    except Exception:
+        # Never drop an existing database on failure; mark Failed so retries remain safe and non-destructive.
+        record.status = "Failed"
+        db.commit()
+        raise
+
+    record.encrypted_url = encrypt(runtime_url)
+    record.migration_revision = applied_rev
+    record.status = "Ready" if applied_rev == expected_head else "Pending"
+    db.commit()
+    return {"applicationId": app_id, "databaseName": name, "revision": applied_rev, "status": record.status}
+
+
 def provision_database(app: Application, db: Session, *, force_isolated: bool = False) -> ApplicationDatabase:
     """Provision an isolated PostgreSQL database for an application and run tenant Alembic migrations.
 
@@ -207,11 +277,20 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
     name = f"nexyom_app_{app.id.replace('-', '')}"
     if len(name) > 63 or not re.fullmatch(r"nexyom_app_[0-9a-f]{32}", name):
         raise ValueError("Invalid database name")
+    runtime_url = tenant_url(name)
+    # When running inside the restricted API container (no POSTGRES_ADMIN_URL), enqueue Pending
+    # for the isolated privileged provisioner worker instead of requiring superuser creds in FastAPI.
     if not settings.postgres_admin_url:
-        raise HTTPException(
-            status_code=503,
-            detail="Database provisioning credentials are not configured on the API process; provision via the privileged migration job",
+        record = ApplicationDatabase(
+            application_id=app.id,
+            database_name=name,
+            encrypted_url=encrypt(runtime_url),
+            migration_revision="Pending",
+            status="Pending",
         )
+        db.add(record)
+        db.flush()
+        return record
     admin_engine = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
     try:
         with admin_engine.connect() as conn:
@@ -220,7 +299,6 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
                 conn.execute(text(f'CREATE DATABASE "{name}"'))
     finally:
         admin_engine.dispose()
-    runtime_url = tenant_url(name)
     migration_url = _tenant_migration_url(name)
     ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
     config = Config(str(ini_path))
@@ -229,16 +307,23 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
     try:
         command.upgrade(config, "head")
         mig_user = getattr(settings, "migration_db_user", "") or ""
-        if mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user:
+        is_restricted = bool(mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user)
+        if is_restricted:
             _apply_restricted_runtime_grants(migration_url, settings.tenant_database_user)
         applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version") or expected_head
+        if is_restricted:
+            _verify_runtime_db_access(runtime_url, settings.tenant_database_user, expect_restricted=True)
     except Exception:
-        cleanup_engine = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
-        try:
-            with cleanup_engine.connect() as conn:
-                conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
-        finally:
-            cleanup_engine.dispose()
+        # Never drop an existing database on migration/retry failure; preserve it for safe recovery.
+        failed_record = ApplicationDatabase(
+            application_id=app.id,
+            database_name=name,
+            encrypted_url=encrypt(runtime_url),
+            migration_revision="Failed",
+            status="Failed",
+        )
+        db.add(failed_record)
+        db.flush()
         raise
     record = ApplicationDatabase(
         application_id=app.id,

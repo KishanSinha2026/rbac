@@ -362,12 +362,24 @@ def _er_central_db():
         eng.dispose()
 
 
-def test_cross_application_boundary_enforced_even_in_single_mode():
+def test_cross_application_boundary_enforced_even_in_single_mode(monkeypatch):
+    # Missing DB session MUST NOT bypass validation for non-service-account OIDC tokens!
+    def _boom():
+        raise RuntimeError("DB unavailable")
+    monkeypatch.setattr("app.core.db.CentralSession", _boom)
     p_app_a = Principal(subject="u1", email="u1@test", client_id="c1", platform_admin=False, claims={"application_id": "app-provai"})
     with pytest.raises(HTTPException) as exc:
         require_tenant_access("app-nexyomai", p_app_a)
     assert exc.value.status_code == 403
-    require_tenant_access("app-provai", p_app_a)
+    with pytest.raises(HTTPException) as exc_no_db:
+        require_tenant_access("app-provai", p_app_a)
+    assert exc_no_db.value.status_code == 403
+    # Valid service-account token bound to app-provai still passes for its own app and fails for another app.
+    sa_a = Principal(subject="svc:a", email=None, client_id="svc-a", platform_admin=False, claims={"application_id": "app-provai", "token_use": "service-account-token"})
+    require_tenant_access("app-provai", sa_a)
+    with pytest.raises(HTTPException) as exc_sa_b:
+        require_tenant_access("app-nexyomai", sa_a)
+    assert exc_sa_b.value.status_code == 403
 
 
 def test_strict_oidc_binding_and_no_multi_app_singleton_fallback(monkeypatch):
@@ -442,3 +454,96 @@ def test_strict_oidc_binding_and_no_multi_app_singleton_fallback(monkeypatch):
         with pytest.raises(HTTPException) as e4:
             require_tenant_access("app-oidc-a", p_spoof_app, central=cs)
         assert e4.value.status_code == 403
+
+
+def test_isolated_dynamic_provisioning_queue_and_restricted_grants(monkeypatch):
+    """Real PG test: restricted API enqueues Pending; isolated worker provisions, grants, verifies audit protection, and retries safely without dropping DBs."""
+    from alembic import command
+    from alembic.config import Config
+    from pathlib import Path
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.orm import sessionmaker
+    from uuid import uuid4
+    from app.models.central import Application, ApplicationDatabase
+    from app.services import tenants
+
+    settings = get_settings()
+    if not settings.postgres_admin_url or "sqlite" in settings.postgres_admin_url:
+        pytest.skip("PostgreSQL required")
+    base_dir = Path(__file__).resolve().parents[1]
+    base_url = make_url(settings.central_database_url)
+    c_name = f"nexyom_prov_c_{uuid4().hex[:8]}"
+    c_url = base_url.set(database=c_name).render_as_string(hide_password=False)
+    admin_eng = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
+    c_eng = create_engine(c_url)
+    created_dbs = [c_name]
+    old_c_env = os.environ.get("CENTRAL_DATABASE_URL")
+    try:
+        with admin_eng.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{c_name}"'))
+            has_rt = conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = 'nexyom_app_runtime'")).scalar()
+        os.environ["CENTRAL_DATABASE_URL"] = c_url
+        get_settings.cache_clear()
+        c_cfg = Config(str(base_dir / "alembic.ini"))
+        c_cfg.set_main_option("sqlalchemy.url", c_url.replace("%", "%%"))
+        command.upgrade(c_cfg, "head")
+        CSess = sessionmaker(bind=c_eng, expire_on_commit=False)
+
+        with CSess() as cs:
+            a1 = Application(name="Prov1", slug=f"p1-{uuid4().hex[:6]}", owner_subject="admin", status="Draft")
+            a2 = Application(name="Prov2", slug=f"p2-{uuid4().hex[:6]}", owner_subject="admin", status="Draft")
+            cs.add_all([a1, a2])
+            cs.flush()
+
+            # 1. Restricted API has NO POSTGRES_ADMIN_URL -> enqueues Pending without CREATE DATABASE.
+            monkeypatch.setenv("POSTGRES_ADMIN_URL", "")
+            monkeypatch.setenv("SINGLE_APPLICATION_MODE", "false")
+            monkeypatch.setenv("ALLOW_DYNAMIC_TENANT_PROVISIONING", "true")
+            get_settings.cache_clear()
+            r1 = tenants.provision_database(a1, cs)
+            r2 = tenants.provision_database(a2, cs)
+            assert r1.status == "Pending" and r2.status == "Pending"
+            assert r1.database_name != r2.database_name
+            created_dbs.extend([r1.database_name, r2.database_name])
+            cs.commit()
+
+            # 2. Isolated privileged worker provisions, migrates, applies restricted grants & verifies.
+            monkeypatch.setenv("POSTGRES_ADMIN_URL", str(admin_eng.url))
+            get_settings.cache_clear()
+            out1 = tenants.provision_pending_database(a1.id, cs)
+            out2 = tenants.provision_pending_database(a2.id, cs)
+            assert out1["status"] == "Ready" and out2["status"] == "Ready"
+
+            # 3. Retry on an existing DB marked Failed MUST NOT drop the existing DB.
+            rec1 = cs.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == a1.id))
+            rec1.status = "Failed"
+            cs.commit()
+            retry_out = tenants.provision_pending_database(a1.id, cs)
+            assert retry_out["status"] == "Ready"
+            with admin_eng.connect() as conn:
+                still_exists = conn.execute(text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": r1.database_name}).scalar()
+                assert still_exists == 1
+
+            # 4. If nexyom_app_runtime exists, verify it cannot mutate audit_events.
+            if has_rt:
+                with admin_eng.connect() as conn:
+                    d1_eng = create_engine(make_url(c_url).set(database=r1.database_name).render_as_string(hide_password=False))
+                    try:
+                        tenants._apply_restricted_runtime_grants(str(d1_eng.url), "nexyom_app_runtime")
+                        with d1_eng.connect() as dconn:
+                            assert dconn.execute(text("SELECT has_table_privilege('nexyom_app_runtime', 'public.audit_events', 'UPDATE')")).scalar() is False
+                            assert dconn.execute(text("SELECT has_table_privilege('nexyom_app_runtime', 'public.audit_events', 'DELETE')")).scalar() is False
+                    finally:
+                        d1_eng.dispose()
+    finally:
+        if old_c_env is None:
+            os.environ.pop("CENTRAL_DATABASE_URL", None)
+        else:
+            os.environ["CENTRAL_DATABASE_URL"] = old_c_env
+        get_settings.cache_clear()
+        c_eng.dispose()
+        with admin_eng.connect() as conn:
+            for d in created_dbs:
+                conn.execute(text(f'DROP DATABASE IF EXISTS "{d}" WITH (FORCE)'))
+        admin_eng.dispose()

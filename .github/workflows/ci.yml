@@ -131,10 +131,11 @@ jobs:
           --health-retries 10
     env:
       ENVIRONMENT: development
-      RBAC: on-premises
+      RBAC: local
       SINGLE_APPLICATION_MODE: "false"
       ALLOW_DYNAMIC_TENANT_PROVISIONING: "true"
       CENTRAL_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
+      MIGRATION_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
       POSTGRES_ADMIN_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/postgres
       TENANT_DATABASE_HOST: 127.0.0.1
       TENANT_DATABASE_PORT: "5432"
@@ -143,6 +144,15 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379/0
       FERNET_KEY: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
       CORS_ORIGINS: http://127.0.0.1:3000
+      KEYCLOAK_URL: http://127.0.0.1:8080
+      KEYCLOAK_ISSUER_URL: http://127.0.0.1:8080
+      KEYCLOAK_REALM: nexyom
+      KEYCLOAK_AUDIENCE: nexyom-access-api
+      KEYCLOAK_UI_CLIENT_ID: nexyom-access-ui
+      E2E_KC_USERNAME: e2e-admin
+      E2E_KC_PASSWORD: E2eAdminPassword!23
+      E2E_KC_MEMBER_USERNAME: e2e-member
+      E2E_KC_MEMBER_PASSWORD: E2eMemberPassword!23
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -153,26 +163,63 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Start API server with isolated migrations
+      - name: Start isolated Keycloak 26 with realm, client & test users
+        run: |
+          docker run -d --name kc-e2e -p 127.0.0.1:8080:8080 \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=kcadmin \
+            -e KC_BOOTSTRAP_ADMIN_PASSWORD=kcadmin_ci_only \
+            quay.io/keycloak/keycloak:26.0 start-dev
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8080/realms/master/.well-known/openid-configuration >/dev/null; then break; fi
+            sleep 2
+          done
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh config credentials --server http://127.0.0.1:8080 --realm master --user kcadmin --password kcadmin_ci_only
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create realms -s realm=nexyom -s enabled=true
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create roles -r nexyom -s name=nexyom-platform-admin
+          CID=$(docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create clients -r nexyom -i \
+            -s clientId=nexyom-access-ui -s publicClient=true -s standardFlowEnabled=true \
+            -s directAccessGrantsEnabled=true -s 'attributes."pkce.code.challenge.method"=S256' \
+            -s 'redirectUris=["http://127.0.0.1:3000/*","http://localhost:3000/*"]' \
+            -s 'webOrigins=["http://127.0.0.1:3000","http://localhost:3000"]')
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create clients/$CID/protocol-mappers/models -r nexyom \
+            -s name=api-aud -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper \
+            -s 'config."included.custom.audience"=nexyom-access-api' \
+            -s 'config."access.token.claim"=true' -s 'config."id.token.claim"=false'
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create users -r nexyom -s username=e2e-admin -s email=e2e-admin@ci.test -s emailVerified=true -s enabled=true
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh set-password -r nexyom --username e2e-admin --new-password "$E2E_KC_PASSWORD"
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh add-roles -r nexyom --uusername e2e-admin --rolename nexyom-platform-admin
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create users -r nexyom -s username=e2e-member -s email=e2e-member@ci.test -s emailVerified=true -s enabled=true
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh set-password -r nexyom --username e2e-member --new-password "$E2E_KC_MEMBER_PASSWORD"
+      - name: Start isolated provisioner worker and restricted API server
         working-directory: backend
         run: |
           pip install -e .
-          alembic -c alembic.ini upgrade head
-          uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+          python scripts/provision_worker.py --once
+          python scripts/provision_worker.py --interval 0.5 &
+          env -u MIGRATION_DATABASE_URL -u MIGRATION_DB_USER -u MIGRATION_DB_PASSWORD -u POSTGRES_ADMIN_URL \
+            uvicorn app.main:app --host 127.0.0.1 --port 8000 &
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8000/health/live >/dev/null; then break; fi
             sleep 1
           done
-      - name: Build frontend Nginx image & run Playwright API+UI tests
+      - name: Build frontend Nginx image & run full authenticated Playwright E2E suite
         working-directory: frontend
         run: |
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
-          docker build --build-arg VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1 -t nexyom-web-e2e .
-          docker run -d --name nexyom-web-e2e --rm --network host nexyom-web-e2e
-          trap "docker stop nexyom-web-e2e || true" EXIT
+          docker build \
+            --build-arg VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1 \
+            --build-arg VITE_KEYCLOAK_URL=http://127.0.0.1:8080 \
+            --build-arg VITE_KEYCLOAK_REALM=nexyom \
+            --build-arg VITE_KEYCLOAK_CLIENT_ID=nexyom-access-ui \
+            -t nexyom-web-e2e .
+          docker run -d --name nexyom-web-e2e --rm --network host -p 127.0.0.1:3000:80 nexyom-web-e2e || true
+          docker rm -f nexyom-web-e2e >/dev/null 2>&1 || true
+          docker run -d --name nexyom-web-e2e --rm -p 127.0.0.1:3000:80 nexyom-web-e2e
+          trap "docker stop nexyom-web-e2e kc-e2e || true" EXIT
           for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:80 >/dev/null; then break; fi
+            if curl -sf http://127.0.0.1:3000 >/dev/null; then break; fi
             sleep 1
           done
-          E2E_BASE_URL=http://127.0.0.1:80 E2E_API_URL=http://127.0.0.1:8000/api/v1 npx playwright test e2e/console.spec.ts --grep "renders Nexyom-branded|live API blocks unauthenticated"
+          E2E_BASE_URL=http://127.0.0.1:3000 E2E_API_URL=http://127.0.0.1:8000/api/v1 E2E_KEYCLOAK_URL=http://127.0.0.1:8080 \
+            npx playwright test e2e/console.spec.ts --grep "renders Nexyom-branded|live API blocks unauthenticated|live Keycloak OIDC discovery|authenticated Keycloak E2E"

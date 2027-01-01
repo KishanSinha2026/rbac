@@ -94,6 +94,12 @@ def _build_env(monkeypatch, *, resolver_handler=None, resolver_secret="res-secre
     db_a = Session(t_eng_a)
     db_b = Session(t_eng_b)
 
+    import socket
+    monkeypatch.setattr(
+        scope_resolution.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
     enc_secret = encrypt(resolver_secret)
     app_a = Application(
         name="Alpha App",
@@ -371,6 +377,12 @@ def test_resolver_ssrf_and_unsafe_redirects_rejected(monkeypatch):
 
     # 17b. Unsafe HTTP 302 redirect from resolver rejected (follow_redirects=False).
     real_client = httpx.Client
+    import socket
+    monkeypatch.setattr(
+        scope_resolution.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
     redirect_transport = httpx.MockTransport(lambda req: httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data"}))
     monkeypatch.setattr(scope_resolution.httpx, "Client", lambda **kwargs: real_client(transport=redirect_transport, **kwargs))
     monkeypatch.setattr(scope_resolution, "validate_resolver_url", lambda url, allow_private=False: url)
@@ -543,6 +555,7 @@ def test_resolver_dns_rebinding_pins_ip_and_blocks_private(monkeypatch):
     assert captured["sni"] == "resolver.example.com"
 
     # DNS failure MUST fail closed (never fall back to unpinned hostname).
+    import socket
     def _fail_dns(*args, **kwargs):
         raise socket.gaierror("NXDOMAIN")
 

@@ -185,7 +185,7 @@ def provision_on_login(body: LoginProvisionRequest | None = None, central: Sessi
     """
     opts = body or LoginProvisionRequest()
     app = ensure_primary_application(central)
-    require_tenant_access(app.id, actor)
+    require_tenant_access(app.id, actor, central=central)
     if opts.subject and opts.subject != actor.subject:
         if not actor.platform_admin and actor.claims.get("service_account") is not True:
             raise HTTPException(status_code=403, detail="Cannot provision another user")

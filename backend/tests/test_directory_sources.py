@@ -995,3 +995,40 @@ def test_directory_group_isolation_revoked_membership_and_empty_reconcile(monkey
         assert directory_api._reconcile_deleted_users(ts, "entra_id", set(), complete=True, allow_empty=True, tenant_id="tenant-a") == 1
         assert ts.get(User, ta_u.id).status == "Paused"
         assert ts.get(User, tb_u.id).status == "Active"
+
+        # 7. Two connections of the SAME provider type with identical external IDs remain isolated.
+        pid_1 = "11111111-1111-1111-1111-111111111111"
+        pid_2 = "22222222-2222-2222-2222-222222222222"
+        directory_api.sync_selected_groups(
+            ts,
+            [{"id": "dup-g", "name": "Same Name"}],
+            {"dup-g": [{"id": "dup-u", "name": "User One", "email": "u1@conn1.test", "enabled": True}]},
+            source_name="ldap",
+            provider_id=pid_1,
+        )
+        directory_api.sync_selected_groups(
+            ts,
+            [{"id": "dup-g", "name": "Same Name"}],
+            {"dup-g": [{"id": "dup-u", "name": "User Two", "email": "u2@conn2.test", "enabled": True}]},
+            source_name="ldap",
+            provider_id=pid_2,
+        )
+        ts.commit()
+        u1 = ts.scalar(select(User).where(User.subject == f"ldap:{pid_1}:dup-u"))
+        u2 = ts.scalar(select(User).where(User.subject == f"ldap:{pid_2}:dup-u"))
+        assert u1 is not None and u2 is not None and u1.id != u2.id
+        # Empty authoritative reconciliation for connection 1 MUST NOT affect connection 2!
+        assert directory_api._reconcile_deleted_users(ts, "ldap", set(), complete=True, allow_empty=True, provider_id=pid_1) == 1
+        assert directory_api._pause_unselected_ldap_groups(ts, set(), complete=True, provider_id=pid_1, allow_empty=True) == 1
+        ts.commit()
+        assert ts.get(User, u1.id).status == "Paused"
+        assert ts.get(User, u2.id).status == "Active"
+        g1 = ts.scalar(select(Group).where(Group.external_id == "dup-g", Group.name == "Same Name"))
+        g2 = ts.scalar(select(Group).where(Group.external_id == "dup-g", Group.name != "Same Name"))
+        assert g1 is not None and g2 is not None
+        assert g1.status == "Paused" and g2.status == "Active"
+        # Incomplete sync (complete=False) MUST NEVER reconcile deletions or remove memberships.
+        assert directory_api._reconcile_deleted_users(ts, "ldap", set(), complete=False, allow_empty=True, provider_id=pid_2) == 0
+        assert directory_api._pause_unselected_ldap_groups(ts, set(), complete=False, provider_id=pid_2, allow_empty=True) == 0
+        assert ts.get(User, u2.id).status == "Active"
+        assert ts.get(Group, g2.id).status == "Active"

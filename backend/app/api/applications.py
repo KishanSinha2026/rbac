@@ -297,7 +297,7 @@ def create_application(body: ApplicationCreate, central: Session = Depends(get_c
     central.add(app)
     try:
         central.flush()
-        provision_database(app, central, force_isolated=body.isolatedDatabase)
+        provisioned = provision_database(app, central, force_isolated=body.isolatedDatabase)
         central.add(PlatformAuditLog(
             actor_subject=actor.subject,
             action="application:register",
@@ -306,6 +306,14 @@ def create_application(body: ApplicationCreate, central: Session = Depends(get_c
             metadata_json={"name": app.name, "slug": app.slug, "isolatedDatabase": body.isolatedDatabase},
         ))
         central.commit()
+        if provisioned.status == "Pending":
+            import time
+            for _ in range(60):
+                central.expire(provisioned)
+                current = central.get(ApplicationDatabase, provisioned.id)
+                if current and current.status in {"Ready", "Failed"}:
+                    break
+                time.sleep(0.25)
     except HTTPException:
         central.rollback()
         raise
@@ -333,7 +341,7 @@ def migrate_all_applications(central: Session = Depends(get_central_db), actor: 
 @router.get("/{app_id}")
 def get_application(app_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     resolved = resolve_app_id(app_id, central)
-    require_tenant_access(resolved, actor)
+    require_tenant_access(resolved, actor, central=central)
     app = central.get(Application, resolved)
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")

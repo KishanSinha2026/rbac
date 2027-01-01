@@ -29,20 +29,28 @@ services:
   migrate:
     build: ./backend
     env_file: ./backend/.env
-    command: ["sh", "-c", "CENTRAL_DATABASE_URL=\"${MIGRATION_DATABASE_URL:-$CENTRAL_DATABASE_URL}\" TENANT_DATABASE_USER=\"${MIGRATION_DB_USER:-$TENANT_DATABASE_USER}\" TENANT_DATABASE_PASSWORD=\"${MIGRATION_DB_PASSWORD:-$TENANT_DATABASE_PASSWORD}\" alembic -c alembic.ini upgrade head && CENTRAL_DATABASE_URL=\"${MIGRATION_DATABASE_URL:-$CENTRAL_DATABASE_URL}\" TENANT_DATABASE_USER=\"${MIGRATION_DB_USER:-$TENANT_DATABASE_USER}\" TENANT_DATABASE_PASSWORD=\"${MIGRATION_DB_PASSWORD:-$TENANT_DATABASE_PASSWORD}\" python -c 'from app.core.db import CentralSession; from app.services.tenants import upgrade_all_application_databases; db = CentralSession(); upgrade_all_application_databases(db); db.close()'"]
+    command: ["python", "scripts/provision_worker.py", "--once"]
     depends_on:
       postgres: { condition: service_healthy }
     restart: "no"
+  provisioner:
+    build: ./backend
+    env_file: ./backend/.env
+    command: ["python", "scripts/provision_worker.py", "--interval", "1.0"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
   api:
     build: ./backend
     env_file: ./backend/.env
     environment:
       SINGLE_APPLICATION_MODE: ${SINGLE_APPLICATION_MODE:-false}
-      ALLOW_DYNAMIC_TENANT_PROVISIONING: ${ALLOW_DYNAMIC_TENANT_PROVISIONING:-false}
+      ALLOW_DYNAMIC_TENANT_PROVISIONING: ${ALLOW_DYNAMIC_TENANT_PROVISIONING:-true}
       MIGRATION_DATABASE_URL: ""
       MIGRATION_DB_USER: ""
       MIGRATION_DB_PASSWORD: ""
-      POSTGRES_ADMIN_URL: ${API_POSTGRES_ADMIN_URL:-}
+      POSTGRES_ADMIN_URL: ""
       AUDIT_ARCHIVE_DIR: /data/audit_archives
     volumes:
       - audit_archives:/data/audit_archives

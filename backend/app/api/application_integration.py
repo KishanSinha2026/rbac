@@ -305,7 +305,7 @@ def run_validation(check_id: Literal["backend", "idp", "oidc_metadata", "oidc_cl
 @router.post("/validation/token")
 def validate_app_token(central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     app = ensure_primary_application(central)
-    require_tenant_access(app.id, actor)
+    require_tenant_access(app.id, actor, central=central)
     auth = app.auth_config or {}
     audiences = actor.claims.get("aud") or []
     audiences = [audiences] if isinstance(audiences, str) else audiences

@@ -6,6 +6,7 @@ RUN groupadd --system nexyom && useradd --system --gid nexyom --create-home nexy
 
 COPY pyproject.toml ./
 COPY app ./app
+COPY scripts ./scripts
 COPY alembic ./alembic
 COPY alembic.ini ./
 RUN pip install --no-cache-dir --timeout 120 --retries 5 . \

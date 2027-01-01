@@ -131,7 +131,7 @@ def test_selected_group_sync_reconciles_only_selected_members(monkeypatch):
     }))
     monkeypatch.setattr(directory, "sync_selected_groups", lambda *_args, **_kwargs: (1, 1))
     monkeypatch.setattr(directory, "_reconcile_deleted_users", lambda _db, _source, subjects, allow_empty=False: seen.append(subjects) or 1)
-    monkeypatch.setattr(directory, "_pause_unselected_ldap_groups", lambda _db, ids: seen.append(ids) or 0)
+    monkeypatch.setattr(directory, "_pause_unselected_ldap_groups", lambda _db, ids, provider_id=None, allow_empty=False: seen.append(ids) or 0)
     monkeypatch.setattr(directory, "record_sync", lambda *_args, **kwargs: seen.append(kwargs["sync_mode"]))
 
     response = directory.sync_directory(

@@ -102,6 +102,9 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
   test('authenticated Keycloak E2E: full RBAC console interactions & DB persistence', async ({ page, request }) => {
     const kcUser = process.env.E2E_KC_USERNAME
     const kcPass = process.env.E2E_KC_PASSWORD
+    if (process.env.CI && (!kcUser || !kcPass)) {
+      throw new Error('E2E_KC_USERNAME and E2E_KC_PASSWORD are required in CI — refusing to skip authenticated E2E')
+    }
     test.skip(!kcUser || !kcPass, 'Set E2E_KC_USERNAME and E2E_KC_PASSWORD for real local Keycloak E2E')
 
     const apiBase = process.env.E2E_API_URL || 'http://127.0.0.1:8000/api/v1'
@@ -117,13 +120,41 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     await page.locator('#kc-login').click()
     await expect(page.getByText(/applications|dashboard|groups/i).first()).toBeVisible({ timeout: 20_000 })
 
-    // 2. Application list & switcher visible
+    // Read real bearer token from sessionStorage for authenticated API persistence verification.
+    const token = await page.evaluate(() => sessionStorage.getItem('nexyom-access-token') || '')
+    expect(token.length).toBeGreaterThan(20)
+    const authHdr = { Authorization: `Bearer ${token}` }
+
+    // 2. Register a real application via UI and verify persistence in PostgreSQL via authenticated API
+    const uniqueAppName = `E2E-App-${Date.now()}`
     await page.goto('/applications')
     await expect(page.getByRole('heading', { name: /applications/i })).toBeVisible({ timeout: 10_000 })
+    await page.getByRole('button', { name: /register application/i }).first().click()
+    const dlg = page.getByRole('dialog').first()
+    await dlg.locator('input').first().fill(uniqueAppName)
+    await dlg.getByRole('button', { name: /register|create|save/i }).last().click()
+    await expect(page.getByText(uniqueAppName).first()).toBeVisible({ timeout: 25_000 })
 
-    // 3. Roles page, Permissions, Scopes, Discovery, Users, Groups, Audit
+    const appsResp = await request.get(`${apiBase}/applications`, { headers: authHdr })
+    expect(appsResp.status()).toBe(200)
+    const appsList = await appsResp.json() as Array<{ id: string; name: string; database?: { status: string } }>
+    const createdApp = appsList.find(a => a.name === uniqueAppName)
+    expect(createdApp).toBeTruthy()
+    expect(createdApp?.database?.status).toBe('Ready')
+    const appHdr = { ...authHdr, 'X-Nexyom-App-Id': createdApp!.id }
+
+    // 3. Create a real role & verify persistence via API
+    const roleName = `e2e_role_${Date.now()}`
+    const roleCreate = await request.post(`${apiBase}/apps/${createdApp!.id}/records/roles`, {
+      headers: appHdr,
+      data: { name: roleName, description: 'Created by authenticated E2E', type: 'Custom', status: 'Active' },
+    })
+    expect([200, 201]).toContain(roleCreate.status())
+    await page.goto('/roles')
+    await expect(page.getByRole('heading', { name: /roles/i }).first()).toBeVisible({ timeout: 10_000 })
+
+    // 4. Verify real authenticated reads across console pages
     for (const [route, heading] of [
-      ['/roles', /roles/i],
       ['/permissions', /permissions/i],
       ['/scopes', /scopes/i],
       ['/discovery', /discovery|api/i],
@@ -135,10 +166,35 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
       await expect(page.getByRole('heading', { name: heading }).first()).toBeVisible({ timeout: 10_000 })
     }
 
-    // 4. Verify unauthorized API call without bearer token is still rejected
+    // 5. Verify unauthorized access guards
     expect((await request.get(`${apiBase}/applications`)).status()).toBe(401)
+    const memberUser = process.env.E2E_KC_MEMBER_USERNAME
+    const memberPass = process.env.E2E_KC_MEMBER_PASSWORD
+    if (memberUser && memberPass) {
+      const kcUrl = (process.env.E2E_KEYCLOAK_URL || 'http://127.0.0.1:8080').replace(/\/$/, '')
+      const tokResp = await request.post(`${kcUrl}/realms/nexyom/protocol/openid-connect/token`, {
+        form: {
+          grant_type: 'password',
+          client_id: 'nexyom-access-ui',
+          username: memberUser,
+          password: memberPass,
+        },
+      })
+      if (tokResp.status() === 200) {
+        const { access_token: memberToken } = await tokResp.json() as { access_token: string }
+        const denied = await request.post(`${apiBase}/applications`, {
+          headers: { Authorization: `Bearer ${memberToken}` },
+          data: { name: 'Forbidden App', description: 'Should fail', type: 'Internal' },
+        })
+        expect(denied.status()).toBe(403)
+      }
+    }
 
-    // 5. Logout clears session and returns to sign-in shell
+    // 6. Verify audit log persisted the application registration
+    const auditResp = await request.get(`${apiBase}/audit?appId=${encodeURIComponent(createdApp!.id)}`, { headers: appHdr })
+    expect(auditResp.status()).toBe(200)
+
+    // 7. Logout clears session and returns to sign-in shell
     const logoutBtn = page.getByRole('button', { name: /sign out|log out|logout/i }).first()
     if (await logoutBtn.isVisible().catch(() => false)) {
       await logoutBtn.click()

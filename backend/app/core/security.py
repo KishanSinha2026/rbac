@@ -779,7 +779,7 @@ def _token_audiences(principal: Principal) -> set[str]:
     return set()
 
 
-def _matches_app_oidc_binding(app, principal: Principal, *, require_binding: bool = False) -> bool:
+def _matches_app_oidc_binding(app, principal: Principal, *, require_binding: bool = True) -> bool:
     """Verify issuer, audience, and clientId claims against trusted server-side application auth_config."""
     cfg = getattr(app, "auth_config", None) or {}
     app_iss = str(cfg.get("jwtIssuer") or "").strip().rstrip("/")
@@ -789,7 +789,7 @@ def _matches_app_oidc_binding(app, principal: Principal, *, require_binding: boo
     token_auds = _token_audiences(principal)
     token_client = str(principal.client_id or principal.claims.get("azp") or principal.claims.get("client_id") or "").strip()
 
-    if require_binding and (not app_iss or not token_iss or not app_client or not token_client):
+    if require_binding and (not app_iss or not app_aud or not app_client or not token_iss or not token_auds or not token_client):
         return False
     if app_iss and token_iss != app_iss:
         return False
@@ -895,14 +895,31 @@ def require_tenant_access(app_id: str, principal: Principal, central=None) -> No
     if token_app:
         if token_app != app_id:
             raise HTTPException(status_code=403, detail="Application boundary violation")
-        # Also verify server-side OIDC issuer/audience/client binding when configured on the target application.
-        if principal.claims.get("token_use") != "service-account-token" and central is not None:
-            from app.models.central import Application
-            app_row = central.get(Application, app_id) if hasattr(central, "get") else None
-            if app_row and getattr(app_row, "auth_config", None):
-                if not _matches_app_oidc_binding(app_row, principal, require_binding=False):
-                    raise HTTPException(status_code=403, detail="Token issuer, audience, or client does not match application binding")
-        return
+        # Service-account tokens are already HMAC-verified against the target app DB's ServiceAccount row.
+        if principal.claims.get("token_use") == "service-account-token":
+            return
+        # Never bypass server-side OIDC issuer/audience/client binding when central session is absent.
+        from app.models.central import Application
+
+        def _verify_with_session(c_db) -> None:
+            app_row = c_db.get(Application, app_id) if hasattr(c_db, "get") else None
+            if not app_row:
+                raise HTTPException(status_code=403, detail="Application not found for token binding verification")
+            if not _matches_app_oidc_binding(app_row, principal, require_binding=True):
+                raise HTTPException(status_code=403, detail="Token issuer, audience, or client does not match application binding")
+
+        if central is not None:
+            _verify_with_session(central)
+            return
+        try:
+            from app.core.db import CentralSession
+            with CentralSession() as c_db:
+                _verify_with_session(c_db)
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=403, detail="Unable to verify application token binding") from exc
     if get_settings().single_application_mode and app_id in {"default", "primary", "global"}:
         return
     # Standard OIDC providers without proprietary application_id claim: verify strict server-side issuer+audience+clientId binding.

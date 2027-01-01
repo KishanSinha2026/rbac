@@ -113,6 +113,11 @@ def _resolve_directory_app_id(
     return resolve_app_id(app_id, central)
 
 
+def _conn_key(source_name: str, provider_id: str | None) -> str:
+    pid = str(provider_id or "").strip()
+    return f"{source_name}:{pid}" if pid else source_name
+
+
 def _find_or_create_external_group(
     db: Session,
     *,
@@ -140,7 +145,10 @@ def _find_or_create_external_group(
         cand_cfg = cand.config or {}
         cand_tenant = str(cand_cfg.get("tenantId") or "").strip() or None
         cand_provider = str(cand_cfg.get("providerId") or "").strip() or None
-        if eff_provider and cand_provider and cand_provider != eff_provider:
+        if eff_provider and cand_provider != eff_provider:
+            if cand_provider is not None:
+                continue
+            # Do not silently merge a legacy un-scoped group into a second connection when another matches.
             continue
         if cand_tenant == eff_tenant or (cand.external_id == scoped_ext_id and eff_tenant):
             group = cand
@@ -154,9 +162,13 @@ def _find_or_create_external_group(
             cfg["tenantId"] = eff_tenant
         if eff_provider:
             cfg["providerId"] = eff_provider
+        final_name = name
+        if db.scalar(select(Group.id).where(Group.name == final_name)):
+            suffix = eff_provider[:8] if eff_provider else (eff_tenant[:8] if eff_tenant else source_name)
+            final_name = f"{name} ({suffix})"
         group = Group(
             external_id=scoped_ext_id if eff_tenant else external_id,
-            name=name,
+            name=final_name,
             description=description,
             type="Synced",
             status="Active",
@@ -172,7 +184,8 @@ def _find_or_create_external_group(
         if prune_stale_if_deleted and was_deleted:
             for stale_ug in db.scalars(select(UserGroup).where(UserGroup.group_id == group.id)).all():
                 db.delete(stale_ug)
-        group.name = name
+        if not db.scalar(select(Group.id).where(Group.name == name, Group.id != group.id)):
+            group.name = name
         cfg = dict(group.config or {})
         if eff_tenant and not cfg.get("tenantId"):
             cfg["tenantId"] = eff_tenant
@@ -225,9 +238,12 @@ def sync_selected_groups(
     failed_group_ids: set[str] | None = None,
     preserve_missing_members: bool = False,
     tenant_id: str | None = None,
+    provider_id: str | None = None,
 ) -> tuple[int, int]:
     now = datetime.now(timezone.utc)
     failed = failed_group_ids or set()
+    eff_provider = str(provider_id or "").strip() or None
+    conn_alias = _conn_key(source_name, eff_provider)
     user_count = 0
     for source in sources:
         external_id = source["id"]
@@ -239,6 +255,7 @@ def sync_selected_groups(
             source_name=source_name,
             now=now,
             tenant_id=tenant_id,
+            provider_id=eff_provider,
         )
         # Never prune existing memberships when fetching members for this group failed or was incomplete.
         if external_id in failed:
@@ -256,20 +273,20 @@ def sync_selected_groups(
             eff_tenant = tenant_id.strip() if tenant_id else None
             if source_name == "keycloak":
                 issuer = get_settings().issuer
-                scoped_subject = subject
+                scoped_subject = f"{conn_alias}:{subject}" if eff_provider else subject
             elif source_name == "entra_id" and eff_tenant:
                 issuer = f"https://login.microsoftonline.com/{eff_tenant}/v2.0"
-                scoped_subject = f"entra:{eff_tenant}:{subject}"
+                scoped_subject = f"{conn_alias}:{eff_tenant}:{subject}" if eff_provider else f"entra:{eff_tenant}:{subject}"
             else:
                 issuer = None
-                scoped_subject = subject
+                scoped_subject = f"{conn_alias}:{subject}" if eff_provider else subject
             user = find_correlated_user(
                 db,
                 scoped_subject,
                 issuer,
                 ad_guid,
                 external_id=subject,
-                provider_alias=source_name,
+                provider_alias=conn_alias,
                 tenant_id=eff_tenant,
             )
             is_new = user is None
@@ -289,7 +306,7 @@ def sync_selected_groups(
                         and (source_name == "keycloak" or user.external_source != "keycloak")):
                     user.status = "Active" if source_user.get("enabled", True) else "Paused"
             db.flush()
-            link_verified_identity(db, user, issuer=issuer, subject=scoped_subject if issuer else None, provider_alias=source_name, external_id=subject, ad_guid=ad_guid, tenant_id=eff_tenant, allow_initial_link=is_new)
+            link_verified_identity(db, user, issuer=issuer, subject=scoped_subject if issuer else None, provider_alias=conn_alias, external_id=subject, ad_guid=ad_guid, tenant_id=eff_tenant, allow_initial_link=is_new)
             # Do not re-add stale group memberships for administratively revoked users.
             if is_revoked:
                 stale_ug = existing_memberships.pop(user.id, None)
@@ -316,22 +333,35 @@ def _reconcile_deleted_users(
     complete: bool = True,
     allow_empty: bool = False,
     tenant_id: str | None = None,
+    provider_id: str | None = None,
 ) -> int:
-    """Deactivate missing users strictly within the same source (and tenant when supplied)."""
+    """Deactivate missing users strictly within the same provider connection (and tenant when supplied)."""
     if not complete or (not seen_subjects and not allow_empty):
         return 0
     from app.models.tenant import UserIdentity
     eff_tenant = tenant_id.strip() if tenant_id else None
+    eff_provider = str(provider_id or "").strip() or None
+    conn_alias = _conn_key(source_name, eff_provider)
     disabled = 0
-    existing_users = db.scalars(select(User).where(User.external_source == source_name, User.deleted_in_source.is_(False))).all()
-    for user in existing_users:
+    if eff_provider:
+        # Strictly select users belonging to this immutable provider connection ID.
+        q = select(UserIdentity.user_id).where(UserIdentity.provider_alias == conn_alias)
         if eff_tenant is not None:
+            q = q.where(UserIdentity.tenant_id == eff_tenant)
+        target_ids = set(db.scalars(q).all())
+        if not target_ids:
+            return 0
+        existing_users = db.scalars(select(User).where(User.id.in_(target_ids), User.deleted_in_source.is_(False))).all()
+    else:
+        existing_users = db.scalars(select(User).where(User.external_source == source_name, User.deleted_in_source.is_(False))).all()
+    for user in existing_users:
+        if not eff_provider and eff_tenant is not None:
             ident_tenants = {
                 str(ti).strip()
                 for ti in db.scalars(
                     select(UserIdentity.tenant_id).where(
                         UserIdentity.user_id == user.id,
-                        UserIdentity.provider_alias == source_name,
+                        UserIdentity.provider_alias == conn_alias,
                         UserIdentity.tenant_id.is_not(None),
                     )
                 ).all()
@@ -360,8 +390,8 @@ def _pause_unselected_ldap_groups(
     paused = 0
     groups = db.scalars(select(Group).where(Group.external_source == "ldap", Group.deleted_in_source.is_(False))).all()
     for group in groups:
-        grp_provider = str((group.config or {}).get("providerId") or "").strip() or None
-        if eff_provider and grp_provider and grp_provider != eff_provider:
+        grp_provider = str((getattr(group, "config", None) or {}).get("providerId") or "").strip() or None
+        if eff_provider and grp_provider != eff_provider:
             continue
         if group.external_id not in selected_ids:
             group.status = "Paused"
@@ -595,11 +625,13 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
         is_complete = bool(directory_data.get("complete", True)) and not sync_errors and not failed_groups and not opts.incremental
         now = datetime.now(timezone.utc)
         conn_tenant_id = str((getattr(connector, "cfg", None) or {}).get("tenantId") or "").strip() or None if effective_source == "entra_id" else None
+        idp_id = str(getattr(idp, "id", "") or "").strip() or None
+        api_conn_alias = _conn_key(effective_source, idp_id)
         with tenant_db(resolved, central) as db:
             if do_groups and do_users:
-                group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=effective_source, failed_group_ids=failed_groups, tenant_id=conn_tenant_id)
+                group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=effective_source, failed_group_ids=failed_groups, tenant_id=conn_tenant_id, provider_id=idp_id)
             elif do_groups:
-                group_count = _sync_groups_only(db, directory_data["groups"], source_name=effective_source, tenant_id=conn_tenant_id)
+                group_count = _sync_groups_only(db, directory_data["groups"], source_name=effective_source, tenant_id=conn_tenant_id, provider_id=idp_id)
             else:
                 group_count = 0
             user_count = 0
@@ -611,10 +643,10 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                         continue
                     if effective_source == "entra_id" and conn_tenant_id:
                         u_issuer = f"https://login.microsoftonline.com/{conn_tenant_id}/v2.0"
-                        scoped_sub = f"entra:{conn_tenant_id}:{subject}"
+                        scoped_sub = f"{api_conn_alias}:{conn_tenant_id}:{subject}" if idp_id else f"entra:{conn_tenant_id}:{subject}"
                     else:
                         u_issuer = None
-                        scoped_sub = subject
+                        scoped_sub = f"{api_conn_alias}:{subject}" if idp_id else subject
                     seen_subjects.add(scoped_sub)
                     ad_guid = _directory_ad_guid(source_user, effective_source)
                     user = find_correlated_user(
@@ -623,7 +655,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                         u_issuer,
                         ad_guid,
                         external_id=subject,
-                        provider_alias=effective_source,
+                        provider_alias=api_conn_alias,
                         tenant_id=conn_tenant_id,
                     )
                     is_new = user is None
@@ -633,11 +665,12 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                     user.email = source_user.get("email")
                     user.external_source = effective_source
                     user.last_synced_at = now
-                    user.deleted_in_source = False
-                    if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
-                        user.status = "Active" if source_user.get("enabled", True) else "Paused"
+                    if not getattr(user, "access_revoked", False):
+                        user.deleted_in_source = False
+                        if not (user.provisioned_at and user.status != "Active"):
+                            user.status = "Active" if source_user.get("enabled", True) else "Paused"
                     db.flush()
-                    link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=effective_source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
+                    link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=api_conn_alias, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
                     user_count += 1
             disabled = _reconcile_deleted_users(
                 db,
@@ -645,6 +678,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 seen_subjects,
                 allow_empty=opts.allowEmptyReconcile,
                 tenant_id=conn_tenant_id,
+                provider_id=idp_id,
             ) if (do_users and opts.reconcileDeleted and is_complete and (seen_subjects or opts.allowEmptyReconcile)) else 0
             paused_groups = 0
             seen_group_ids = {g["id"] for g in directory_data.get("groups") or [] if g.get("id")}
@@ -656,8 +690,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                     if conn_tenant_id and grp_tenant != conn_tenant_id:
                         continue
                     grp_prov = str((grp.config or {}).get("providerId") or "").strip() or None
-                    idp_id = getattr(idp, "id", None)
-                    if idp_id and grp_prov and grp_prov != idp_id:
+                    if idp_id and grp_prov != idp_id:
                         continue
                     if grp.external_id not in seen_group_ids:
                         grp.status = "Paused"
@@ -671,7 +704,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 group_count,
                 user_count,
                 f"directory:{effective_source}-sync" if effective_scope == "all" else f"directory:{effective_source}-{effective_scope}-sync",
-                provider_alias=effective_source,
+                provider_alias=api_conn_alias,
                 sync_mode="incremental" if opts.incremental else ("partial" if not is_complete else "full"),
                 status=sync_status,
                 errors=sync_errors,
@@ -723,6 +756,8 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
         failed_groups = set(directory_data.get("failed_group_ids") or [])
         is_complete = bool(directory_data.get("complete", True)) and not sync_errors and not failed_groups and not effective_incremental
         now = datetime.now(timezone.utc)
+        ldap_idp_obj_id = str(getattr(idp, "id", "") or "").strip() or None
+        ldap_conn_alias = _conn_key("ldap", ldap_idp_obj_id)
         with tenant_db(resolved, central) as db:
             if do_groups and do_users:
                 group_count, user_count = sync_selected_groups(
@@ -732,10 +767,14 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                     source_name="ldap",
                     failed_group_ids=failed_groups,
                     preserve_missing_members=bool(effective_incremental and last_cursor),
+                    provider_id=ldap_idp_obj_id,
                 )
-                seen_subjects = {u["id"] for members in directory_data["memberships"].values() for u in members if u.get("id")}
+                seen_subjects = {
+                    (f"{ldap_conn_alias}:{u['id']}" if ldap_idp_obj_id else u["id"])
+                    for members in directory_data["memberships"].values() for u in members if u.get("id")
+                }
             elif do_groups:
-                group_count = _sync_groups_only(db, directory_data["groups"], source_name="ldap", provider_id=getattr(idp, "id", None))
+                group_count = _sync_groups_only(db, directory_data["groups"], source_name="ldap", provider_id=ldap_idp_obj_id)
                 user_count = 0
                 seen_subjects = set()
             else:
@@ -746,29 +785,40 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
             if do_users and (effective_scope == "users" or cfg.get("groupScope") != "selected"):
                 for source_user in directory_data.get("users") or []:
                     subject = source_user.get("id")
-                    if not subject or subject in seen_subjects:
+                    if not subject:
                         continue
-                    seen_subjects.add(subject)
+                    scoped_sub = f"{ldap_conn_alias}:{subject}" if ldap_idp_obj_id else subject
+                    if scoped_sub in seen_subjects:
+                        continue
+                    seen_subjects.add(scoped_sub)
                     ad_guid = _directory_ad_guid(source_user, "ldap")
-                    user = find_correlated_user(db, subject, None, ad_guid)
-                    if not user:
-                        user = User(subject=subject, name=source_user.get("name") or source_user.get("username") or subject, description=source_user.get("email") or "", type="Human", external_source="ldap")
+                    user = find_correlated_user(db, scoped_sub, None, ad_guid, external_id=subject, provider_alias=ldap_conn_alias)
+                    is_new = user is None
+                    if is_new:
+                        user = User(subject=scoped_sub, name=source_user.get("name") or source_user.get("username") or subject, description=source_user.get("email") or "", type="Human", external_source="ldap")
                         db.add(user)
                     user.email = source_user.get("email")
                     user.external_source = "ldap"
                     user.last_synced_at = now
-                    user.deleted_in_source = False
-                    if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
-                        user.status = "Active" if source_user.get("enabled", True) else "Paused"
+                    if not getattr(user, "access_revoked", False):
+                        user.deleted_in_source = False
+                        if not (user.provisioned_at and user.status != "Active"):
+                            user.status = "Active" if source_user.get("enabled", True) else "Paused"
                     db.flush()
-                    link_verified_identity(db, user, issuer=None, subject=subject, provider_alias="ldap", external_id=subject, ad_guid=ad_guid)
+                    link_verified_identity(db, user, issuer=None, subject=scoped_sub, provider_alias=ldap_conn_alias, external_id=subject, ad_guid=ad_guid, allow_initial_link=is_new)
                     user_count += 1
             group_ids = {group["id"] for group in directory_data["groups"]}
-            disabled = _reconcile_deleted_users(db, "ldap", seen_subjects, allow_empty=opts.allowEmptyReconcile) if (do_users and opts.reconcileDeleted and is_complete and (seen_subjects or opts.allowEmptyReconcile)) else 0
+            disabled = _reconcile_deleted_users(
+                db,
+                "ldap",
+                seen_subjects,
+                allow_empty=opts.allowEmptyReconcile,
+                provider_id=ldap_idp_obj_id,
+            ) if (do_users and opts.reconcileDeleted and is_complete and (seen_subjects or opts.allowEmptyReconcile)) else 0
             paused_groups = _pause_unselected_ldap_groups(
                 db,
                 group_ids,
-                provider_id=getattr(idp, "id", None),
+                provider_id=ldap_idp_obj_id,
                 allow_empty=opts.allowEmptyReconcile,
             ) if (do_groups and is_complete and (group_ids or opts.allowEmptyReconcile)) else 0
             sync_status = "Success" if is_complete or (effective_incremental and not sync_errors and not failed_groups) else "Partial"
