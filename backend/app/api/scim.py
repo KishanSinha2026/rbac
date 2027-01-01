@@ -19,7 +19,7 @@ from app.core.security import Principal, decode_token, decrypt
 from app.models.central import IdentityProvider
 from app.models.tenant import AuditEvent, Group, User, UserGroup
 from app.services.cache import cache
-from app.services.identity_correlation import link_verified_identity
+from app.services.identity_correlation import find_correlated_user, link_verified_identity
 from app.services.tenants import ensure_primary_application, tenant_db
 
 
@@ -61,13 +61,25 @@ def _require_scim_auth(
     return principal
 
 
-def _scim_user(user: User) -> dict[str, Any]:
+def _scim_provider_alias(actor: Principal) -> str:
+    alias = str((actor.claims or {}).get("scim_provider_alias") or "default").strip()
+    return f"scim:{alias}" if not alias.startswith("scim:") else alias
+
+
+def _scim_user(user: User, external_id: str | None = None) -> dict[str, Any]:
     parts = (user.name or "").split(" ", 1)
+    ext_val = external_id
+    if ext_val is None:
+        raw_sub = user.subject or ""
+        if raw_sub.startswith("scim:") and raw_sub.count(":") >= 2:
+            ext_val = raw_sub.split(":", 2)[2]
+        else:
+            ext_val = raw_sub
     return {
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
         "id": user.id,
-        "externalId": user.subject,
-        "userName": user.email or user.subject,
+        "externalId": ext_val,
+        "userName": user.email or ext_val,
         "name": {"formatted": user.name, "givenName": parts[0], "familyName": parts[1] if len(parts) > 1 else ""},
         "emails": ([{"value": user.email, "primary": True}] if user.email else []),
         "active": user.status == "Active" and not getattr(user, "deleted_in_source", False) and not getattr(user, "access_revoked", False),
@@ -127,16 +139,25 @@ def list_scim_users(
     actor: Principal = Depends(_require_scim_auth),
 ):
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
+    conn_alias = _scim_provider_alias(actor)
     with tenant_db(app_id, central) as db:
+        from app.models.tenant import UserIdentity
         rows = db.scalars(select(User).order_by(User.created_at.asc())).all()
+        ext_by_uid = {
+            ui.user_id: ui.external_id
+            for ui in db.scalars(select(UserIdentity).where(UserIdentity.provider_alias == conn_alias, UserIdentity.external_id.is_not(None))).all()
+        }
+        # Restrict listing strictly to users linked to this SCIM connection when called with a dedicated SCIM credential.
+        if (actor.claims or {}).get("scim_provider_alias"):
+            rows = [u for u in rows if u.id in ext_by_uid]
         if filter:
             fl = filter.lower()
             if 'eq "' in fl:
                 val = filter.split('"', 2)[1].strip().lower()
                 if "username" in fl or "email" in fl:
-                    rows = [u for u in rows if (u.email or "").lower() == val or (u.subject or "").lower() == val]
+                    rows = [u for u in rows if (u.email or "").lower() == val or (ext_by_uid.get(u.id) or "").lower() == val]
                 elif "externalid" in fl:
-                    rows = [u for u in rows if (u.subject or "").lower() == val]
+                    rows = [u for u in rows if (ext_by_uid.get(u.id) or "").lower() == val]
         total = len(rows)
         page = rows[startIndex - 1 : startIndex - 1 + count]
         return {
@@ -144,7 +165,7 @@ def list_scim_users(
             "totalResults": total,
             "startIndex": startIndex,
             "itemsPerPage": len(page),
-            "Resources": [_scim_user(u) for u in page],
+            "Resources": [_scim_user(u, external_id=ext_by_uid.get(u.id)) for u in page],
         }
 
 
@@ -195,11 +216,28 @@ def create_scim_user(
     full_name = str(name_obj.get("formatted") or f"{name_obj.get('givenName', '')} {name_obj.get('familyName', '')}".strip() or user_name or ext_id)
     active = _parse_scim_bool(payload.get("active"), True)
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
+    conn_alias = _scim_provider_alias(actor)
+    scoped_subject = f"{conn_alias}:{ext_id}"
     with tenant_db(app_id, central) as db:
-        # Never match existing users by email (identity_correlation invariant); match by external subject only.
-        user = db.scalar(select(User).where(User.subject == ext_id))
-        if not user:
-            user = User(subject=ext_id, name=full_name, email=email, description=email or "", type="Human", external_source="scim", status="Active" if active else "Paused")
+        # Strictly correlate within this SCIM connection's provider_alias (never merge across connections or by email).
+        user = find_correlated_user(
+            db,
+            subject=scoped_subject,
+            issuer=None,
+            external_id=ext_id,
+            provider_alias=conn_alias,
+        )
+        is_new = user is None
+        if is_new:
+            user = User(
+                subject=scoped_subject,
+                name=full_name,
+                email=email,
+                description=email or "",
+                type="Human",
+                external_source=conn_alias,
+                status="Active" if active else "Paused",
+            )
             if not active:
                 user.deleted_in_source = True
                 user.access_revoked = True
@@ -208,7 +246,7 @@ def create_scim_user(
         else:
             user.name = full_name
             user.email = email
-            user.external_source = "scim"
+            user.external_source = conn_alias
             user.deleted_in_source = not active
             if active and getattr(user, "revoked_reason", None) == "scim:deactivated":
                 user.access_revoked = False
@@ -218,11 +256,11 @@ def create_scim_user(
                 user.status = "Active" if active else "Paused"
         user.last_synced_at = datetime.now(timezone.utc)
         db.flush()
-        link_verified_identity(db, user, issuer=None, subject=ext_id, provider_alias="scim", external_id=ext_id)
-        db.add(AuditEvent(actor=actor.subject, action="scim:user-upsert", target=user.id, result="Changed", source="SCIM 2.0", category="DirectorySync"))
+        link_verified_identity(db, user, issuer=None, subject=None, provider_alias=conn_alias, external_id=ext_id, actor_subject=actor.subject, allow_initial_link=is_new)
+        db.add(AuditEvent(actor=actor.subject, action="scim:user-upsert", target=user.id, result="Changed", source="SCIM 2.0", category="DirectorySync", metadata_json={"providerAlias": conn_alias, "externalId": ext_id}))
         db.commit()
         cache.invalidate_app(app_id)
-        return _scim_user(user)
+        return _scim_user(user, external_id=ext_id)
 
 
 @router.get("/Users/{user_id}")
@@ -316,10 +354,11 @@ def create_scim_group(payload: dict[str, Any], x_nexyom_app_id: str = Header(def
         raise HTTPException(status_code=422, detail="displayName is required")
     ext_id = str(payload.get("externalId") or display_name).strip()
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
+    conn_alias = _scim_provider_alias(actor)
     with tenant_db(app_id, central) as db:
-        group = db.scalar(select(Group).where(Group.external_id == ext_id))
+        group = db.scalar(select(Group).where(Group.external_id == ext_id, Group.external_source == conn_alias))
         if not group:
-            group = Group(name=display_name, external_id=ext_id, description="Provisioned via SCIM 2.0", type="Synced", status="Active", external_source="scim", last_synced_at=datetime.now(timezone.utc))
+            group = Group(name=display_name, external_id=ext_id, description="Provisioned via SCIM 2.0", type="Synced", status="Active", external_source=conn_alias, last_synced_at=datetime.now(timezone.utc))
             db.add(group)
             db.flush()
         members_out = []

@@ -24,12 +24,13 @@ class UserIdentity(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "user_identities"
     __table_args__ = (
         UniqueConstraint("issuer", "subject", name="uq_user_identity_issuer_subject"),
-        UniqueConstraint("provider_alias", "external_id", name="uq_user_identity_provider_external"),
+        UniqueConstraint("provider_alias", "tenant_id", "external_id", name="uq_user_identity_provider_tenant_external"),
     )
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     issuer: Mapped[str | None] = mapped_column(String(500))
     subject: Mapped[str | None] = mapped_column(String(180))
     provider_alias: Mapped[str | None] = mapped_column(String(120))
+    tenant_id: Mapped[str | None] = mapped_column(String(180), index=True)
     external_id: Mapped[str | None] = mapped_column(String(180))
     ad_object_guid: Mapped[str | None] = mapped_column(String(36), unique=True)
     verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

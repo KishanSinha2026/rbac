@@ -90,6 +90,7 @@ def sync_selected_groups(
     source_name: str = "keycloak",
     failed_group_ids: set[str] | None = None,
     preserve_missing_members: bool = False,
+    tenant_id: str | None = None,
 ) -> tuple[int, int]:
     now = datetime.now(timezone.utc)
     failed = failed_group_ids or set()
@@ -129,11 +130,29 @@ def sync_selected_groups(
             if not subject:
                 continue
             ad_guid = _directory_ad_guid(source_user, source_name)
-            issuer = get_settings().issuer if source_name == "keycloak" else None
-            user = find_correlated_user(db, subject, issuer, ad_guid)
-            if not user:
+            eff_tenant = tenant_id.strip() if tenant_id else None
+            if source_name == "keycloak":
+                issuer = get_settings().issuer
+                scoped_subject = subject
+            elif source_name == "entra_id" and eff_tenant:
+                issuer = f"https://login.microsoftonline.com/{eff_tenant}/v2.0"
+                scoped_subject = f"entra:{eff_tenant}:{subject}"
+            else:
+                issuer = None
+                scoped_subject = subject
+            user = find_correlated_user(
+                db,
+                scoped_subject,
+                issuer,
+                ad_guid,
+                external_id=subject,
+                provider_alias=source_name,
+                tenant_id=eff_tenant,
+            )
+            is_new = user is None
+            if is_new:
                 name = (f"{source_user.get('firstName', '')} {source_user.get('lastName', '')}").strip() or source_user.get("name") or source_user.get("username") or subject
-                user = User(subject=subject, name=name, description=source_user.get("email") or "", type="Human", external_source=source_name)
+                user = User(subject=scoped_subject, name=name, description=source_user.get("email") or "", type="Human", external_source=source_name)
                 db.add(user)
             user.email = source_user.get("email")
             if source_name == "keycloak" or user.external_source != "keycloak":
@@ -146,7 +165,7 @@ def sync_selected_groups(
                     and (source_name == "keycloak" or user.external_source != "keycloak")):
                 user.status = "Active" if source_user.get("enabled", True) else "Paused"
             db.flush()
-            link_verified_identity(db, user, issuer=issuer, subject=subject, provider_alias=source_name, external_id=subject, ad_guid=ad_guid)
+            link_verified_identity(db, user, issuer=issuer, subject=scoped_subject if issuer else None, provider_alias=source_name, external_id=subject, ad_guid=ad_guid, tenant_id=eff_tenant, allow_initial_link=is_new)
             member_ids.add(user.id)
             user_count += 1
             if user.id not in existing_memberships:
@@ -339,19 +358,35 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
         failed_groups = set(directory_data.get("failed_group_ids") or [])
         is_complete = bool(directory_data.get("complete", True)) and not sync_errors and not failed_groups and not opts.incremental
         now = datetime.now(timezone.utc)
+        conn_tenant_id = str((getattr(connector, "cfg", None) or {}).get("tenantId") or "").strip() or None if opts.source == "entra_id" else None
         with tenant_db(resolved, central) as db:
-            group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=opts.source, failed_group_ids=failed_groups)
+            group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=opts.source, failed_group_ids=failed_groups, tenant_id=conn_tenant_id)
             user_count = 0
             seen_subjects: set[str] = set()
             for source_user in directory_data.get("users") or []:
                 subject = source_user.get("id")
                 if not subject:
                     continue
-                seen_subjects.add(subject)
+                if opts.source == "entra_id" and conn_tenant_id:
+                    u_issuer = f"https://login.microsoftonline.com/{conn_tenant_id}/v2.0"
+                    scoped_sub = f"entra:{conn_tenant_id}:{subject}"
+                else:
+                    u_issuer = None
+                    scoped_sub = subject
+                seen_subjects.add(scoped_sub)
                 ad_guid = _directory_ad_guid(source_user, opts.source)
-                user = find_correlated_user(db, subject, None, ad_guid)
-                if not user:
-                    user = User(subject=subject, name=source_user.get("name") or subject, description=source_user.get("email") or "", type="Human", external_source=opts.source)
+                user = find_correlated_user(
+                    db,
+                    scoped_sub,
+                    u_issuer,
+                    ad_guid,
+                    external_id=subject,
+                    provider_alias=opts.source,
+                    tenant_id=conn_tenant_id,
+                )
+                is_new = user is None
+                if is_new:
+                    user = User(subject=scoped_sub, name=source_user.get("name") or subject, description=source_user.get("email") or "", type="Human", external_source=opts.source)
                     db.add(user)
                 user.email = source_user.get("email")
                 user.external_source = opts.source
@@ -360,7 +395,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
                     user.status = "Active" if source_user.get("enabled", True) else "Paused"
                 db.flush()
-                link_verified_identity(db, user, issuer=None, subject=subject, provider_alias=opts.source, external_id=subject, ad_guid=ad_guid)
+                link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=opts.source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
                 user_count += 1
             disabled = _reconcile_deleted_users(db, opts.source, seen_subjects) if (opts.reconcileDeleted and is_complete and seen_subjects) else 0
             sync_status = "Success" if is_complete or (opts.incremental and not sync_errors and not failed_groups) else "Partial"
@@ -675,8 +710,9 @@ def import_csv_directory(
 
         for row_idx, r in enumerate(parsed_rows, start=1):
             seen_subjects.add(r["subject"])
-            user = find_correlated_user(db, r["subject"], None, r["ad_guid"])
-            if not user:
+            user = find_correlated_user(db, r["subject"], None, r["ad_guid"], external_id=r["subject"], provider_alias="csv")
+            is_new = user is None
+            if is_new:
                 user = User(subject=r["subject"], name=r["name"], email=r["email"], description=r["email"] or "", type="Human", external_source="csv")
                 db.add(user)
                 created_users += 1
@@ -691,7 +727,7 @@ def import_csv_directory(
             if not getattr(user, "access_revoked", False):
                 user.status = r["status"]
             db.flush()
-            link_verified_identity(db, user, issuer=None, subject=r["subject"], provider_alias="csv", external_id=r["subject"], ad_guid=r["ad_guid"])
+            link_verified_identity(db, user, issuer=None, subject=None, provider_alias="csv", external_id=r["subject"], ad_guid=r["ad_guid"], allow_initial_link=is_new)
 
             for gname in r["groups"]:
                 grp = groups_by_name.get(gname.lower())

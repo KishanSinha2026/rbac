@@ -491,7 +491,13 @@ def test_incremental_sync_preserves_unchanged_group_members(tenant_db_session):
     g = Group(external_id="g-1", name="Eng", status="Active", type="Synced", external_source="ldap")
     tenant_db_session.add_all([u1, u2, g])
     tenant_db_session.flush()
-    tenant_db_session.add_all([UserGroup(user_id=u1.id, group_id=g.id), UserGroup(user_id=u2.id, group_id=g.id)])
+    from app.models.tenant import UserIdentity
+    tenant_db_session.add_all([
+        UserIdentity(user_id=u1.id, provider_alias="ldap", external_id="u-1"),
+        UserIdentity(user_id=u2.id, provider_alias="ldap", external_id="u-2"),
+        UserGroup(user_id=u1.id, group_id=g.id),
+        UserGroup(user_id=u2.id, group_id=g.id),
+    ])
     tenant_db_session.commit()
 
     directory.sync_selected_groups(
@@ -580,7 +586,7 @@ def test_entra_synced_user_correlates_by_oid_not_pairwise_sub(tenant_db_session)
     synced_user = User(subject=entra_oid, name="Entra Test User", email="entra@test", status="Active", type="Human", external_source="entra_id")
     tenant_db_session.add(synced_user)
     tenant_db_session.flush()
-    link_verified_identity(tenant_db_session, synced_user, provider_alias="entra_id", external_id=entra_oid)
+    link_verified_identity(tenant_db_session, synced_user, provider_alias="entra_id", tenant_id="test-tenant", external_id=entra_oid)
     tenant_db_session.add(UserRole(user_id=synced_user.id, role_id=ctx["global_member_role"].id, assigned_by="admin", status="Active"))
     tenant_db_session.commit()
 
@@ -632,7 +638,7 @@ def test_http_routes_enforce_org_a_admin_vs_org_b_member(tenant_db_session, cent
     monkeypatch.setattr(catalog, "resolve_app_id", lambda app_id, central: fake_app.id)
     monkeypatch.setattr(catalog, "tenant_db", fake_tenant_db)
     monkeypatch.setattr("app.core.db.CentralSession", lambda: _DummyCM(central_db_session))
-    monkeypatch.setattr("app.core.security._is_platform_admin_in_db", lambda subject: False)
+    monkeypatch.setattr("app.core.security._is_platform_admin_in_db", lambda subject, issuer=None: False)
     monkeypatch.setattr(rbac.cache, "invalidate_app", lambda app_id: None)
     monkeypatch.setattr(provisioning.cache, "invalidate_app", lambda app_id: None)
     monkeypatch.setattr(catalog.cache, "invalidate_app", lambda app_id: None)

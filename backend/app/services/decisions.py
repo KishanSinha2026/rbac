@@ -387,9 +387,13 @@ def evaluate(
     verified_oauth_scopes: set[str] | None = None,
     verified_external_id: str | None = None,
     verified_tenant_id: str | None = None,
+    verified_provider_alias: str | None = None,
 ):
     """Evaluate authorization request with default-deny, hierarchical scope inheritance,
     trusted attribute isolation, deterministic priority, unconditional Deny, and deny-overrides."""
+    from fastapi import HTTPException
+    from app.services.identity_correlation import extract_entra_tenant_id, find_correlated_user
+
     trace = [
         f"Application: {request.appId}",
         f"Principal: {request.principal}",
@@ -399,33 +403,34 @@ def evaluate(
         trace.append(f"Scope: {request.scope}")
 
     user = None
-    if verified_issuer:
-        user = session.scalar(
-            select(User).join(UserIdentity, UserIdentity.user_id == User.id).where(
-                UserIdentity.issuer == verified_issuer.rstrip("/"), UserIdentity.subject == request.principal
+    norm_issuer = verified_issuer.strip().rstrip("/") if verified_issuer else None
+    is_entra = bool(norm_issuer and "login.microsoftonline.com" in norm_issuer.lower())
+    eff_alias = verified_provider_alias or ("entra_id" if (is_entra and verified_external_id) else None)
+    eff_tenant = verified_tenant_id or (extract_entra_tenant_id(norm_issuer) if is_entra else None)
+    if norm_issuer or verified_external_id:
+        try:
+            user = find_correlated_user(
+                session,
+                subject=request.principal,
+                issuer=norm_issuer,
+                external_id=verified_external_id,
+                provider_alias=eff_alias,
+                tenant_id=eff_tenant,
             )
-        )
-    if not user and verified_external_id:
-        user = session.scalar(
-            select(User).join(UserIdentity, UserIdentity.user_id == User.id).where(
-                UserIdentity.external_id == verified_external_id
+        except HTTPException as exc:
+            reason = str(exc.detail)
+            resp = DecisionResponse(
+                decision="DENY",
+                reason=reason,
+                matchedPolicy="Identity correlation guard",
+                trace=trace + [reason],
             )
-        )
+            return (resp, None) if return_policy_id else resp
+    else:
+        user = session.scalar(select(User).where(User.subject == request.principal))
         if not user:
-            user = session.scalar(select(User).where(User.subject == verified_external_id))
-    if not user:
-        direct_user = session.scalar(select(User).where(User.subject == request.principal))
-        if direct_user and verified_issuer:
-            different_issuer = session.scalar(select(UserIdentity.id).where(
-                UserIdentity.user_id == direct_user.id, UserIdentity.issuer.is_not(None),
-                UserIdentity.issuer != verified_issuer.rstrip("/"),
-            ))
-            user = None if different_issuer else direct_user
-        else:
-            user = direct_user
-    if not user and not verified_issuer:
-        # Preserve legacy administrator simulation by email or display name; never use it to merge identities.
-        user = session.scalar(select(User).where((User.email == request.principal) | (User.name == request.principal)))
+            # Preserve legacy administrator simulation by email or display name; never used when verified_issuer is set.
+            user = session.scalar(select(User).where((User.email == request.principal) | (User.name == request.principal)))
     if not user or user.status != "Active" or getattr(user, "deleted_in_source", False) or getattr(user, "access_revoked", False):
         reason = (
             "User access has been revoked"

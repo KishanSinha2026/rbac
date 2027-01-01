@@ -40,7 +40,9 @@ class ApplicationDatabase(IdMixin, TimestampMixin, CentralBase):
 
 class PlatformUser(IdMixin, TimestampMixin, CentralBase):
     __tablename__ = "platform_users"
-    subject: Mapped[str] = mapped_column(String(180), unique=True, nullable=False)
+    __table_args__ = (UniqueConstraint("issuer", "subject", name="uq_platform_user_issuer_subject"),)
+    issuer: Mapped[str | None] = mapped_column(String(500), index=True)
+    subject: Mapped[str] = mapped_column(String(180), nullable=False, index=True)
     email: Mapped[str | None] = mapped_column(String(320), index=True)
     display_name: Mapped[str | None] = mapped_column(String(180))
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -94,13 +96,21 @@ class UserInvitation(IdMixin, TimestampMixin, CentralBase):
     application_id: Mapped[str | None] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"), index=True)
     role_id: Mapped[str | None] = mapped_column(String(36))
     scope_instance_id: Mapped[str | None] = mapped_column(String(36))
+    expected_issuer: Mapped[str | None] = mapped_column(String(500))
+    expected_tenant_id: Mapped[str | None] = mapped_column(String(180))
+    expected_subject: Mapped[str | None] = mapped_column(String(180))
     token_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(24), default="Pending", nullable=False)
     invited_by: Mapped[str] = mapped_column(String(180), nullable=False)
+    invited_by_issuer: Mapped[str | None] = mapped_column(String(500))
+    invited_by_is_platform_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     accepted_subject: Mapped[str | None] = mapped_column(String(180))
+    accepted_issuer: Mapped[str | None] = mapped_column(String(500))
+    accepted_tenant_id: Mapped[str | None] = mapped_column(String(180))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
 
 
 class PlatformSetting(IdMixin, TimestampMixin, CentralBase):

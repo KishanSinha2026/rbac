@@ -241,11 +241,21 @@ def test_secret_redaction_strips_sensitive_audit_values():
 
 
 def test_single_app_mode_disables_dynamic_database_provisioning(monkeypatch):
+    from types import SimpleNamespace
     from app.models.central import Application
     from app.services import tenants
 
     engine = create_engine("sqlite+pysqlite:///:memory:")
     CentralBase.metadata.create_all(engine)
+    monkeypatch.setattr(
+        tenants,
+        "get_settings",
+        lambda: SimpleNamespace(
+            single_application_mode=True,
+            allow_dynamic_tenant_provisioning=False,
+            central_database_url="sqlite+pysqlite:///:memory:",
+        ),
+    )
     monkeypatch.setattr(tenants, "create_engine", lambda *args, **kwargs: pytest.fail("must NOT call CREATE DATABASE in single-application mode"))
     monkeypatch.setattr(tenants, "encrypt", lambda value: f"enc:{value}")
     with Session(engine) as db:
@@ -255,3 +265,117 @@ def test_single_app_mode_disables_dynamic_database_provisioning(monkeypatch):
         record = provision_database(app, db)
         assert record.status == "Ready"
         assert record.encrypted_url.startswith("enc:")
+
+
+def test_provision_database_mode_matrix(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.models.central import Application, ApplicationDatabase
+    from app.services import tenants
+
+    # Conflicting config normalization: single_application_mode always wins.
+    conflict = Settings(single_application_mode=True, allow_dynamic_tenant_provisioning=True)
+    assert conflict.single_application_mode is True
+    assert conflict.allow_dynamic_tenant_provisioning is False
+
+    # (True, True) passed via bypassed settings object + force_isolated=True: still never creates a DB.
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    CentralBase.metadata.create_all(engine)
+    monkeypatch.setattr(tenants, "encrypt", lambda value: f"enc:{value}")
+    monkeypatch.setattr(tenants, "create_engine", lambda *args, **kwargs: pytest.fail("must NOT call CREATE DATABASE when single_application_mode=True"))
+    monkeypatch.setattr(
+        tenants,
+        "get_settings",
+        lambda: SimpleNamespace(
+            single_application_mode=True,
+            allow_dynamic_tenant_provisioning=True,
+            central_database_url="sqlite+pysqlite:///:memory:",
+        ),
+    )
+    with Session(engine) as db:
+        app = Application(name="Single Conflict App", slug="single-conflict", owner_subject="admin", is_primary=True)
+        db.add(app)
+        db.flush()
+        record = provision_database(app, db, force_isolated=True)
+        assert record.status == "Ready"
+        assert record.encrypted_url.startswith("enc:")
+
+    # (False, False): multi-app mode with dynamic provisioning explicitly disabled blocks CREATE DATABASE (even with force_isolated=True).
+    monkeypatch.setattr(
+        tenants,
+        "get_settings",
+        lambda: SimpleNamespace(
+            single_application_mode=False,
+            allow_dynamic_tenant_provisioning=False,
+            central_database_url="sqlite+pysqlite:///:memory:",
+        ),
+    )
+    with Session(engine) as db:
+        app = Application(name="Blocked App", slug="blocked-app", owner_subject="admin", is_primary=False)
+        db.add(app)
+        db.flush()
+        with pytest.raises(HTTPException) as exc:
+            provision_database(app, db, force_isolated=True)
+        assert exc.value.status_code == 403
+
+        # Existing ApplicationDatabase binding is preserved even when dynamic provisioning is disabled.
+        existing = ApplicationDatabase(
+            application_id=app.id,
+            database_name="nexyom_app_existing",
+            encrypted_url="enc:existing",
+            migration_revision="tenant_0012",
+            status="Ready",
+        )
+        db.add(existing)
+        db.flush()
+        preserved = provision_database(app, db, force_isolated=True)
+        assert preserved.database_name == "nexyom_app_existing"
+
+    # (False, True): multi-app mode with dynamic provisioning enabled creates an isolated DB and runs migrations.
+    executed_sql: list[str] = []
+    upgraded: list[str] = []
+
+    class FakeConn:
+        def execute(self, stmt, params=None):
+            executed_sql.append(str(stmt))
+            return SimpleNamespace(scalar=lambda: None)
+
+    class FakeEngine:
+        @contextmanager
+        def connect(self):
+            yield FakeConn()
+
+        def dispose(self):
+            pass
+
+    monkeypatch.setattr(
+        tenants,
+        "get_settings",
+        lambda: SimpleNamespace(
+            single_application_mode=False,
+            allow_dynamic_tenant_provisioning=True,
+            central_database_url="postgresql+psycopg://nexyom:pw@localhost:5432/nexyom_platform",
+            postgres_admin_url="postgresql+psycopg://nexyom:pw@localhost:5432/postgres",
+            tenant_database_host="localhost",
+            tenant_database_port=5432,
+            tenant_database_user="nexyom",
+            tenant_database_password="pw",
+        ),
+    )
+    monkeypatch.setattr(tenants, "create_engine", lambda *args, **kwargs: FakeEngine())
+    monkeypatch.setattr(tenants, "resolve_tenant_migration_head", lambda cfg=None: "tenant_0012")
+    monkeypatch.setattr(tenants, "get_applied_db_revision", lambda url, version_table="alembic_version": "tenant_0012")
+    monkeypatch.setattr(tenants.command, "upgrade", lambda cfg, target: upgraded.append(f"{cfg.get_main_option('sqlalchemy.url')}:{target}"))
+
+    with Session(engine) as db:
+        app = Application(name="Multi App", slug="multi-app", owner_subject="admin", is_primary=False)
+        db.add(app)
+        db.flush()
+        record = provision_database(app, db)
+        expected_name = f"nexyom_app_{app.id.replace('-', '')}"
+        assert record.database_name == expected_name
+        assert record.status == "Ready"
+        assert record.migration_revision == "tenant_0012"
+        assert any(f'CREATE DATABASE "{expected_name}"' in sql for sql in executed_sql)
+        assert len(upgraded) == 1 and upgraded[0].endswith(f"/{expected_name}:head")

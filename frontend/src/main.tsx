@@ -50,7 +50,7 @@ function LoginScreen({ initialError }: { initialError: string }) {
           {inviteToken
             ? 'You have been invited to join Nexyom Access. Authenticate with your enterprise identity provider to accept your invitation.'
             : bootstrapRequired
-              ? 'Initial setup detected. Sign in with your configured identity provider to initialize the first platform administrator.'
+              ? 'Initial setup detected. Sign in with an authorized administrator identity (trusted issuer and group, or one-time bootstrap credential).'
               : 'Sign in with your organization’s configured identity provider.'}
         </p>
 

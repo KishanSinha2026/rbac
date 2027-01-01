@@ -11,7 +11,7 @@ routes:
       nodes:
         "host.docker.internal:9000": 1
 
-  # Protected API routes (enforced by Nexyom Access RBAC)
+  # Protected API routes (enforced by Nexyom Access RBAC; supports both global and scoped endpoints)
   - id: nexyom-protected
     priority: 0
     uri: /api/*
@@ -22,6 +22,10 @@ routes:
             - "X-RBAC-Scope"
             - "X-RBAC-Decision"
             - "X-RBAC-Principal"
+            - "X-RBAC-App-Id"
+            - "X-RBAC-Resolved-Scope"
+            - "X-RBAC-Gateway-Signature"
+            - "X-RBAC-Timestamp"
             - "X-User-Id"
       forward-auth:
         uri: "http://host.docker.internal:8000/api/v1/gateway/apisix/authorize"
@@ -35,6 +39,10 @@ routes:
           - "X-User-Id"
           - "X-RBAC-Decision"
           - "X-RBAC-Principal"
+          - "X-RBAC-App-Id"
+          - "X-RBAC-Resolved-Scope"
+          - "X-RBAC-Gateway-Signature"
+          - "X-RBAC-Timestamp"
         allow_degradation: false
         status_on_error: 503
         timeout: 4000

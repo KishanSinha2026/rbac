@@ -58,8 +58,12 @@ class AuthenticationWrite(BaseModel):
 class AuthorizationWrite(BaseModel):
     integrationMethod: Literal["Middleware", "Gateway"] = "Middleware"
     rbacApiUrl: str = ""
-    trustedScopeSource: Literal["server-context", "verified-token-claim"] = "server-context"
+    trustedScopeSource: Literal["server-context", "verified-token-claim", "resource-resolver"] = "server-context"
     scopeClaim: str = ""
+    resolverUrl: str = ""
+    resolverAuthToken: str = ""
+    allowPrivateResolver: bool = False
+    requireGatewaySignature: bool = False
     failClosed: bool = True
 
     @field_validator("rbacApiUrl")
@@ -197,23 +201,41 @@ def save_authentication(body: AuthenticationWrite, central: Session = Depends(ge
 @router.get("/authorization")
 def get_authorization(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
+    raw = dict(app.authorization_config or {})
+    has_resolver_token = bool(raw.pop("encryptedResolverToken", None))
+    raw.pop("resolverAuthToken", None)
     return {"integrationMethod": (app.config or {}).get("integrationMethod", "Middleware"),
-            **(app.authorization_config or {}), "failClosed": True, "appId": app.id,
-            "configured": bool((app.authorization_config or {}).get("rbacApiUrl")),
-            "decisionEndpoint": f"{(app.authorization_config or {}).get('rbacApiUrl', '').rstrip('/')}/decisions" if (app.authorization_config or {}).get("rbacApiUrl") else ""}
+            **raw, "hasResolverToken": has_resolver_token, "failClosed": True, "appId": app.id,
+            "configured": bool(raw.get("rbacApiUrl")),
+            "decisionEndpoint": f"{raw.get('rbacApiUrl', '').rstrip('/')}/decisions" if raw.get("rbacApiUrl") else ""}
 
 
 @router.put("/authorization")
 def save_authorization(body: AuthorizationWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    from app.services.scope_resolution import validate_resolver_url
+
     app = ensure_primary_application(central, actor.subject)
     if not body.failClosed:
         raise HTTPException(status_code=422, detail="Application authorization must fail closed")
     if body.trustedScopeSource == "verified-token-claim" and not body.scopeClaim:
         raise HTTPException(status_code=422, detail="A verified token claim is required for scope resolution")
-    app.authorization_config = body.model_dump(exclude={"integrationMethod"})
+    if body.resolverUrl:
+        try:
+            validate_resolver_url(body.resolverUrl, allow_private=body.allowPrivateResolver)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if body.trustedScopeSource == "resource-resolver" and not body.resolverUrl:
+        raise HTTPException(status_code=422, detail="resolverUrl is required when trustedScopeSource is resource-resolver")
+    existing = dict(app.authorization_config or {})
+    updated = body.model_dump(exclude={"integrationMethod", "resolverAuthToken"})
+    if body.resolverAuthToken.strip():
+        updated["encryptedResolverToken"] = encrypt(body.resolverAuthToken.strip())
+    elif existing.get("encryptedResolverToken"):
+        updated["encryptedResolverToken"] = existing["encryptedResolverToken"]
+    app.authorization_config = updated
     app.config = {**(app.config or {}), "integrationMethod": body.integrationMethod}
     central.add(PlatformAuditLog(actor_subject=actor.subject, action="application:authorization-update", target=app.id,
-                                 result="Changed", metadata_json={"integrationMethod": body.integrationMethod, "scopeSource": body.trustedScopeSource}))
+                                 result="Changed", metadata_json={"integrationMethod": body.integrationMethod, "scopeSource": body.trustedScopeSource, "hasResolverUrl": bool(body.resolverUrl), "requireGatewaySignature": body.requireGatewaySignature}))
     central.commit()
     return get_authorization(central, actor)
 
@@ -432,18 +454,34 @@ def integration_kit(central: Session = Depends(get_central_db), actor: Principal
         "  - id: rbac-protected-api\n"
         "    uri: /api/*\n"
         "    plugins:\n"
+        "      proxy-rewrite:\n"
+        "        headers:\n"
+        "          remove:\n"
+        "            - X-RBAC-Scope\n"
+        "            - X-RBAC-Decision\n"
+        "            - X-RBAC-Principal\n"
+        "            - X-RBAC-App-Id\n"
+        "            - X-RBAC-Resolved-Scope\n"
+        "            - X-RBAC-Gateway-Signature\n"
+        "            - X-RBAC-Timestamp\n"
+        "            - X-User-Id\n"
         "      forward-auth:\n"
         f"        uri: {rbac_url}/gateway/apisix/authorize\n"
         "        request_headers:\n"
         "          - Authorization\n"
-        "          - X-Original-Method\n"
-        "          - X-Original-URI\n"
-        "        # IMPORTANT: Do NOT forward client-supplied X-RBAC-Scope headers.\n"
-        "        # Resolve org/project scope from the URL path or inside your application\n"
-        "        # from the resource itself before calling /api/v1/decisions/check-endpoint.\n"
+        "          - X-Forwarded-Method\n"
+        "          - X-Forwarded-Uri\n"
+        "          - X-Nexyom-App-Id\n"
+        "        # IMPORTANT: Untrusted X-RBAC-Scope headers are stripped and rejected.\n"
+        "        # Configure an authenticated resolverUrl in Nexyom Access for scoped resources.\n"
         "        upstream_headers:\n"
         "          - X-RBAC-Decision\n"
         "          - X-RBAC-Principal\n"
+        "          - X-RBAC-App-Id\n"
+        "          - X-RBAC-Resolved-Scope\n"
+        "          - X-RBAC-Gateway-Signature\n"
+        "          - X-RBAC-Timestamp\n"
+        "          - X-User-Id\n"
         "        client_headers:\n"
         "          - Content-Type\n"
         "        allow_degradation: false\n"
@@ -480,6 +518,19 @@ JWKS = PyJWKClient(os.environ['KEYCLOAK_JWKS_URL'])
 
 def require_permission(resource: str, action: str, scope_from_server=lambda request: ''):
     def authorize(request: Request, authorization: str = Header(...)):
+        import hashlib, hmac
+        gw_secret = os.environ.get('GATEWAY_SHARED_SECRET', '').strip()
+        if gw_secret:
+            sig = request.headers.get('X-RBAC-Gateway-Signature', '')
+            ts = request.headers.get('X-RBAC-Timestamp', '')
+            subj = request.headers.get('X-RBAC-Principal', '')
+            app_hdr = request.headers.get('X-RBAC-App-Id', '')
+            res_scope = request.headers.get('X-RBAC-Resolved-Scope', '')
+            dec = request.headers.get('X-RBAC-Decision', '')
+            msg = f"{request.method.upper()}|{request.url.path}|{subj}|{app_hdr}|{res_scope}|{dec}|{ts}".encode()
+            expected = hmac.new(gw_secret.encode(), msg, hashlib.sha256).hexdigest()
+            if not sig or dec != 'ALLOW' or app_hdr != os.environ['RBAC_APP_ID'] or not hmac.compare_digest(sig, expected):
+                raise HTTPException(403, 'Direct backend bypass rejected: invalid gateway attestation')
         if not authorization.startswith('Bearer '):
             raise HTTPException(401, 'Bearer token required')
         token = authorization[7:]
@@ -529,6 +580,7 @@ def require_permission(resource: str, action: str, scope_from_server=lambda requ
             "      const response = await fetch(process.env.RBAC_API_URL.replace(/\\/$/, '') + '/decisions', { method: 'POST',\n"
             "        headers: { Authorization: bearer, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(4000),\n"
             "        body: JSON.stringify({ appId: process.env.RBAC_APP_ID, principal: payload.sub, resource, action, scope: scopeFromServer(req) }) });\n"
+            "      if (response.status === 401 || response.status === 403) return res.sendStatus(403);\n"
             "      if (!response.ok) return res.sendStatus(503);\n"
             "      if ((await response.json()).decision !== 'ALLOW') return res.sendStatus(403);\n"
             "      req.identity = payload; next();\n"
@@ -586,12 +638,20 @@ def require_permission(resource: str, action: str, scope_from_server=lambda requ
         "decisionEndpoint": f"{rbac_url}/decisions",
         "endpointCheckEndpoint": f"{rbac_url}/decisions/check-endpoint",
         "gatewayForwardAuthEndpoint": f"{rbac_url}/gateway/apisix/authorize",
+        "resolverContract": {
+            "method": "POST",
+            "authHeaders": ["Authorization: Bearer <resolver-token>", "X-Nexyom-Resolver-Key: <resolver-token>"],
+            "requestBody": {"appId": app.id, "method": "GET", "path": "/api/resources/{id}", "resource": "Resource", "resourceId": "<id>", "pathParams": {}, "principal": "<sub>", "requestedScope": ""},
+            "responseBody": {"appId": app.id, "found": True, "scope": "<org-or-project-scope>", "parentScopes": [], "isGlobal": False},
+            "ssrfProtection": "Rejects metadata/private IPs and disables HTTP redirects (follow_redirects=false)",
+        },
+        "gatewayAttestationHeaders": ["X-RBAC-Decision", "X-RBAC-Principal", "X-RBAC-App-Id", "X-RBAC-Resolved-Scope", "X-RBAC-Gateway-Signature", "X-RBAC-Timestamp", "X-User-Id"],
         "appId": app.id,
         "failClosed": True,
         "requiredHeaders": ["Authorization: Bearer <jwt>"],
-        "forbiddenUntrustedHeaders": ["X-RBAC-Scope", "X-RBAC-Decision", "X-RBAC-Principal", "X-User-Id"],
+        "forbiddenUntrustedHeaders": ["X-RBAC-Scope", "X-RBAC-Decision", "X-RBAC-Principal", "X-RBAC-App-Id", "X-RBAC-Resolved-Scope", "X-RBAC-Gateway-Signature", "X-RBAC-Timestamp", "X-User-Id"],
         "expectedAllow": {"httpStatus": 200, "decision": "ALLOW"},
-        "onError": "Return HTTP 503 (never allow on timeout, invalid JWT, or missing decision)",
+        "onError": "Return HTTP 503 (never allow on timeout, invalid JWT, resolver error, or missing decision)",
     }, indent=2)
     return {"framework": framework, "supportedMiddleware": supported, "files": files,
             "warnings": [] if supported else ["No executable middleware template for this framework; implement the documented HTTP contract."],

@@ -215,30 +215,30 @@ def _is_assignment_active(row, now) -> bool:
 
 
 def _resolve_actor_user_in_tenant(db, principal: Principal):
+    from fastapi import HTTPException
     from sqlalchemy import select
     from app.models.tenant import User, UserIdentity
+    from app.services.identity_correlation import extract_entra_tenant_id, find_correlated_user
 
-    issuer = str(principal.claims.get("iss") or "").rstrip("/")
-    user = None
+    issuer = str(principal.claims.get("iss") or "").strip().rstrip("/") or None
+    raw_oid = str(principal.claims.get("oid") or "").strip() or None
+    is_entra = bool(issuer and "login.microsoftonline.com" in issuer.lower())
+    entra_oid = raw_oid if is_entra else None
+    entra_tid = (str(principal.claims.get("tid") or "").strip() or extract_entra_tenant_id(issuer)) if is_entra else None
     if issuer:
-        user = db.scalar(
-            select(User)
-            .join(UserIdentity, UserIdentity.user_id == User.id)
-            .where(UserIdentity.issuer == issuer, UserIdentity.subject == principal.subject)
-        )
-    if not user:
-        candidate = db.scalar(select(User).where(User.subject == principal.subject))
-        if candidate and issuer:
-            diff = db.scalar(
-                select(UserIdentity.id).where(
-                    UserIdentity.user_id == candidate.id,
-                    UserIdentity.issuer.is_not(None),
-                    UserIdentity.issuer != issuer,
-                )
+        try:
+            user = find_correlated_user(
+                db,
+                subject=principal.subject,
+                issuer=issuer,
+                external_id=entra_oid,
+                provider_alias="entra_id" if entra_oid else None,
+                tenant_id=entra_tid or principal.tenant_id,
             )
-            user = None if diff else candidate
-        else:
-            user = candidate
+        except HTTPException:
+            return None
+    else:
+        user = db.scalar(select(User).where(User.subject == principal.subject))
     if not user or user.status != "Active" or getattr(user, "deleted_in_source", False) or getattr(user, "access_revoked", False):
         return None
     return user
@@ -650,10 +650,16 @@ def extract_verified_oauth_scopes(claims: dict | None) -> set[str]:
     return scopes
 
 
-def _is_platform_admin_in_db(subject: str) -> bool:
+def _is_platform_admin_in_db(subject: str, issuer: str | None = None) -> bool:
     from sqlalchemy import select
     from app.core.db import CentralSession
     from app.models.central import PlatformRole, PlatformRoleAssignment, PlatformUser
+
+    norm_subject = str(subject or "").strip()
+    norm_issuer = str(issuer or "").strip().rstrip("/")
+    if not norm_subject or not norm_issuer:
+        # Provider-bound check: NEVER grant platform admin from subject alone without verified issuer.
+        return False
 
     with CentralSession() as db:
         permitted = db.scalar(
@@ -661,7 +667,8 @@ def _is_platform_admin_in_db(subject: str) -> bool:
             .join(PlatformUser, PlatformRoleAssignment.user_id == PlatformUser.id)
             .join(PlatformRole, PlatformRoleAssignment.role_id == PlatformRole.id)
             .where(
-                PlatformUser.subject == subject,
+                PlatformUser.subject == norm_subject,
+                PlatformUser.issuer == norm_issuer,
                 PlatformUser.active.is_(True),
                 PlatformRole.name == get_settings().bootstrap_admin_role,
                 PlatformRole.status == "Active",
@@ -672,7 +679,7 @@ def _is_platform_admin_in_db(subject: str) -> bool:
 
 def require_admin(principal: Principal = Depends(current_principal)) -> Principal:
     if not principal.platform_admin:
-        if not _is_platform_admin_in_db(principal.subject):
+        if not _is_platform_admin_in_db(principal.subject, principal.claims.get("iss")):
             raise HTTPException(status_code=403, detail="Platform administrator role required")
         return replace(principal, platform_admin=True)
     return principal
@@ -686,7 +693,7 @@ def require_capability(*capabilities: str):
     def _dependency(principal: Principal = Depends(current_principal)) -> Principal:
         if principal.platform_admin:
             return principal
-        if _is_platform_admin_in_db(principal.subject):
+        if _is_platform_admin_in_db(principal.subject, principal.claims.get("iss")):
             return replace(principal, platform_admin=True)
         from app.core.db import CentralSession
         from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db

@@ -96,9 +96,12 @@ def test_same_subject_from_different_issuer_cannot_inherit_access():
 
 
 def test_directory_sync_cannot_reactivate_deactivated_provisioned_user():
+    from app.core.config import get_settings
     db = _db()
     user = t.User(subject="user-sub", name="User", status="Paused", provisioned_at=datetime.now(timezone.utc))
-    db.add(user); db.commit()
+    db.add(user); db.flush()
+    db.add(t.UserIdentity(user_id=user.id, issuer=get_settings().issuer, subject="user-sub", provider_alias="keycloak", external_id="user-sub"))
+    db.commit()
     directory.sync_selected_groups(
         db, [{"id": "group-id", "name": "Group"}],
         {"group-id": [{"id": "user-sub", "email": "user@example.test", "enabled": True}]},

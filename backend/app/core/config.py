@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     default_app_name: str = "Primary Application"
     enforcement_enabled: bool = False
     enforcement_mode: Literal["Disabled", "Shadow", "Enforced"] = "Disabled"
+    gateway_shared_secret: str = ""
+    allow_private_scope_resolvers: bool = False
     console_default_idp_alias: str = ""
 
     central_database_url: str = "postgresql+psycopg://nexyom:nexyom_dev_only@localhost:5432/nexyom_platform"
@@ -31,6 +33,8 @@ class Settings(BaseSettings):
     bootstrap_admin_role: str = "nexyom-platform-admin"
     bootstrap_admin_issuer: str = ""
     bootstrap_admin_group_id: str = ""
+    bootstrap_admin_token_hash: str = ""
+    bootstrap_admin_token_expires_at: str = ""
 
     # Local / SaaS Keycloak
     keycloak_url: str = "http://localhost:8080"
@@ -124,6 +128,13 @@ class Settings(BaseSettings):
         if normalized in {"local", "saas"}:
             return "local"
         raise ValueError("RBAC must be 'local' or 'on-premises'")
+
+    @model_validator(mode="after")
+    def normalize_application_mode_flags(self) -> "Settings":
+        """Single-application mode takes precedence over dynamic tenant database provisioning."""
+        if self.single_application_mode and self.allow_dynamic_tenant_provisioning:
+            self.allow_dynamic_tenant_provisioning = False
+        return self
 
     @model_validator(mode="after")
     def validate_production_defaults(self) -> "Settings":

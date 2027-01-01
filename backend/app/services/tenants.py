@@ -137,16 +137,24 @@ def _bind_unified_database(app: Application, db: Session) -> ApplicationDatabase
 def provision_database(app: Application, db: Session, *, force_isolated: bool = False) -> ApplicationDatabase:
     """Provision an isolated PostgreSQL database for an application and run tenant Alembic migrations.
 
-    When single_application_mode=True and dynamic provisioning is disabled (unless force_isolated=True),
-    binds to the unified PostgreSQL database for backward compatibility.
+    Precedence:
+    1. Existing ApplicationDatabase bindings are always preserved as-is.
+    2. single_application_mode=True always binds to the unified database and never invokes CREATE DATABASE
+       (even if allow_dynamic_tenant_provisioning=True or force_isolated=True).
+    3. allow_dynamic_tenant_provisioning=False in multi-application mode blocks CREATE DATABASE with HTTP 403
+       (even if force_isolated=True).
+    4. Multi-application mode with dynamic provisioning enabled creates an isolated PostgreSQL database
+       and runs tenant Alembic migrations.
     """
-    settings = get_settings()
-    if not force_isolated and (settings.single_application_mode or not settings.allow_dynamic_tenant_provisioning):
-        return _bind_unified_database(app, db)
-
     existing = db.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == app.id))
     if existing:
         return existing
+
+    settings = get_settings()
+    if settings.single_application_mode:
+        return _bind_unified_database(app, db)
+    if not settings.allow_dynamic_tenant_provisioning:
+        raise HTTPException(status_code=403, detail="Dynamic tenant database provisioning is disabled")
 
     from pathlib import Path
     import re

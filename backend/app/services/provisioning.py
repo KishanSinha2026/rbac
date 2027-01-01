@@ -125,6 +125,7 @@ def provision_user_on_login(
     ad_object_guid: str | None = None,
     external_id: str | None = None,
     provider_alias: str | None = None,
+    tenant_id: str | None = None,
 ) -> dict:
     """Transactional, idempotent first-time user provisioning.
 
@@ -147,6 +148,7 @@ def provision_user_on_login(
         ad_object_guid,
         external_id=external_id,
         provider_alias=provider_alias,
+        tenant_id=tenant_id,
     )
 
     if existing_user:
@@ -164,7 +166,7 @@ def provision_user_on_login(
             raise HTTPException(status_code=403, detail="User access has been revoked or deactivated")
 
         if existing_user.provisioned_at or has_immutable_assignment(db, existing_user.id):
-            link_verified_identity(db, existing_user, issuer=issuer, subject=subject, provider_alias=provider_alias, external_id=external_id, ad_guid=ad_object_guid)
+            link_verified_identity(db, existing_user, issuer=issuer, subject=subject, provider_alias=provider_alias, external_id=external_id, ad_guid=ad_object_guid, tenant_id=tenant_id, actor_subject=actor)
             db.add(AuditEvent(
                 actor=actor,
                 action="provisioning:already-provisioned",
@@ -249,7 +251,7 @@ def provision_user_on_login(
             user.provisioned_at = now
             user.provisioned_by_rule_id = rule.id
 
-        link_verified_identity(db, user, issuer=issuer, subject=subject, provider_alias=provider_alias, external_id=external_id, ad_guid=ad_object_guid)
+        link_verified_identity(db, user, issuer=issuer, subject=subject, provider_alias=provider_alias, external_id=external_id, ad_guid=ad_object_guid, tenant_id=tenant_id, actor_subject=actor)
 
         if scope_instance:
             existing_rsa = db.scalar(

@@ -201,12 +201,16 @@ def provision_on_login(body: LoginProvisionRequest | None = None, central: Sessi
         claim_groups = actor.claims.get("groups") or []
         groups = list(claim_groups) if isinstance(claim_groups, list) else []
         attributes = {**{k: v for k, v in actor.claims.items() if k not in {"exp", "iat", "jti", "sub", "iss", "aud"}}}
-        issuer = str(actor.claims.get("iss") or "") or None
+        issuer = str(actor.claims.get("iss") or "").strip().rstrip("/") or None
         ad_guid = normalize_ad_guid(actor.claims.get("ad_object_guid"))
         raw_oid = str(actor.claims.get("oid") or "").strip() or None
         is_entra = bool(issuer and "login.microsoftonline.com" in issuer.lower())
         entra_oid = raw_oid if is_entra else None
-        corr_alias = "entra_id" if entra_oid else (idp_alias or None)
+        from app.services.identity_correlation import extract_entra_tenant_id
+        entra_tid = (str(actor.claims.get("tid") or "").strip() or extract_entra_tenant_id(issuer)) if is_entra else None
+        # Keycloak-brokered tokens keep primary correlation strictly bound to verified Keycloak (iss, sub);
+        # upstream identity_provider is kept only as rule-matching metadata, never trusted for cross-provider merging.
+        corr_alias = "entra_id" if (entra_oid and entra_tid) else None
 
     with tenant_db(app.id, central) as db:
         return provision_user_on_login(
@@ -221,8 +225,9 @@ def provision_on_login(body: LoginProvisionRequest | None = None, central: Sessi
             actor_subject=actor.subject,
             issuer=issuer,
             ad_object_guid=ad_guid,
-            external_id=entra_oid,
+            external_id=entra_oid if (entra_oid and entra_tid) else None,
             provider_alias=corr_alias,
+            tenant_id=entra_tid if is_entra else None,
         )
 
 

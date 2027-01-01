@@ -330,17 +330,355 @@ def test_auth_discovery_excludes_csv_and_graph_only_and_hides_secrets(central_db
     assert "MUST-NOT-LEAK" not in str(res)
 
 
-def test_bootstrap_admin_is_one_time_only(central_db):
-    first = Principal(subject="first-admin", email="a1@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://sso.corp.example"})
-    second = Principal(subject="second-user", email="a2@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://sso.corp.example"})
+def test_bootstrap_admin_is_one_time_only(central_db, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(
+        auth_api,
+        "get_settings",
+        lambda: SimpleNamespace(
+            bootstrap_admin_issuer="https://sso.corp.example",
+            bootstrap_admin_group_id="grp-super-admins-immutable-id",
+            bootstrap_admin_role="nexyom-platform-admin",
+            bootstrap_admin_token_hash="",
+            bootstrap_admin_token_expires_at="",
+        ),
+    )
+    first = Principal(
+        subject="first-admin",
+        email="a1@corp.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://sso.corp.example", "groups": ["grp-super-admins-immutable-id"]},
+    )
+    second = Principal(
+        subject="second-user",
+        email="a2@corp.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://sso.corp.example", "groups": ["grp-super-admins-immutable-id"]},
+    )
 
     r1 = auth_api.bootstrap_initial_admin(auth_api.BootstrapAdminRequest(displayName="First Admin"), central=central_db, actor=first)
     assert r1["initialized"] is True
+    assert r1["method"] == "enterprise_group"
 
     with pytest.raises(HTTPException) as exc:
         auth_api.bootstrap_initial_admin(auth_api.BootstrapAdminRequest(displayName="Attacker"), central=central_db, actor=second)
     assert exc.value.status_code == 403
     assert central_db.query(PlatformRoleAssignment).count() == 1
+
+
+def _bootstrap_settings(**overrides):
+    from types import SimpleNamespace
+    defaults = {
+        "rbac": "local",
+        "issuer": "https://local.idp.example",
+        "keycloak_url": "",
+        "keycloak_realm": "",
+        "keycloak_ui_client_id": "",
+        "console_default_idp_alias": "",
+        "bootstrap_admin_issuer": "",
+        "bootstrap_admin_group_id": "",
+        "bootstrap_admin_role": "nexyom-platform-admin",
+        "bootstrap_admin_token_hash": "",
+        "bootstrap_admin_token_expires_at": "",
+    }
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
+def test_bootstrap_admin_security_matrix(central_db, monkeypatch):
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+    from app.models.central import PlatformAuditLog, PlatformSetting, PlatformUser
+
+    def _future_exp():
+        return (datetime.now(timezone.utc) + timedelta(minutes=15)).timestamp()
+
+    # 1. Unauthorized ordinary authenticated user (no issuer+group, no bootstrap credential, even with spoofed role/email) — denied.
+    monkeypatch.setattr(auth_api, "get_settings", lambda: _bootstrap_settings())
+    ordinary = Principal(
+        subject="u-ordinary",
+        email="admin@company.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={
+            "iss": "https://sso.corp.example",
+            "exp": _future_exp(),
+            "realm_access": {"roles": ["nexyom-platform-admin"]},
+            "roles": ["nexyom-platform-admin"],
+        },
+    )
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(auth_api.BootstrapAdminRequest(), central=central_db, actor=ordinary)
+    assert exc.value.status_code == 403
+    assert central_db.query(PlatformRoleAssignment).count() == 0
+
+    # 2. Incorrect issuer — denied (even with matching group ID).
+    monkeypatch.setattr(
+        auth_api,
+        "get_settings",
+        lambda: _bootstrap_settings(bootstrap_admin_issuer="https://trusted.corp.example", bootstrap_admin_group_id="grp-immutable-1"),
+    )
+    wrong_iss = Principal(
+        subject="u-wrong-iss",
+        email="a@corp.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://evil.example", "exp": _future_exp(), "groups": ["grp-immutable-1"]},
+    )
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(auth_api.BootstrapAdminRequest(), central=central_db, actor=wrong_iss)
+    assert exc.value.status_code == 403
+
+    # 3. Incorrect group ID — denied (even with trusted issuer and spoofed role name).
+    wrong_grp = Principal(
+        subject="u-wrong-grp",
+        email="a@corp.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://trusted.corp.example", "exp": _future_exp(), "groups": ["other-group"], "roles": ["nexyom-platform-admin"]},
+    )
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(auth_api.BootstrapAdminRequest(), central=central_db, actor=wrong_grp)
+    assert exc.value.status_code == 403
+
+    # 4. Missing or invalid bootstrap credential — denied.
+    monkeypatch.setattr(auth_api, "get_settings", lambda: _bootstrap_settings())
+    raw_cred, _ = auth_api.issue_bootstrap_credential(central_db, ttl_minutes=30)
+    # Public discovery never exposes the credential or its hash.
+    discovery = auth_api.discover_auth_providers(central=central_db)
+    assert raw_cred not in str(discovery)
+    assert hashlib.sha256(raw_cred.encode()).hexdigest() not in str(discovery)
+    assert discovery["bootstrapRequired"] is True
+
+    valid_user = Principal(
+        subject="u-local-init",
+        email="init@corp.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://local.idp.example", "exp": _future_exp()},
+    )
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(auth_api.BootstrapAdminRequest(), central=central_db, actor=valid_user)
+    assert exc.value.status_code == 403
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(
+            auth_api.BootstrapAdminRequest(),
+            central=central_db,
+            actor=valid_user,
+            x_nexyom_bootstrap_token="nx_boot_wrong_credential_value_12345",
+        )
+    assert exc.value.status_code == 403
+
+    # 5. Expired bootstrap credential — denied.
+    expired_raw = "nx_boot_expired_token_value_1234567890"
+    state_row = central_db.query(PlatformSetting).filter_by(key=auth_api.BOOTSTRAP_STATE_KEY).one()
+    state_row.value = {
+        **state_row.value,
+        "tokenHash": hashlib.sha256(expired_raw.encode()).hexdigest(),
+        "expiresAt": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+        "used": False,
+    }
+    central_db.commit()
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(
+            auth_api.BootstrapAdminRequest(),
+            central=central_db,
+            actor=valid_user,
+            x_nexyom_bootstrap_token=expired_raw,
+        )
+    assert exc.value.status_code == 403
+
+    # Expired access token — denied even with valid bootstrap credential.
+    fresh_raw, _ = auth_api.issue_bootstrap_credential(central_db, ttl_minutes=30)
+    expired_actor = Principal(
+        subject="u-expired-tok",
+        email="exp@corp.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://local.idp.example", "exp": (datetime.now(timezone.utc) - timedelta(minutes=5)).timestamp()},
+    )
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(
+            auth_api.BootstrapAdminRequest(),
+            central=central_db,
+            actor=expired_actor,
+            x_nexyom_bootstrap_token=fresh_raw,
+        )
+    assert exc.value.status_code == 401
+
+    # 10. Service-account bootstrap — denied even with valid bootstrap credential.
+    svc_actor = Principal(
+        subject="sa-client-1",
+        email=None,
+        client_id="sa-client-1",
+        platform_admin=False,
+        claims={"iss": "nexyom-access", "service_account": True, "token_use": "service-account-token", "exp": _future_exp()},
+    )
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(
+            auth_api.BootstrapAdminRequest(),
+            central=central_db,
+            actor=svc_actor,
+            x_nexyom_bootstrap_token=fresh_raw,
+        )
+    assert exc.value.status_code == 403
+
+    # Revoked admin user — denied even with valid bootstrap credential.
+    revoked = PlatformUser(subject="u-revoked-admin", email="rev@corp.example", display_name="Revoked", active=False)
+    central_db.add(revoked)
+    central_db.commit()
+    revoked_actor = Principal(
+        subject="u-revoked-admin",
+        email="rev@corp.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://local.idp.example", "exp": _future_exp()},
+    )
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(
+            auth_api.BootstrapAdminRequest(),
+            central=central_db,
+            actor=revoked_actor,
+            x_nexyom_bootstrap_token=fresh_raw,
+        )
+    assert exc.value.status_code == 403
+
+    # 6. Authorized bootstrap — successful (binds subject + issuer).
+    ok = auth_api.bootstrap_initial_admin(
+        auth_api.BootstrapAdminRequest(displayName="Local Init Admin"),
+        central=central_db,
+        actor=valid_user,
+        x_nexyom_bootstrap_token=fresh_raw,
+    )
+    assert ok["initialized"] is True
+    assert ok["subject"] == "u-local-init"
+    assert ok["issuer"] == "https://local.idp.example"
+    assert ok["method"] == "bootstrap_credential"
+    assert central_db.query(PlatformRoleAssignment).count() == 1
+    assert auth_api.discover_auth_providers(central=central_db)["bootstrapRequired"] is False
+
+    # 8. Bootstrap replay (even if assignments were deleted!) — denied.
+    central_db.query(PlatformRoleAssignment).delete()
+    central_db.commit()
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(
+            auth_api.BootstrapAdminRequest(),
+            central=central_db,
+            actor=valid_user,
+            x_nexyom_bootstrap_token=fresh_raw,
+        )
+    assert exc.value.status_code == 403
+
+    # 9. Bootstrap after initialization (even with enterprise group) — denied.
+    monkeypatch.setattr(
+        auth_api,
+        "get_settings",
+        lambda: _bootstrap_settings(bootstrap_admin_issuer="https://trusted.corp.example", bootstrap_admin_group_id="grp-immutable-1"),
+    )
+    late_admin = Principal(
+        subject="u-late",
+        email="late@corp.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://trusted.corp.example", "exp": _future_exp(), "groups": ["grp-immutable-1"]},
+    )
+    with pytest.raises(HTTPException) as exc:
+        auth_api.bootstrap_initial_admin(auth_api.BootstrapAdminRequest(), central=central_db, actor=late_admin)
+    assert exc.value.status_code == 403
+
+    # Audit trail records both Allowed and Denied attempts without leaking any bootstrap credentials or hashes.
+    logs = central_db.query(PlatformAuditLog).filter_by(action="platform:bootstrap-admin").all()
+    results = {log.result for log in logs}
+    assert {"Allowed", "Denied"} == results
+    serialized_logs = str([log.metadata_json for log in logs])
+    assert fresh_raw not in serialized_logs
+    assert raw_cred not in serialized_logs
+    assert expired_raw not in serialized_logs
+    assert hashlib.sha256(fresh_raw.encode()).hexdigest() not in serialized_logs
+
+
+def test_bootstrap_admin_concurrent_postgres(monkeypatch):
+    """7. Concurrent bootstrap requests against PostgreSQL — exactly one succeeds."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+    from sqlalchemy import text
+    from sqlalchemy.orm import sessionmaker
+
+    if os.getenv("NEXYOM_INTEGRATION") != "1":
+        pytest.skip("Requires PostgreSQL (NEXYOM_INTEGRATION=1)")
+
+    from app.core.config import get_settings
+    from app.core.db import CentralBase
+
+    settings = get_settings()
+    schema = f"test_boot_{uuid4().hex[:10]}"
+    admin_eng = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
+    pg_url = settings.central_database_url
+    eng = create_engine(pg_url, connect_args={"options": f"-csearch_path={schema}"})
+    try:
+        with eng.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            CentralBase.metadata.create_all(conn)
+        SessionLocal = sessionmaker(bind=eng, expire_on_commit=False)
+        monkeypatch.setattr(
+            auth_api,
+            "get_settings",
+            lambda: _bootstrap_settings(
+                bootstrap_admin_issuer="https://trusted.corp.example",
+                bootstrap_admin_group_id="grp-immutable-conc",
+            ),
+        )
+        exp = (datetime.now(timezone.utc) + timedelta(minutes=15)).timestamp()
+
+        def attempt(idx: int) -> str:
+            actor = Principal(
+                subject=f"u-conc-{idx}",
+                email=f"c{idx}@corp.example",
+                client_id="ui",
+                platform_admin=False,
+                claims={"iss": "https://trusted.corp.example", "exp": exp, "groups": ["grp-immutable-conc"]},
+            )
+            with SessionLocal() as db:
+                try:
+                    auth_api.bootstrap_initial_admin(auth_api.BootstrapAdminRequest(displayName=f"Admin {idx}"), central=db, actor=actor)
+                    return "ok"
+                except HTTPException as exc:
+                    return f"err:{exc.status_code}"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = sorted(pool.map(attempt, range(4)))
+        assert outcomes == ["err:403", "err:403", "err:403", "ok"], outcomes
+        with SessionLocal() as db:
+            assert db.query(PlatformRoleAssignment).count() == 1
+    finally:
+        with eng.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        eng.dispose()
+        admin_eng.dispose()
+
+
+def _seed_platform_admin(central_db, subject="admin", email="admin@test.example", issuer="https://sso.corp.example"):
+    from app.core.config import get_settings
+    from app.models.central import PlatformRole, PlatformUser
+    role_name = get_settings().bootstrap_admin_role
+    role = central_db.scalar(select(PlatformRole).where(PlatformRole.name == role_name))
+    if not role:
+        role = PlatformRole(name=role_name, description="Admin", status="Active", type="System")
+        central_db.add(role)
+        central_db.flush()
+    user = central_db.scalar(select(PlatformUser).where(PlatformUser.subject == subject, PlatformUser.issuer == issuer))
+    if not user:
+        user = PlatformUser(issuer=issuer, subject=subject, email=email, display_name=subject, active=True)
+        central_db.add(user)
+        central_db.flush()
+    if not central_db.scalar(select(PlatformRoleAssignment.id).where(PlatformRoleAssignment.user_id == user.id, PlatformRoleAssignment.role_id == role.id)):
+        central_db.add(PlatformRoleAssignment(user_id=user.id, role_id=role.id))
+    central_db.commit()
+    return Principal(subject=subject, email=email, client_id="ui", platform_admin=True, claims={"iss": issuer})
 
 
 def test_invitation_flow_prevents_revoked_user_reactivation(central_db, tenant_db, monkeypatch):
@@ -359,21 +697,318 @@ def test_invitation_flow_prevents_revoked_user_reactivation(central_db, tenant_d
     monkeypatch.setattr(auth_api, "tenant_db", fake_tenant_db)
     monkeypatch.setattr(auth_api, "resolve_app_id", lambda aid, c: app_rec.id)
 
-    admin = Principal(subject="admin", email="admin@test.example", client_id="ui", platform_admin=True, claims={})
+    admin = _seed_platform_admin(central_db)
     inv = auth_api.create_invitation(
         auth_api.InvitationCreate(email="revoked@test.example", appId=app_rec.id),
         central=central_db,
         actor=admin,
     )
     token = inv["invitationToken"]
-    # Stored token must be hashed, never plaintext
     db_inv = central_db.get(UserInvitation, inv["id"])
     assert db_inv.token_hash != token
 
-    revoked_principal = Principal(subject="u-revoked", email="revoked@test.example", client_id="ui", platform_admin=False, claims={})
+    revoked_principal = Principal(
+        subject="u-revoked",
+        email="revoked@test.example",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://sso.corp.example", "email_verified": True},
+    )
     with pytest.raises(HTTPException) as exc:
         auth_api.accept_invitation(auth_api.InvitationAccept(token=token), central=central_db, actor=revoked_principal)
     assert exc.value.status_code == 403
+
+
+def test_invitation_security_matrix(central_db, tenant_db, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.core.config import get_settings
+    from app.models.central import PlatformAuditLog, PlatformUser
+    from app.models.tenant import UserIdentity
+
+    app_a = Application(name="provAI", slug="provai-inv", owner_subject="admin", status="Active", type="Internal")
+    app_b = Application(name="nexyomAI", slug="nexyomai-inv", owner_subject="admin", status="Active", type="Internal")
+    central_db.add_all([app_a, app_b])
+    central_db.commit()
+
+    scope_org_a = Scope(name="Organization", description="Org", status="Active", type="Resource")
+    tenant_db.add(scope_org_a)
+    tenant_db.flush()
+    org_a = ScopeInstance(scope_id=scope_org_a.id, value="org-a", display_name="Org A", metadata_json={"tenant_id": "t-org-a"})
+    org_b = ScopeInstance(scope_id=scope_org_a.id, value="org-b", display_name="Org B", metadata_json={"tenant_id": "t-org-b"})
+    role_viewer = Role(name="App Viewer", description="Viewer", status="Active", type="Custom")
+    role_system = Role(name="System Root", description="System", status="Active", type="System")
+    role_plat_name = Role(name=get_settings().bootstrap_admin_role, description="Plat", status="Active", type="Custom")
+    res_doc = Resource(name="Docs", description="Docs", status="Active", type="API resource")
+    act_read = Action(name="read", description="Read", status="Active", type="Action")
+    tenant_db.add_all([org_a, org_b, role_viewer, role_system, role_plat_name, res_doc, act_read])
+    tenant_db.flush()
+    ra_read = ResourceAction(resource_id=res_doc.id, action_id=act_read.id)
+    tenant_db.add(ra_read)
+    tenant_db.flush()
+    perm_read = Permission(name="docs:read", description="Read docs", status="Active", type="Resource action", resource_action_id=ra_read.id)
+    tenant_db.add(perm_read)
+    tenant_db.flush()
+    tenant_db.add(RolePermission(role_id=role_viewer.id, permission_id=perm_read.id))
+
+    # Delegated admin for Org A only with users:create + docs:read
+    role_org_a_admin = Role(name="Org A Inviter", description="Org A admin", status="Active", type="Custom")
+    tenant_db.add(role_org_a_admin)
+    tenant_db.flush()
+    pol_inv = Policy(name="OrgA Invite Cap", description="Invite", status="Active", type="Policy", effect="Allow", oauth_scopes=["users:create"])
+    tenant_db.add(pol_inv)
+    tenant_db.flush()
+    tenant_db.add_all([
+        RolePermission(role_id=role_org_a_admin.id, permission_id=perm_read.id),
+        RolePolicy(role_id=role_org_a_admin.id, policy_id=pol_inv.id),
+    ])
+    delegated_user = User(subject="u-del-a", name="Del A", email="dela@corp.example", status="Active", type="Human")
+    tenant_db.add(delegated_user)
+    tenant_db.flush()
+    tenant_db.add(UserIdentity(user_id=delegated_user.id, issuer="https://sso.corp.example", subject="u-del-a"))
+    del_rsa = RoleScopeAssignment(user_id=delegated_user.id, role_id=role_org_a_admin.id, scope_instance_id=org_a.id, assigned_by="admin", status="Active")
+    tenant_db.add(del_rsa)
+    tenant_db.commit()
+
+    @contextmanager
+    def fake_tenant_db(app_id, central):
+        yield tenant_db
+
+    monkeypatch.setattr(auth_api, "tenant_db", fake_tenant_db)
+    monkeypatch.setattr(auth_api, "resolve_app_id", lambda aid, c: aid)
+    invalidated_apps: list[str] = []
+    monkeypatch.setattr(auth_api.cache, "invalidate_app", lambda app_id: invalidated_apps.append(app_id))
+
+    admin = _seed_platform_admin(central_db)
+    future_exp = (datetime.now(timezone.utc) + timedelta(minutes=30)).timestamp()
+
+    # 13. Unauthorized privileged role assignments (system role & platform admin role name) — rejected.
+    with pytest.raises(HTTPException) as exc:
+        auth_api.create_invitation(auth_api.InvitationCreate(email="x@corp.example", appId=app_a.id, roleId=role_system.id), central=central_db, actor=admin)
+    assert exc.value.status_code == 403
+    with pytest.raises(HTTPException) as exc:
+        auth_api.create_invitation(auth_api.InvitationCreate(email="x@corp.example", appId=app_a.id, roleId=role_plat_name.id), central=central_db, actor=admin)
+    assert exc.value.status_code == 403
+
+    # 12. Cross-organization privilege escalation by delegated Org A admin inviting into Org B — rejected.
+    delegated_principal = Principal(subject="u-del-a", email="dela@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://sso.corp.example"})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.create_invitation(
+            auth_api.InvitationCreate(email="bob@corp.example", appId=app_a.id, roleId=role_viewer.id, scopeInstanceId=org_b.id),
+            central=central_db,
+            actor=delegated_principal,
+        )
+    assert exc.value.status_code == 403
+
+    # Valid bound invitation created by platform admin.
+    inv = auth_api.create_invitation(
+        auth_api.InvitationCreate(
+            email="alice@corp.example",
+            displayName="Alice",
+            appId=app_a.id,
+            roleId=role_viewer.id,
+            scopeInstanceId=org_a.id,
+            expectedIssuer="https://trusted.idp.example",
+            expectedTenantId="t-org-a",
+            expectedSubject="sub-alice-immutable",
+        ),
+        central=central_db,
+        actor=admin,
+    )
+    tok = inv["invitationToken"]
+    assert central_db.get(UserInvitation, inv["id"]).token_hash != tok
+
+    # 16. Service-account token rejection.
+    svc = Principal(subject="sa-1", email="alice@corp.example", client_id="sa-1", platform_admin=False, claims={"iss": "nexyom-access", "service_account": True, "token_use": "service-account-token", "email_verified": True, "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=svc)
+    assert exc.value.status_code == 403
+
+    # 2. Missing email or required identity claims.
+    no_email = Principal(subject="sub-alice-immutable", email=None, client_id="ui", platform_admin=False, claims={"iss": "https://trusted.idp.example", "email_verified": True, "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=no_email)
+    assert exc.value.status_code == 403
+    no_iss = Principal(subject="sub-alice-immutable", email="alice@corp.example", client_id="ui", platform_admin=False, claims={"email_verified": True, "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=no_iss)
+    assert exc.value.status_code == 401
+
+    # 3. Unverified email rejection (missing, False, string "true").
+    for bad_ev in (None, False, "true"):
+        claims = {"iss": "https://trusted.idp.example", "tenant_id": "t-org-a", "exp": future_exp}
+        if bad_ev is not None:
+            claims["email_verified"] = bad_ev
+        unverified = Principal(subject="sub-alice-immutable", email="alice@corp.example", client_id="ui", platform_admin=False, claims=claims)
+        with pytest.raises(HTTPException) as exc:
+            auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=unverified)
+        assert exc.value.status_code == 403
+
+    # 4. Incorrect identity provider (issuer).
+    wrong_iss = Principal(subject="sub-alice-immutable", email="alice@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://other.idp.example", "email_verified": True, "tenant_id": "t-org-a", "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=wrong_iss)
+    assert exc.value.status_code == 403
+
+    # 5. Incorrect tenant or immutable subject.
+    wrong_tenant = Principal(subject="sub-alice-immutable", email="alice@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://trusted.idp.example", "email_verified": True, "tenant_id": "t-org-b", "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=wrong_tenant)
+    assert exc.value.status_code == 403
+    wrong_sub = Principal(subject="sub-imposter", email="alice@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://trusted.idp.example", "email_verified": True, "tenant_id": "t-org-a", "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=wrong_sub)
+    assert exc.value.status_code == 403
+
+    # 11. Cross-application invitation misuse (request appId & token application_id).
+    valid_alice = Principal(subject="sub-alice-immutable", email="alice@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://trusted.idp.example", "email_verified": True, "tenant_id": "t-org-a", "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok, appId=app_b.id), central=central_db, actor=valid_alice)
+    assert exc.value.status_code == 403
+    alice_other_app_tok = Principal(subject="sub-alice-immutable", email="alice@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://trusted.idp.example", "email_verified": True, "tenant_id": "t-org-a", "application_id": app_b.id, "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=alice_other_app_tok)
+    assert exc.value.status_code == 403
+
+    # 15. Partial DB transaction failure -> PendingRecovery (not Accepted!) -> idempotent recovery succeeds.
+    boom = {"fail": True}
+
+    @contextmanager
+    def flaky_tenant_db(app_id, central):
+        if boom["fail"]:
+            raise RuntimeError("transient tenant db outage")
+        yield tenant_db
+
+    monkeypatch.setattr(auth_api, "tenant_db", flaky_tenant_db)
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=valid_alice)
+    assert exc.value.status_code == 503
+    assert central_db.get(UserInvitation, inv["id"]).status == "PendingRecovery"
+
+    # Different user cannot hijack recovery.
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=wrong_sub)
+    assert exc.value.status_code == 403
+
+    # 1. Valid invitation acceptance via recovery completes idempotently & invalidates cache.
+    boom["fail"] = False
+    res = auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=valid_alice)
+    assert res["accepted"] is True
+    assert res["recovered"] is True
+    assert app_a.id in invalidated_apps
+    assert tenant_db.scalar(select(UserIdentity).where(UserIdentity.issuer == "https://trusted.idp.example", UserIdentity.subject == "sub-alice-immutable")) is not None
+
+    # 8. Invitation replay — denied (409).
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=tok), central=central_db, actor=valid_alice)
+    assert exc.value.status_code == 409
+
+    # 6. Expired invitation — denied (410) & status updated.
+    exp_inv = auth_api.create_invitation(auth_api.InvitationCreate(email="exp@corp.example", appId=app_a.id), central=central_db, actor=admin)
+    exp_row = central_db.get(UserInvitation, exp_inv["id"])
+    exp_row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    central_db.commit()
+    exp_actor = Principal(subject="sub-exp", email="exp@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://sso.corp.example", "email_verified": True, "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=exp_inv["invitationToken"]), central=central_db, actor=exp_actor)
+    assert exc.value.status_code == 410
+    assert central_db.get(UserInvitation, exp_inv["id"]).status == "Expired"
+
+    # 7. Revoked invitation — denied (410).
+    rev_inv = auth_api.create_invitation(auth_api.InvitationCreate(email="rev@corp.example", appId=app_a.id), central=central_db, actor=admin)
+    auth_api.revoke_invitation(rev_inv["id"], central=central_db, actor=admin)
+    rev_actor = Principal(subject="sub-rev", email="rev@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://sso.corp.example", "email_verified": True, "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=rev_inv["invitationToken"]), central=central_db, actor=rev_actor)
+    assert exc.value.status_code == 410
+
+    # 10. Different subject sharing email of a revoked/disabled user — denied (403).
+    blocked_user = User(subject="u-old-disabled", name="Old", email="blocked@corp.example", status="Paused", access_revoked=True, type="Human")
+    tenant_db.add(blocked_user)
+    tenant_db.commit()
+    blk_inv = auth_api.create_invitation(auth_api.InvitationCreate(email="blocked@corp.example", appId=app_a.id), central=central_db, actor=admin)
+    blk_new_sub = Principal(subject="u-new-sub-same-email", email="blocked@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://sso.corp.example", "email_verified": True, "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=blk_inv["invitationToken"]), central=central_db, actor=blk_new_sub)
+    assert exc.value.status_code == 403
+
+    # 14. Inviter loses authority before acceptance — denied (403).
+    del_inv = auth_api.create_invitation(
+        auth_api.InvitationCreate(email="charlie@corp.example", appId=app_a.id, roleId=role_viewer.id, scopeInstanceId=org_a.id),
+        central=central_db,
+        actor=delegated_principal,
+    )
+    del_rsa.status = "Revoked"
+    tenant_db.commit()
+    charlie = Principal(subject="sub-charlie", email="charlie@corp.example", client_id="ui", platform_admin=False, claims={"iss": "https://sso.corp.example", "email_verified": True, "exp": future_exp})
+    with pytest.raises(HTTPException) as exc:
+        auth_api.accept_invitation(auth_api.InvitationAccept(token=del_inv["invitationToken"]), central=central_db, actor=charlie)
+    assert exc.value.status_code == 403
+
+    # Audit logs must never contain raw invitation tokens or hashes.
+    inv_logs = central_db.query(PlatformAuditLog).filter(PlatformAuditLog.action.like("invitation:%")).all()
+    assert inv_logs
+    serialized = str([l.metadata_json for l in inv_logs])
+    assert tok not in serialized
+    assert exp_inv["invitationToken"] not in serialized
+    assert rev_inv["invitationToken"] not in serialized
+
+
+def test_invitation_concurrent_acceptance_postgres(monkeypatch):
+    """9. Concurrent acceptance against PostgreSQL — exactly one succeeds."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+    from sqlalchemy import text
+    from sqlalchemy.orm import sessionmaker
+
+    if os.getenv("NEXYOM_INTEGRATION") != "1":
+        pytest.skip("Requires PostgreSQL (NEXYOM_INTEGRATION=1)")
+
+    from app.core.config import get_settings
+    from app.core.db import CentralBase
+
+    settings = get_settings()
+    schema = f"test_inv_{uuid4().hex[:10]}"
+    eng = create_engine(settings.central_database_url, connect_args={"options": f"-csearch_path={schema}"})
+    try:
+        with eng.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            CentralBase.metadata.create_all(conn)
+        SessionLocal = sessionmaker(bind=eng, expire_on_commit=False)
+        with SessionLocal() as db:
+            admin = _seed_platform_admin(db)
+            inv = auth_api.create_invitation(
+                auth_api.InvitationCreate(email="race@corp.example", expectedIssuer="https://trusted.idp.example"),
+                central=db,
+                actor=admin,
+            )
+            raw_token = inv["invitationToken"]
+        exp = (datetime.now(timezone.utc) + timedelta(minutes=15)).timestamp()
+
+        def attempt(_: int) -> str:
+            actor = Principal(
+                subject="sub-race-user",
+                email="race@corp.example",
+                client_id="ui",
+                platform_admin=False,
+                claims={"iss": "https://trusted.idp.example", "email_verified": True, "exp": exp},
+            )
+            with SessionLocal() as db:
+                try:
+                    auth_api.accept_invitation(auth_api.InvitationAccept(token=raw_token), central=db, actor=actor)
+                    return "ok"
+                except HTTPException as exc:
+                    return f"err:{exc.status_code}"
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            outcomes = sorted(pool.map(attempt, range(5)))
+        assert outcomes.count("ok") == 1, outcomes
+        assert all(o.startswith("err:409") for o in outcomes if o != "ok"), outcomes
+    finally:
+        with eng.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        eng.dispose()
 
 
 def test_outbox_idempotency_and_processing(tenant_db, monkeypatch):

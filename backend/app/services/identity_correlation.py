@@ -1,12 +1,25 @@
-"""Tenant-scoped correlation by verified immutable identifiers, never by email."""
+"""Tenant-scoped identity correlation by verified provider-bound immutable identifiers.
+
+Rules:
+- Never correlate identities by email alone.
+- OIDC identities correlate by verified (issuer, subject).
+- Microsoft Entra ID identities correlate by verified (tenant_id, object_id) — never assuming sub == oid.
+- SCIM external identifiers correlate strictly within their directory connection provider_alias.
+- Ambiguous legacy identities or conflicting links fail closed (HTTP 409) and emit a Security AuditEvent.
+- Disabled, revoked, or deleted users cannot acquire new identity links via automatic correlation.
+"""
 from datetime import datetime, timezone
+import re
 from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.tenant import User, UserIdentity
+from app.models.tenant import AuditEvent, User, UserIdentity
+
+
+_ENTRA_ISS_RE = re.compile(r"https?://login\.microsoftonline\.com/([^/]+)(?:/|$)", re.IGNORECASE)
 
 
 def normalize_ad_guid(value: object) -> str | None:
@@ -16,6 +29,55 @@ def normalize_ad_guid(value: object) -> str | None:
         return None
 
 
+def extract_entra_tenant_id(issuer: str | None) -> str | None:
+    """Extract Microsoft Entra tenant ID (tid) from a verified login.microsoftonline.com issuer URL."""
+    if not issuer:
+        return None
+    m = _ENTRA_ISS_RE.match(issuer.strip())
+    if not m:
+        return None
+    tid = m.group(1).strip()
+    return tid if tid and tid.lower() not in {"common", "organizations", "consumers"} else None
+
+
+def _audit_identity_event(
+    db: Session,
+    actor: str,
+    action: str,
+    target: str,
+    result: str,
+    detail: str,
+    *,
+    issuer: str | None = None,
+    provider_alias: str | None = None,
+    tenant_id: str | None = None,
+) -> None:
+    db.add(AuditEvent(
+        actor=actor or "system",
+        subject=target or actor,
+        tenant_key=tenant_id,
+        action=action,
+        target=target or "identity",
+        result=result,
+        source="Identity Correlation",
+        category="Security",
+        metadata_json={
+            "detail": detail,
+            "issuer": issuer,
+            "providerAlias": provider_alias,
+            "tenantId": tenant_id,
+        },
+    ))
+
+
+def _single_user_id(links: list[UserIdentity], db: Session, actor: str, reason: str, issuer: str | None, provider_alias: str | None, tenant_id: str | None) -> str | None:
+    user_ids = {l.user_id for l in links}
+    if len(user_ids) > 1:
+        _audit_identity_event(db, actor, "identity:conflict", actor, "Denied", f"Ambiguous {reason}", issuer=issuer, provider_alias=provider_alias, tenant_id=tenant_id)
+        raise HTTPException(status_code=409, detail=f"Ambiguous identity mapping ({reason}); administrator reconciliation required")
+    return next(iter(user_ids)) if user_ids else None
+
+
 def find_correlated_user(
     db: Session,
     subject: str,
@@ -23,65 +85,161 @@ def find_correlated_user(
     ad_guid: str | None = None,
     external_id: str | None = None,
     provider_alias: str | None = None,
+    tenant_id: str | None = None,
 ) -> User | None:
-    """Resolve an authenticated subject, verified AD GUID, or provider external ID (e.g. Entra oid) in this app's DB."""
-    issuer = issuer.rstrip("/") if issuer else None
-    subject_link = db.scalar(select(UserIdentity).where(UserIdentity.issuer == issuer, UserIdentity.subject == subject)) if issuer else None
-    guid_link = db.scalar(select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid)) if ad_guid else None
-    ext_link = None
-    if external_id:
-        ext_query = select(UserIdentity).where(UserIdentity.external_id == external_id)
-        if provider_alias:
-            ext_query = ext_query.where(UserIdentity.provider_alias == provider_alias)
-        ext_link = db.scalar(ext_query)
-    if subject_link and guid_link and subject_link.user_id != guid_link.user_id:
+    """Resolve an authenticated or directory user strictly by provider-bound immutable identifiers."""
+    norm_issuer = issuer.strip().rstrip("/") if issuer else None
+    norm_alias = provider_alias.strip() if provider_alias else None
+    norm_tenant = tenant_id.strip() if tenant_id else extract_entra_tenant_id(norm_issuer)
+    norm_ext = external_id.strip() if external_id else None
+
+    subject_uid = None
+    if norm_issuer and subject:
+        sub_links = list(db.scalars(select(UserIdentity).where(UserIdentity.issuer == norm_issuer, UserIdentity.subject == subject)).all())
+        subject_uid = _single_user_id(sub_links, db, subject, "issuer+subject", norm_issuer, norm_alias, norm_tenant)
+
+    guid_uid = None
+    if ad_guid:
+        guid_links = list(db.scalars(select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid)).all())
+        guid_uid = _single_user_id(guid_links, db, subject, "ad_object_guid", norm_issuer, norm_alias, norm_tenant)
+
+    ext_uid = None
+    if norm_ext and norm_alias:
+        ext_q = select(UserIdentity).where(
+            UserIdentity.provider_alias == norm_alias,
+            UserIdentity.external_id == norm_ext,
+        )
+        if norm_tenant:
+            ext_q = ext_q.where(UserIdentity.tenant_id == norm_tenant)
+        else:
+            ext_q = ext_q.where(UserIdentity.tenant_id.is_(None))
+        ext_links = list(db.scalars(ext_q).all())
+        ext_uid = _single_user_id(ext_links, db, subject, "provider+tenant+external_id", norm_issuer, norm_alias, norm_tenant)
+    elif norm_ext and not norm_alias:
+        # Refuse unscoped external_id matching across providers.
+        _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "external_id lookup without provider_alias", issuer=norm_issuer, tenant_id=norm_tenant)
+        raise HTTPException(status_code=409, detail="Provider alias is required for external identifier correlation")
+
+    matched_ids = {uid for uid in (subject_uid, guid_uid, ext_uid) if uid}
+    if len(matched_ids) > 1:
+        _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "Conflicting verified identity links", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
         raise HTTPException(status_code=409, detail="Verified identity links conflict; administrator review required")
-    if subject_link and ext_link and subject_link.user_id != ext_link.user_id:
-        raise HTTPException(status_code=409, detail="Verified identity links conflict; administrator review required")
-    if guid_link and ext_link and guid_link.user_id != ext_link.user_id:
-        raise HTTPException(status_code=409, detail="Verified identity links conflict; administrator review required")
-    link = subject_link or guid_link or ext_link
-    direct_user = db.scalar(select(User).where(User.subject == subject))
-    if link:
-        if direct_user and direct_user.id != link.user_id:
-            raise HTTPException(status_code=409, detail="Verified identity conflicts with an existing subject; administrator review required")
-        return db.get(User, link.user_id)
-    user = direct_user
-    if user and issuer:
-        other_issuer = db.scalar(select(UserIdentity.id).where(
-            UserIdentity.user_id == user.id, UserIdentity.issuer.is_not(None), UserIdentity.issuer != issuer
-        ))
-        if other_issuer:
-            raise HTTPException(status_code=409, detail="Subject belongs to a different issuer")
-    if not user and ad_guid:
-        user = db.scalar(select(User).where(User.subject == ad_guid))
-    if not user and external_id:
-        user = db.scalar(select(User).where(User.subject == external_id))
-    return user
+
+    if matched_ids:
+        linked_uid = next(iter(matched_ids))
+        direct_user = db.scalar(select(User).where(User.subject == subject)) if subject else None
+        if direct_user and direct_user.id != linked_uid:
+            # Allow a different user row with the same raw subject ONLY if it belongs to a different issuer/provider.
+            # If the direct user belongs to the SAME issuer or has NO identity links, fail closed (conflict).
+            same_or_unlinked = True
+            direct_links = list(db.scalars(select(UserIdentity).where(UserIdentity.user_id == direct_user.id)).all())
+            if direct_links:
+                if norm_issuer and all(l.issuer and l.issuer != norm_issuer for l in direct_links):
+                    same_or_unlinked = False
+                elif norm_alias and norm_tenant and all((l.provider_alias != norm_alias or (l.tenant_id and l.tenant_id != norm_tenant)) for l in direct_links):
+                    same_or_unlinked = False
+            if same_or_unlinked:
+                _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "Verified identity conflicts with existing subject", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+                raise HTTPException(status_code=409, detail="Verified identity conflicts with an existing subject; administrator review required")
+        return db.get(User, linked_uid)
+
+    # No UserIdentity link matched. Check for ambiguous legacy/cross-issuer bare-subject collisions.
+    direct_user = db.scalar(select(User).where(User.subject == subject)) if subject else None
+    if direct_user:
+        direct_links = list(db.scalars(select(UserIdentity).where(UserIdentity.user_id == direct_user.id)).all())
+        if norm_issuer:
+            if direct_links:
+                if any(l.issuer and l.issuer != norm_issuer for l in direct_links):
+                    _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "Subject belongs to a different issuer", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+                    raise HTTPException(status_code=409, detail="Subject belongs to a different issuer")
+                # Linked only to a directory source without an issuer (e.g. legacy Entra/AD/LDAP record lacking tid).
+                if any(l.issuer is None for l in direct_links) and not (norm_ext and norm_alias):
+                    _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "Ambiguous legacy directory user without issuer binding", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+                    raise HTTPException(status_code=409, detail="Ambiguous legacy identity mapping; administrator reconciliation required")
+                return None
+            # Unlinked legacy User row when issuer is provided: fail closed instead of silently claiming it!
+            _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "Unlinked legacy user requires explicit reconciliation", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+            raise HTTPException(status_code=409, detail="Ambiguous legacy identity without issuer binding; administrator reconciliation required")
+        if norm_alias:
+            # Directory/SCIM sync: never silently reuse another provider's user sharing the same bare subject.
+            if direct_links and any(l.provider_alias and l.provider_alias != norm_alias for l in direct_links):
+                return None
+            if direct_links and norm_tenant and any(l.tenant_id and l.tenant_id != norm_tenant for l in direct_links):
+                return None
+            return None
+        return direct_user
+
+    return None
 
 
 def link_verified_identity(
-    db: Session, user: User, *, issuer: str | None = None, subject: str | None = None,
-    provider_alias: str | None = None, external_id: str | None = None, ad_guid: str | None = None,
+    db: Session,
+    user: User,
+    *,
+    issuer: str | None = None,
+    subject: str | None = None,
+    provider_alias: str | None = None,
+    external_id: str | None = None,
+    ad_guid: str | None = None,
+    tenant_id: str | None = None,
+    actor_subject: str = "system",
+    allow_initial_link: bool = False,
 ) -> None:
-    """Attach only trusted token claims or directory IDs to an already resolved user."""
+    """Attach only verified provider-bound identifiers to an active, already-resolved user.
+
+    Set allow_initial_link=True ONLY for a newly created user row provisioned in a paused/inactive state.
+    """
     if not ((issuer and subject) or (provider_alias and external_id) or ad_guid):
         return
-    identities = []
-    if issuer and subject:
-        identities.append(("issuer", issuer.rstrip("/"), "subject", subject))
-    if provider_alias and external_id:
-        identities.append(("provider_alias", provider_alias, "external_id", external_id))
-    if ad_guid:
-        identities.append(("ad_object_guid", ad_guid, None, None))
-    for first_key, first_value, second_key, second_value in identities:
-        query = select(UserIdentity).where(getattr(UserIdentity, first_key) == first_value)
-        if second_key:
-            query = query.where(getattr(UserIdentity, second_key) == second_value)
-        link = db.scalar(query)
+    norm_issuer = issuer.strip().rstrip("/") if issuer else None
+    norm_alias = provider_alias.strip() if provider_alias else None
+    norm_ext = external_id.strip() if external_id else None
+    norm_tenant = tenant_id.strip() if tenant_id else extract_entra_tenant_id(norm_issuer)
+
+    # Prevent revoked, disabled, or deleted identities from acquiring new identity links.
+    if not allow_initial_link and (user.access_revoked or user.deleted_in_source or user.status != "Active"):
+        # Allow idempotent no-op when the EXACT link already belongs to this user (e.g. directory re-sync of paused user).
+        already_linked = False
+        if norm_issuer and subject:
+            ex = db.scalar(select(UserIdentity).where(UserIdentity.issuer == norm_issuer, UserIdentity.subject == subject, UserIdentity.user_id == user.id))
+            if ex:
+                already_linked = True
+        if norm_alias and norm_ext:
+            q = select(UserIdentity).where(UserIdentity.provider_alias == norm_alias, UserIdentity.external_id == norm_ext, UserIdentity.user_id == user.id)
+            q = q.where(UserIdentity.tenant_id == norm_tenant) if norm_tenant else q.where(UserIdentity.tenant_id.is_(None))
+            if db.scalar(q):
+                already_linked = True
+        if not already_linked:
+            _audit_identity_event(db, actor_subject, "identity:link-denied", user.id, "Denied", "Cannot link identity to revoked/inactive/deleted user", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+            raise HTTPException(status_code=403, detail="Cannot link identity to a revoked, disabled, or deleted user")
+        return
+
+    now = datetime.now(timezone.utc)
+    if norm_issuer and subject:
+        link = db.scalar(select(UserIdentity).where(UserIdentity.issuer == norm_issuer, UserIdentity.subject == subject))
         if link and link.user_id != user.id:
+            _audit_identity_event(db, actor_subject, "identity:link-conflict", user.id, "Denied", "Issuer+subject already linked to another user", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
             raise HTTPException(status_code=409, detail="Verified identity is already linked to another user")
         if not link:
-            link = UserIdentity(user_id=user.id, **{first_key: first_value}, **({second_key: second_value} if second_key else {}))
-            link.verified_at = datetime.now(timezone.utc)
-            db.add(link)
+            db.add(UserIdentity(user_id=user.id, issuer=norm_issuer, subject=subject, tenant_id=norm_tenant, verified_at=now))
+            _audit_identity_event(db, actor_subject, "identity:linked", user.id, "Changed", "Linked issuer+subject", issuer=norm_issuer, tenant_id=norm_tenant)
+
+    if norm_alias and norm_ext:
+        q = select(UserIdentity).where(UserIdentity.provider_alias == norm_alias, UserIdentity.external_id == norm_ext)
+        q = q.where(UserIdentity.tenant_id == norm_tenant) if norm_tenant else q.where(UserIdentity.tenant_id.is_(None))
+        link = db.scalar(q)
+        if link and link.user_id != user.id:
+            _audit_identity_event(db, actor_subject, "identity:link-conflict", user.id, "Denied", "Provider+tenant+external_id already linked to another user", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+            raise HTTPException(status_code=409, detail="Verified identity is already linked to another user")
+        if not link:
+            db.add(UserIdentity(user_id=user.id, provider_alias=norm_alias, tenant_id=norm_tenant, external_id=norm_ext, verified_at=now))
+            _audit_identity_event(db, actor_subject, "identity:linked", user.id, "Changed", "Linked provider+tenant+external_id", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+
+    if ad_guid:
+        link = db.scalar(select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid))
+        if link and link.user_id != user.id:
+            _audit_identity_event(db, actor_subject, "identity:link-conflict", user.id, "Denied", "AD objectGUID already linked to another user", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+            raise HTTPException(status_code=409, detail="Verified identity is already linked to another user")
+        if not link:
+            db.add(UserIdentity(user_id=user.id, ad_object_guid=ad_guid, verified_at=now))
+            _audit_identity_event(db, actor_subject, "identity:linked", user.id, "Changed", "Linked ad_object_guid", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)

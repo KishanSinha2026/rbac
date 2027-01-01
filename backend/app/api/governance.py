@@ -19,6 +19,7 @@ class PlatformRoleInput(BaseModel):
 
 class PlatformAssignmentInput(BaseModel):
     subject: str
+    issuer: str | None = Field(default=None, max_length=500)
     role_id: str
 
 
@@ -29,7 +30,7 @@ class ScopeInstanceInput(BaseModel):
 
 @router.get("/platform/users")
 def platform_users(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    return [{"id": row.id, "subject": row.subject, "email": row.email, "displayName": row.display_name, "active": row.active} for row in central.scalars(select(PlatformUser).limit(100)).all()]
+    return [{"id": row.id, "issuer": row.issuer, "subject": row.subject, "email": row.email, "displayName": row.display_name, "active": row.active} for row in central.scalars(select(PlatformUser).limit(100)).all()]
 
 
 @router.get("/platform/roles")
@@ -49,22 +50,32 @@ def create_platform_role(body: PlatformRoleInput, central: Session = Depends(get
 
 @router.post("/platform/assignments", status_code=201)
 def assign_platform_role(body: PlatformAssignmentInput, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    if body.subject == actor.subject:
+    norm_issuer = (body.issuer or "").strip().rstrip("/")
+    if not norm_issuer:
+        raise HTTPException(status_code=422, detail="Trusted issuer is required for platform administrator assignments")
+    actor_issuer = str((actor.claims or {}).get("iss") or "").strip().rstrip("/")
+    if body.subject == actor.subject and norm_issuer == actor_issuer:
         raise HTTPException(status_code=403, detail="Self-assignment is not allowed")
     role = central.get(PlatformRole, body.role_id)
     if not role or role.status != "Active":
         raise HTTPException(status_code=422, detail="Role not active")
-    user = central.scalar(select(PlatformUser).where(PlatformUser.subject == body.subject))
+    user = central.scalar(select(PlatformUser).where(PlatformUser.issuer == norm_issuer, PlatformUser.subject == body.subject))
     if not user:
-        user = PlatformUser(subject=body.subject)
+        user = PlatformUser(issuer=norm_issuer, subject=body.subject)
         central.add(user)
         central.flush()
     if central.scalar(select(PlatformRoleAssignment.id).where(PlatformRoleAssignment.user_id == user.id, PlatformRoleAssignment.role_id == role.id)):
         raise HTTPException(status_code=409, detail="Assignment exists")
     central.add(PlatformRoleAssignment(user_id=user.id, role_id=role.id))
-    central.add(PlatformAuditLog(actor_subject=actor.subject, action="platform-role:assign", target=f"{user.id}:{role.id}", result="Changed"))
+    central.add(PlatformAuditLog(
+        actor_subject=actor.subject,
+        action="platform-role:assign",
+        target=f"{user.id}:{role.id}",
+        result="Changed",
+        metadata_json={"issuer": norm_issuer, "subject": body.subject, "roleId": role.id},
+    ))
     central.commit()
-    return {"assigned": True}
+    return {"assigned": True, "issuer": norm_issuer, "subject": body.subject}
 
 
 @router.get("/apps/{app_id}/scopes/{scope_id}/instances")
