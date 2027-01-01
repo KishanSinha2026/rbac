@@ -4,6 +4,7 @@ import { Archive, Download, FileClock, Search, ShieldCheck } from 'lucide-react'
 import { api } from '../../lib/api'
 import { useUI } from '../../app/store'
 import { Badge, Button, EmptyState, ErrorState, Loading, PageHeading, statusTone } from '../../components/ui'
+import { HelpTip } from '../../components/HelpTip'
 
 export function AuditPage() {
   const { appId, showToast } = useUI()
@@ -64,7 +65,18 @@ export function AuditPage() {
         title="Audit Logs"
         description="Searchable, secret-redacted trail across authentication, sync, configuration, policy updates, and authorization decisions with 12-month retention protection."
         action={
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <HelpTip
+              title="Audit & exports"
+              text="All audit logs are append-only (UPDATE, DELETE, and TRUNCATE blocked by PostgreSQL triggers) with 12-month minimum retention."
+              steps={[
+                'Filter by search term, result (Allowed/Denied/Changed), or category.',
+                'Click Access review CSV to export who currently has what access.',
+                'Click Export CSV for complete filtered audit history.',
+              ]}
+              example={'actor: root@company.com\naction: role:assign-user\ntarget: alice:project_owner\nresult: Changed | category: RBAC'}
+              tip="CSV exports neutralize spreadsheet formula injection (=, +, -, @) automatically."
+            />
             <Button onClick={() => downloadBlob(() => api.exportAccessReviewCsv(appId || 'primary'))}>
               <ShieldCheck size={15} /> Access review CSV
             </Button>

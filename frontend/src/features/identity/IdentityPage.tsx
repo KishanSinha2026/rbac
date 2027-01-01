@@ -1,9 +1,10 @@
-import { useState, type ChangeEvent, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, Download, HelpCircle, Plus, RefreshCw, Trash2, Upload, XCircle, Zap } from 'lucide-react'
+import { CheckCircle2, Download, Plus, RefreshCw, Trash2, XCircle, Zap } from 'lucide-react'
 import { api } from '../../lib/api'
 import type { IdentityProviderRecord } from '../../lib/types'
 import { Badge, Button, Dialog, EmptyState, ErrorState, Field, Loading, PageHeading } from '../../components/ui'
+import { HelpTip } from '../../components/HelpTip'
 import { useUI } from '../../app/store'
 import { ProvisioningRulesTab } from './ProvisioningRulesTab'
 
@@ -94,10 +95,6 @@ export function IdentityPage() {
   const [syncSource, setSyncSource] = useState<string>('auto')
   const [incremental, setIncremental] = useState(false)
   const [reconcileDeleted, setReconcileDeleted] = useState(true)
-  const [csvText, setCsvText] = useState('')
-  const [csvHelpOpen, setCsvHelpOpen] = useState(false)
-  const [csvReconcile, setCsvReconcile] = useState(false)
-  const [csvPreview, setCsvPreview] = useState<{ validRows?: number; errorCount?: number; errors?: { line: number; message: string }[]; usersToCreate?: number; usersToUpdate?: number; groupsToCreate?: string[] } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<IdentityProviderRecord | null>(null)
 
   function openNew(defaultType?: string) {
@@ -204,38 +201,6 @@ export function IdentityPage() {
     onError: (err: Error) => showToast(err.message),
   })
 
-  const dryRunCsv = useMutation({
-    mutationFn: () => api.importCsvDirectory({ csvText, dryRun: true, reconcileDeleted: csvReconcile }),
-    onSuccess: res => {
-      setCsvPreview(res)
-      showToast(`CSV validated: ${res.validRows ?? 0} valid, ${res.errorCount ?? 0} error(s)`)
-    },
-    onError: (err: Error) => showToast(err.message),
-  })
-
-  const commitCsv = useMutation({
-    mutationFn: () => api.importCsvDirectory({ csvText, dryRun: false, reconcileDeleted: csvReconcile }),
-    onSuccess: res => {
-      setCsvPreview(null)
-      qc.invalidateQueries({ queryKey: ['directory-sync-history'] })
-      qc.invalidateQueries({ queryKey: ['records', 'users'] })
-      qc.invalidateQueries({ queryKey: ['records', 'groups'] })
-      showToast(`CSV imported: ${res.createdUsers ?? 0} created, ${res.updatedUsers ?? 0} updated, ${res.createdGroups ?? 0} new groups`)
-    },
-    onError: (err: Error) => showToast(err.message),
-  })
-
-  function handleCsvFile(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
-    if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => {
-      setCsvText(String(reader.result || ''))
-      setCsvPreview(null)
-    }
-    reader.readAsText(file)
-  }
-
   function downloadCsvTemplate() {
     const blob = new Blob([CSV_FORMAT_EXAMPLE + '\n'], { type: 'text/csv;charset=utf-8' })
     const url = URL.createObjectURL(blob)
@@ -276,6 +241,18 @@ export function IdentityPage() {
         description={mode.description}
         action={
           <div className="flex items-center gap-2">
+            <HelpTip
+              title="Identity & IdP setup"
+              text="Connect your organization's identity provider so users can sign in via SSO and sync users/groups."
+              steps={[
+                'Click Add provider and pick Entra ID, Okta, Google Workspace, Direct OIDC, SAML 2.0, or AD/LDAP.',
+                'Enter Issuer URL, Client ID, and Client Secret (stored encrypted with AES-256-GCM).',
+                'Run Test Connection before enabling sign-in.',
+                'Keep Directory Sync and SSO registrations separate when using Microsoft Entra ID.',
+              ]}
+              example={'Type: Microsoft Entra ID\nIssuer: https://login.microsoftonline.com/<tenant-id>/v2.0\nGraph permissions (sync only):\n  - User.Read.All\n  - GroupMember.Read.All'}
+              tip="In RBAC=on-premises mode, Keycloak is strictly disabled. Use a real enterprise IdP."
+            />
             <Badge tone={mode.isOnPremises ? 'warning' : 'info'}>RBAC={mode.rbac}</Badge>
             <Button variant="primary" onClick={() => openNew()}><Plus size={15} />Add provider</Button>
           </div>
@@ -300,7 +277,7 @@ export function IdentityPage() {
 
           {!providersQ.data?.length ? (
             <div className="surface rounded-lg">
-              <EmptyState icon={Plus} title="No identity providers configured" description="Configure Keycloak, AD/LDAP/LDAPS, Entra ID, Okta, Google Workspace, JumpCloud, OneLogin, Ping Identity, OIDC, SAML 2.0, CSV, SCIM 2.0, or Kerberos." action={<Button variant="primary" onClick={() => openNew()}><Plus size={15} />Add identity provider</Button>} />
+              <EmptyState icon={Plus} title="No identity providers configured" description={mode.isOnPremises ? 'Configure AD/LDAP/LDAPS, Entra ID, Okta, Google Workspace, JumpCloud, OneLogin, Ping Identity, OIDC, SAML 2.0, CSV, SCIM 2.0, or Kerberos.' : 'Configure Keycloak, AD/LDAP/LDAPS, Entra ID, Okta, Google Workspace, JumpCloud, OneLogin, Ping Identity, OIDC, SAML 2.0, CSV, SCIM 2.0, or Kerberos.'} action={<Button variant="primary" onClick={() => openNew()}><Plus size={15} />Add identity provider</Button>} />
             </div>
           ) : (
             <div className="grid gap-4 md:grid-cols-2">
@@ -348,7 +325,7 @@ export function IdentityPage() {
                 <label className="flex items-center gap-2">Source
                   <select className="field py-1" value={syncSource} onChange={e => setSyncSource(e.target.value)}>
                     <option value="auto">Automatic (deployment mode)</option>
-                    <option value="keycloak">Keycloak (Admin REST API)</option>
+                    {!mode.isOnPremises && <option value="keycloak">Keycloak (Admin REST API)</option>}
                     <option value="active_directory">Active Directory (objectGUID / sAMAccountName)</option>
                     <option value="ldap">LDAP / LDAPS (entryUUID / uid)</option>
                     <option value="entra_id">Microsoft Entra ID (Graph API)</option>
@@ -367,77 +344,6 @@ export function IdentityPage() {
               </div>
             </div>
             <Button variant="primary" onClick={() => runSync.mutate()} disabled={runSync.isPending}><RefreshCw size={15} className={runSync.isPending ? 'animate-spin' : ''} />{runSync.isPending ? 'Synchronizing...' : 'Run Directory Sync'}</Button>
-          </div>
-
-          <div className="surface space-y-4 rounded-lg p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-bold">Bulk CSV Import</h3>
-                <button
-                  type="button"
-                  onClick={() => setCsvHelpOpen(v => !v)}
-                  title="CSV file format help"
-                  aria-label="CSV file format help"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-slate-300 text-slate-600 hover:bg-slate-100 hover:text-blue-600 dark:border-slate-600 dark:text-slate-300 dark:hover:bg-slate-800"
-                >
-                  <HelpCircle size={14} />
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" onClick={downloadCsvTemplate}><Download size={13} />Download Template (.csv)</Button>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                  <Upload size={13} />Choose CSV File
-                  <input type="file" accept=".csv,text/csv" className="hidden" onChange={handleCsvFile} />
-                </label>
-              </div>
-            </div>
-
-            {csvHelpOpen && (
-              <div className="rounded-md border border-blue-200 bg-blue-50/70 p-4 text-xs text-slate-800 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-slate-200">
-                <p className="font-bold text-blue-900 dark:text-blue-200">Required CSV Format (RFC 4180, UTF-8, max 5,000 rows)</p>
-                <ul className="mt-2 list-disc space-y-1 pl-5">
-                  <li><strong>Header row required:</strong> <code>external_id,username,email,full_name,status,groups,role,ad_object_guid</code></li>
-                  <li><strong>Required per row:</strong> At least one of <code>external_id</code>, <code>username</code>, or <code>email</code>.</li>
-                  <li><strong>status (optional):</strong> <code>Active</code> (default) or <code>Paused</code>.</li>
-                  <li><strong>groups (optional):</strong> Multiple groups separated by <code>;</code> or <code>|</code> (e.g. <code>engineering;finance</code>).</li>
-                  <li><strong>role (optional):</strong> Existing active custom role name (system roles are never assigned via CSV).</li>
-                  <li><strong>ad_object_guid (optional):</strong> AD UUID for cross-source identity correlation.</li>
-                </ul>
-                <pre className="mt-3 overflow-x-auto rounded bg-slate-900 p-3 font-mono text-[11px] text-slate-100">{CSV_FORMAT_EXAMPLE}</pre>
-              </div>
-            )}
-
-            <textarea
-              className="textarea font-mono text-xs"
-              rows={5}
-              placeholder={CSV_FORMAT_EXAMPLE}
-              value={csvText}
-              onChange={e => { setCsvText(e.target.value); setCsvPreview(null) }}
-            />
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <label className="flex items-center gap-2 text-xs">
-                <input type="checkbox" className="accent-blue-600" checked={csvReconcile} onChange={e => setCsvReconcile(e.target.checked)} />
-                Pause existing CSV-sourced users missing from this file
-              </label>
-              <div className="flex gap-2">
-                <Button size="sm" onClick={() => dryRunCsv.mutate()} disabled={!csvText.trim() || dryRunCsv.isPending}>
-                  {dryRunCsv.isPending ? 'Validating...' : 'Validate (Dry Run)'}
-                </Button>
-                <Button size="sm" variant="primary" onClick={() => commitCsv.mutate()} disabled={!csvText.trim() || commitCsv.isPending}>
-                  {commitCsv.isPending ? 'Importing...' : 'Import CSV'}
-                </Button>
-              </div>
-            </div>
-            {csvPreview && (
-              <div className={`rounded-md border p-3 text-xs ${csvPreview.errorCount ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200' : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200'}`}>
-                <strong>Dry-run preview:</strong> {csvPreview.validRows ?? 0} valid row(s), {csvPreview.errorCount ?? 0} error(s) · Create: {csvPreview.usersToCreate ?? 0} user(s) · Update: {csvPreview.usersToUpdate ?? 0} user(s) · New groups: {(csvPreview.groupsToCreate || []).length ? (csvPreview.groupsToCreate || []).join(', ') : 'none'}
-                {(csvPreview.errors || []).length > 0 && (
-                  <ul className="mt-2 list-disc pl-5">
-                    {(csvPreview.errors || []).slice(0, 10).map((err, i) => <li key={i}>Line {err.line}: {err.message}</li>)}
-                  </ul>
-                )}
-              </div>
-            )}
           </div>
 
           <div className="surface overflow-hidden rounded-lg">
@@ -510,7 +416,7 @@ export function IdentityPage() {
                   else if (v === 'LDAP / LDAPS') setCfg(cur => ({ ...cur, ...LDAP_DEFAULTS }))
                 }}
               >
-                {PROVIDER_TYPES.map(t => <option key={t}>{t}</option>)}
+                {(mode.isOnPremises ? PROVIDER_TYPES.filter(t => t !== 'Keycloak') : PROVIDER_TYPES).map(t => <option key={t}>{t}</option>)}
               </select>
             </Field>
           </div>

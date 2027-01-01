@@ -164,12 +164,20 @@ def _build_trusted_context(
 
 
 def _assignment_active(row, now: datetime) -> bool:
-    """Return True only when an assignment is Active, not revoked, and not expired."""
+    """Return True only when an assignment is Active, not revoked, started (valid_from), and not expired (valid_until)."""
     if str(getattr(row, "status", "Active") or "Active") != "Active":
         return False
     if getattr(row, "revoked_at", None) is not None:
         return False
-    exp = getattr(row, "expires_at", None)
+    vf = getattr(row, "valid_from", None)
+    if vf is not None:
+        if vf.tzinfo is None:
+            vf = vf.replace(tzinfo=timezone.utc)
+        if vf > now:
+            return False
+    exp = getattr(row, "valid_until", None)
+    if exp is None:
+        exp = getattr(row, "expires_at", None)
     if exp is not None:
         if exp.tzinfo is None:
             exp = exp.replace(tzinfo=timezone.utc)

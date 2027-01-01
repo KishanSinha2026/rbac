@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2, Shield, ShieldAlert, XCircle } from 'lucide-react'
 import { api } from '../../lib/api'
 import { Badge, Button, Dialog, ErrorState, Loading, PageHeading } from '../../components/ui'
+import { HelpTip } from '../../components/HelpTip'
 import { useUI } from '../../app/store'
 
 export function EnforcementPage() {
@@ -41,7 +42,22 @@ export function EnforcementPage() {
         eyebrow={`Authorization enforcement · ${data.appName}`}
         title="Enforcement Activation"
         description="Validate readiness checks and transition the selected application from observation to active fail-closed RBAC enforcement."
-        action={<Badge tone={data.mode === 'Enforced' ? 'success' : data.mode === 'Shadow' ? 'warning' : 'neutral'}>Current: {data.mode}</Badge>}
+        action={
+          <div className="flex items-center gap-2">
+            <HelpTip
+              title="Enforcement modes"
+              text="Control whether Nexyom only logs decisions or actively blocks unauthorized requests."
+              steps={[
+                'Disabled: records observational decisions only.',
+                'Shadow: evaluates real policies and logs would-deny events without blocking traffic.',
+                'Enforced: actively blocks unauthorized requests (fail-closed).',
+              ]}
+              example={'1. Start in Disabled while mapping endpoints\n2. Run Shadow for 24–72h to catch missing grants\n3. Activate Enforced once checks pass'}
+              tip="In Enforced mode, a resolver or DB outage denies requests instead of bypassing security."
+            />
+            <Badge tone={data.mode === 'Enforced' ? 'success' : data.mode === 'Shadow' ? 'warning' : 'neutral'}>Current: {data.mode}</Badge>
+          </div>
+        }
       />
 
       <div className="grid gap-4 md:grid-cols-3">

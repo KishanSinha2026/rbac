@@ -100,6 +100,8 @@ class ScopedUserAssignmentWrite(BaseModel):
     userId: str
     roleId: str
     scopeInstanceId: str | None = None
+    validFrom: datetime | None = None
+    validUntil: datetime | None = None
     expiresAt: datetime | None = None
 
 
@@ -107,6 +109,8 @@ class ScopedGroupAssignmentWrite(BaseModel):
     groupId: str
     roleId: str
     scopeInstanceId: str | None = None
+    validFrom: datetime | None = None
+    validUntil: datetime | None = None
     expiresAt: datetime | None = None
 
 
@@ -127,6 +131,7 @@ DEFAULT_ASSIGNMENT_SETTINGS: dict = {
     "restrictions": "",
     "requireExpiration": False,
     "defaultExpirationDays": None,
+    "protectLastHolder": False,
 }
 
 
@@ -135,15 +140,74 @@ def _merged_assignment_settings(role: Role) -> dict:
     return {**DEFAULT_ASSIGNMENT_SETTINGS, **raw}
 
 
+def _resolve_time_bounds(body) -> tuple[datetime | None, datetime | None]:
+    valid_from = getattr(body, "validFrom", None)
+    valid_until = getattr(body, "validUntil", None) or getattr(body, "expiresAt", None)
+    if valid_from is not None and valid_until is not None:
+        vf_utc = valid_from if valid_from.tzinfo else valid_from.replace(tzinfo=timezone.utc)
+        vu_utc = valid_until if valid_until.tzinfo else valid_until.replace(tzinfo=timezone.utc)
+        if vu_utc <= vf_utc:
+            raise HTTPException(status_code=422, detail="validUntil must be later than validFrom")
+    return valid_from, valid_until
+
+
 def _assignment_effective_status(row, now: datetime) -> str:
     if getattr(row, "revoked_at", None) is not None or str(getattr(row, "status", "Active")) == "Revoked":
         return "Revoked"
-    exp = getattr(row, "expires_at", None)
+    vf = getattr(row, "valid_from", None)
+    if vf is not None:
+        vf_utc = vf if vf.tzinfo else vf.replace(tzinfo=timezone.utc)
+        if vf_utc > now:
+            return "Scheduled"
+    exp = getattr(row, "valid_until", None)
+    if exp is None:
+        exp = getattr(row, "expires_at", None)
     if exp is not None:
         exp_utc = exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)
         if exp_utc <= now:
             return "Expired"
     return str(getattr(row, "status", "Active") or "Active")
+
+
+def _ensure_not_last_protected_holder(db: Session, role: Role, row, kind: str) -> None:
+    """Prevent revoking/deleting the last active holder when role assignment_settings.protectLastHolder is True."""
+    if not _merged_assignment_settings(role).get("protectLastHolder"):
+        return
+    now = datetime.now(timezone.utc)
+    if _assignment_effective_status(row, now) != "Active":
+        return
+    scope_id = getattr(row, "scope_instance_id", None)
+    if kind == "user-scoped" and scope_id:
+        active_holders = [
+            r for r in db.scalars(
+                select(RoleScopeAssignment).where(
+                    RoleScopeAssignment.role_id == role.id,
+                    RoleScopeAssignment.scope_instance_id == scope_id,
+                    RoleScopeAssignment.id != row.id,
+                )
+            ).all()
+            if _assignment_effective_status(r, now) == "Active"
+        ]
+        if not active_holders:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot remove the last active '{role.name}' holder in this scope",
+            )
+    elif kind == "user-global":
+        active_holders = [
+            r for r in db.scalars(
+                select(UserRole).where(
+                    UserRole.role_id == role.id,
+                    UserRole.id != row.id,
+                )
+            ).all()
+            if _assignment_effective_status(r, now) == "Active"
+        ]
+        if not active_holders:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot remove the last active '{role.name}' holder",
+            )
 
 
 def _assert_actor_assignment_boundary(
@@ -580,7 +644,9 @@ def list_assignments(
                 "scopeValue": "Global",
                 "assignedBy": x.assigned_by,
                 "assignedAt": x.created_at,
-                "expiresAt": getattr(x, "expires_at", None),
+                "validFrom": getattr(x, "valid_from", None),
+                "validUntil": getattr(x, "valid_until", getattr(x, "expires_at", None)),
+                "expiresAt": getattr(x, "valid_until", getattr(x, "expires_at", None)),
                 "status": _assignment_effective_status(x, now),
                 "isImmutable": bool(getattr(x, "is_immutable", False)),
                 "managedBy": getattr(x, "managed_by", "Manual"),
@@ -600,7 +666,9 @@ def list_assignments(
                 "scopeValue": sname(x.scope_instance_id),
                 "assignedBy": getattr(x, "assigned_by", "system"),
                 "assignedAt": x.created_at,
-                "expiresAt": getattr(x, "expires_at", None),
+                "validFrom": getattr(x, "valid_from", None),
+                "validUntil": getattr(x, "valid_until", getattr(x, "expires_at", None)),
+                "expiresAt": getattr(x, "valid_until", getattr(x, "expires_at", None)),
                 "status": _assignment_effective_status(x, now),
                 "isImmutable": bool(getattr(x, "is_immutable", False)),
                 "managedBy": getattr(x, "managed_by", "Manual"),
@@ -621,7 +689,9 @@ def list_assignments(
                 "scopeValue": "Global",
                 "assignedBy": getattr(x, "assigned_by", "system"),
                 "assignedAt": x.created_at,
-                "expiresAt": getattr(x, "expires_at", None),
+                "validFrom": getattr(x, "valid_from", None),
+                "validUntil": getattr(x, "valid_until", getattr(x, "expires_at", None)),
+                "expiresAt": getattr(x, "valid_until", getattr(x, "expires_at", None)),
                 "status": _assignment_effective_status(x, now),
                 "isImmutable": False,
                 "managedBy": "Manual",
@@ -640,7 +710,9 @@ def list_assignments(
                 "scopeValue": sname(x.scope_instance_id),
                 "assignedBy": getattr(x, "assigned_by", "system"),
                 "assignedAt": x.created_at,
-                "expiresAt": getattr(x, "expires_at", None),
+                "validFrom": getattr(x, "valid_from", None),
+                "validUntil": getattr(x, "valid_until", getattr(x, "expires_at", None)),
+                "expiresAt": getattr(x, "valid_until", getattr(x, "expires_at", None)),
                 "status": _assignment_effective_status(x, now),
                 "isImmutable": False,
                 "managedBy": "Manual",
@@ -699,14 +771,16 @@ def create_user_assignment(body: ScopedUserAssignmentWrite, central: Session = D
         is_self = user.subject == actor.subject
         if is_self and get_settings().environment != "development":
             raise HTTPException(status_code=403, detail="Self-assignment is not allowed")
-        _validate_assignment_boundaries(db, role, body.scopeInstanceId, body.expiresAt, actor, "user")
+        valid_from, valid_until = _resolve_time_bounds(body)
+        _validate_assignment_boundaries(db, role, body.scopeInstanceId, valid_until, actor, "user")
         if body.scopeInstanceId:
             row = RoleScopeAssignment(
                 user_id=user.id,
                 role_id=role.id,
                 scope_instance_id=body.scopeInstanceId,
                 assigned_by=actor.subject,
-                expires_at=body.expiresAt,
+                valid_from=valid_from,
+                valid_until=valid_until,
                 status="Active",
             )
         else:
@@ -714,13 +788,14 @@ def create_user_assignment(body: ScopedUserAssignmentWrite, central: Session = D
                 user_id=user.id,
                 role_id=role.id,
                 assigned_by=actor.subject,
-                expires_at=body.expiresAt,
+                valid_from=valid_from,
+                valid_until=valid_until,
                 status="Active",
             )
         db.add(row)
         try:
             db.flush()
-            db.add(AuditEvent(actor=actor.subject, subject=user.subject, action="role:assign-user", target=f"{user.name}:{role.name}", result="Changed", source="Admin API", category="RBAC", metadata_json={"scopeInstanceId": body.scopeInstanceId, "expiresAt": body.expiresAt.isoformat() if body.expiresAt else None, "selfAssignment": is_self}))
+            db.add(AuditEvent(actor=actor.subject, subject=user.subject, action="role:assign-user", target=f"{user.name}:{role.name}", result="Changed", source="Admin API", category="RBAC", metadata_json={"scopeInstanceId": body.scopeInstanceId, "validFrom": valid_from.isoformat() if valid_from else None, "validUntil": valid_until.isoformat() if valid_until else None, "expiresAt": valid_until.isoformat() if valid_until else None, "selfAssignment": is_self}))
             db.commit()
             cache.invalidate_app(app.id)
         except IntegrityError as exc:
@@ -736,14 +811,16 @@ def create_group_assignment(body: ScopedGroupAssignmentWrite, central: Session =
         group, role = db.get(Group, body.groupId), db.get(Role, body.roleId)
         if not group or not role:
             raise HTTPException(status_code=422, detail="Invalid group or role")
-        _validate_assignment_boundaries(db, role, body.scopeInstanceId, body.expiresAt, actor, "group")
+        valid_from, valid_until = _resolve_time_bounds(body)
+        _validate_assignment_boundaries(db, role, body.scopeInstanceId, valid_until, actor, "group")
         if body.scopeInstanceId:
             row = GroupRoleScopeAssignment(
                 group_id=group.id,
                 role_id=role.id,
                 scope_instance_id=body.scopeInstanceId,
                 assigned_by=actor.subject,
-                expires_at=body.expiresAt,
+                valid_from=valid_from,
+                valid_until=valid_until,
                 status="Active",
             )
         else:
@@ -751,13 +828,14 @@ def create_group_assignment(body: ScopedGroupAssignmentWrite, central: Session =
                 group_id=group.id,
                 role_id=role.id,
                 assigned_by=actor.subject,
-                expires_at=body.expiresAt,
+                valid_from=valid_from,
+                valid_until=valid_until,
                 status="Active",
             )
         db.add(row)
         try:
             db.flush()
-            db.add(AuditEvent(actor=actor.subject, action="role:assign-group", target=f"{group.name}:{role.name}", result="Changed", source="Admin API", category="RBAC", metadata_json={"scopeInstanceId": body.scopeInstanceId, "expiresAt": body.expiresAt.isoformat() if body.expiresAt else None}))
+            db.add(AuditEvent(actor=actor.subject, action="role:assign-group", target=f"{group.name}:{role.name}", result="Changed", source="Admin API", category="RBAC", metadata_json={"scopeInstanceId": body.scopeInstanceId, "validFrom": valid_from.isoformat() if valid_from else None, "validUntil": valid_until.isoformat() if valid_until else None, "expiresAt": valid_until.isoformat() if valid_until else None}))
             db.commit()
             cache.invalidate_app(app.id)
         except IntegrityError as exc:
@@ -789,6 +867,7 @@ def revoke_assignment(kind: str, assignment_id: str, central: Session = Depends(
         role_obj = db.get(Role, row.role_id)
         if role_obj:
             _assert_actor_assignment_boundary(db, actor, role_obj, getattr(row, "scope_instance_id", None), operation="revoke")
+            _ensure_not_last_protected_holder(db, role_obj, row, kind)
         row.status = "Revoked"
         row.revoked_at = datetime.now(timezone.utc)
         row.revoked_by = actor.subject
@@ -837,6 +916,8 @@ def delete_assignment(kind: str, assignment_id: str, central: Session = Depends(
             target_role=role_obj,
             operation="delete",
         )
+        if role_obj:
+            _ensure_not_last_protected_holder(db, role_obj, row, kind)
         db.delete(row)
         db.add(AuditEvent(actor=actor.subject, action=f"role:revoke-{kind}", target=assignment_id, result="Changed", source="Admin API", category="RBAC"))
         db.commit()

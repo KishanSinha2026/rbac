@@ -286,6 +286,8 @@ def sync_history(app_id: str = "primary", central: Session = Depends(get_central
 @router.get("/directory/available-groups")
 @router.get("/apps/{app_id}/directory/available-groups")
 def available_groups(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    if get_settings().is_on_premises:
+        raise HTTPException(status_code=403, detail="Keycloak is disabled in on-premises mode")
     resolved = resolve_app_id(app_id, central)
     with tenant_db(resolved, central) as db:
         selected = {group.external_id for group in db.scalars(select(Group).where(Group.external_id.is_not(None))).all()}
@@ -295,6 +297,8 @@ def available_groups(app_id: str = "primary", central: Session = Depends(get_cen
 @router.post("/directory/import-groups")
 @router.post("/apps/{app_id}/directory/import-groups")
 def import_groups(body: ImportGroups, app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    if get_settings().is_on_premises:
+        raise HTTPException(status_code=403, detail="Keycloak is disabled in on-premises mode")
     started = time.monotonic()
     resolved = resolve_app_id(app_id, central)
     client = KeycloakAdminClient()
@@ -323,28 +327,92 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
     started = time.monotonic()
     opts = body or DirectorySyncRequest()
     settings = get_settings()
+    if opts.source == "keycloak" and settings.is_on_premises:
+        raise HTTPException(status_code=403, detail="Keycloak is disabled in on-premises mode")
     resolved = resolve_app_id(app_id, central)
-    use_ldap = opts.source in {"active_directory", "ldap", "kerberos"} or (opts.source == "auto" and settings.is_on_premises)
+    type_match_map = {
+        "entra_id": "Microsoft Entra ID",
+        "okta": "Okta",
+        "google_workspace": "Google Workspace",
+        "jumpcloud": "JumpCloud",
+        "onelogin": "OneLogin",
+        "ping_identity": "Ping Identity",
+        "oidc": "Other OIDC",
+        "saml": "SAML 2.0",
+    }
+    reverse_type_map = {v: k for k, v in type_match_map.items()}
+    effective_source = opts.source
 
-    if opts.source in {"entra_id", "okta", "google_workspace", "jumpcloud", "onelogin", "ping_identity", "oidc", "saml"}:
-        type_match_map = {
-            "entra_id": "Microsoft Entra ID",
-            "okta": "Okta",
-            "google_workspace": "Google Workspace",
-            "jumpcloud": "JumpCloud",
-            "onelogin": "OneLogin",
-            "ping_identity": "Ping Identity",
-            "oidc": "Other OIDC",
-            "saml": "SAML 2.0",
-        }
-        target_type = type_match_map[opts.source]
+    if effective_source == "auto" and settings.is_on_premises:
+        from sqlalchemy import or_
+        active_idps = central.scalars(
+            select(IdentityProvider)
+            .where(
+                IdentityProvider.status == "Active",
+                or_(IdentityProvider.application_id == resolved, IdentityProvider.application_id.is_(None)),
+            )
+            .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc())
+        ).all()
+        ldap_idp = next((p for p in active_idps if p.protocol == "LDAP"), None)
+        if ldap_idp:
+            effective_source = "ldap"
+        else:
+            api_idp = next(
+                (
+                    p for p in active_idps
+                    if p.protocol != "SCIM"
+                    and p.type in reverse_type_map
+                    and (
+                        bool((p.config or {}).get("directoryUsersUrl"))
+                        or (p.type == "Microsoft Entra ID" and bool((p.config or {}).get("tenantId")) and bool(p.encrypted_secret))
+                        or (p.type not in {"Microsoft Entra ID", "Other OIDC", "SAML 2.0"} and bool(p.encrypted_secret or p.encrypted_api_token))
+                    )
+                ),
+                None,
+            )
+            if api_idp:
+                effective_source = reverse_type_map[api_idp.type]
+            else:
+                scim_idp = next((p for p in active_idps if p.protocol == "SCIM" or p.type == "SCIM 2.0"), None)
+                if scim_idp:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"'{scim_idp.name}' uses SCIM 2.0 push provisioning — users and groups sync automatically from your identity provider to /api/v1/scim/v2 (no manual pull sync needed).",
+                    )
+                raise HTTPException(
+                    status_code=422,
+                    detail="No active directory sync provider is configured. Add an Active Directory/LDAP, Entra ID (Graph), Okta, Google Workspace, or SCIM 2.0 provider in Identity & Authentication.",
+                )
+
+    use_ldap = effective_source in {"active_directory", "ldap", "kerberos"}
+
+    if effective_source in type_match_map:
+        from sqlalchemy import or_
+        target_type = type_match_map[effective_source]
         idp = central.scalar(
             select(IdentityProvider)
-            .where(IdentityProvider.type == target_type)
+            .where(
+                IdentityProvider.type == target_type,
+                IdentityProvider.status == "Active",
+                IdentityProvider.protocol != "SCIM",
+                or_(IdentityProvider.application_id == resolved, IdentityProvider.application_id.is_(None)),
+            )
             .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc())
         )
         if not idp:
-            raise HTTPException(status_code=404, detail=f"Configure a '{target_type}' identity provider first.")
+            scim_only = central.scalar(
+                select(IdentityProvider).where(
+                    IdentityProvider.type == target_type,
+                    IdentityProvider.status == "Active",
+                    IdentityProvider.protocol == "SCIM",
+                )
+            )
+            if scim_only:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"'{scim_only.name}' uses SCIM 2.0 push provisioning — users and groups sync automatically from your identity provider to /api/v1/scim/v2.",
+                )
+            raise HTTPException(status_code=404, detail=f"Configure an active '{target_type}' directory sync provider first.")
         secret = decrypt(idp.encrypted_secret) if idp.encrypted_secret else None
         api_token = decrypt(idp.encrypted_api_token) if idp.encrypted_api_token else None
         cfg = dict(idp.config or {})
@@ -358,50 +426,50 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
         failed_groups = set(directory_data.get("failed_group_ids") or [])
         is_complete = bool(directory_data.get("complete", True)) and not sync_errors and not failed_groups and not opts.incremental
         now = datetime.now(timezone.utc)
-        conn_tenant_id = str((getattr(connector, "cfg", None) or {}).get("tenantId") or "").strip() or None if opts.source == "entra_id" else None
+        conn_tenant_id = str((getattr(connector, "cfg", None) or {}).get("tenantId") or "").strip() or None if effective_source == "entra_id" else None
         with tenant_db(resolved, central) as db:
-            group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=opts.source, failed_group_ids=failed_groups, tenant_id=conn_tenant_id)
+            group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=effective_source, failed_group_ids=failed_groups, tenant_id=conn_tenant_id)
             user_count = 0
             seen_subjects: set[str] = set()
             for source_user in directory_data.get("users") or []:
                 subject = source_user.get("id")
                 if not subject:
                     continue
-                if opts.source == "entra_id" and conn_tenant_id:
+                if effective_source == "entra_id" and conn_tenant_id:
                     u_issuer = f"https://login.microsoftonline.com/{conn_tenant_id}/v2.0"
                     scoped_sub = f"entra:{conn_tenant_id}:{subject}"
                 else:
                     u_issuer = None
                     scoped_sub = subject
                 seen_subjects.add(scoped_sub)
-                ad_guid = _directory_ad_guid(source_user, opts.source)
+                ad_guid = _directory_ad_guid(source_user, effective_source)
                 user = find_correlated_user(
                     db,
                     scoped_sub,
                     u_issuer,
                     ad_guid,
                     external_id=subject,
-                    provider_alias=opts.source,
+                    provider_alias=effective_source,
                     tenant_id=conn_tenant_id,
                 )
                 is_new = user is None
                 if is_new:
-                    user = User(subject=scoped_sub, name=source_user.get("name") or subject, description=source_user.get("email") or "", type="Human", external_source=opts.source)
+                    user = User(subject=scoped_sub, name=source_user.get("name") or subject, description=source_user.get("email") or "", type="Human", external_source=effective_source)
                     db.add(user)
                 user.email = source_user.get("email")
-                user.external_source = opts.source
+                user.external_source = effective_source
                 user.last_synced_at = now
                 user.deleted_in_source = False
                 if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
                     user.status = "Active" if source_user.get("enabled", True) else "Paused"
                 db.flush()
-                link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=opts.source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
+                link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=effective_source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
                 user_count += 1
-            disabled = _reconcile_deleted_users(db, opts.source, seen_subjects) if (opts.reconcileDeleted and is_complete and seen_subjects) else 0
+            disabled = _reconcile_deleted_users(db, effective_source, seen_subjects) if (opts.reconcileDeleted and is_complete and seen_subjects) else 0
             paused_groups = 0
             seen_group_ids = {g["id"] for g in directory_data.get("groups") or [] if g.get("id")}
             if opts.reconcileDeleted and is_complete and seen_group_ids:
-                for grp in db.scalars(select(Group).where(Group.external_source == opts.source, Group.deleted_in_source.is_(False))).all():
+                for grp in db.scalars(select(Group).where(Group.external_source == effective_source, Group.deleted_in_source.is_(False))).all():
                     if grp.external_id not in seen_group_ids:
                         grp.status = "Paused"
                         grp.deleted_in_source = True
@@ -413,8 +481,8 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 resolved,
                 group_count,
                 user_count,
-                f"directory:{opts.source}-sync",
-                provider_alias=opts.source,
+                f"directory:{effective_source}-sync",
+                provider_alias=effective_source,
                 sync_mode="incremental" if opts.incremental else ("partial" if not is_complete else "full"),
                 status=sync_status,
                 errors=sync_errors,
@@ -422,16 +490,21 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 deleted=paused_groups,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-        return {"status": sync_status, "source": opts.source, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
+        return {"status": sync_status, "source": effective_source, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
 
     if use_ldap:
-        if opts.source == "active_directory":
+        if effective_source == "active_directory":
             idp = central.scalar(select(IdentityProvider).where(IdentityProvider.type.in_(["Active Directory", "AD / LDAP / LDAPS"])).order_by(IdentityProvider.is_primary.desc()))
-        elif opts.source == "ldap":
+        elif effective_source == "ldap":
             idp = central.scalar(select(IdentityProvider).where(IdentityProvider.type.in_(["LDAP / LDAPS", "AD / LDAP / LDAPS"])).order_by(IdentityProvider.is_primary.desc()))
         else:
             idp = central.scalar(select(IdentityProvider).where(IdentityProvider.protocol == "LDAP").order_by(IdentityProvider.is_primary.desc()))
         cfg = dict(idp.config) if (idp and idp.config) else {}
+        if not idp and not cfg.get("url"):
+            raise HTTPException(
+                status_code=422,
+                detail="No active Active Directory / LDAP provider is configured. Add one in Identity & Authentication.",
+            )
         idp_type = getattr(idp, "type", None) if idp else None
         if idp_type == "LDAP / LDAPS":
             cfg.setdefault("directoryFlavor", "ldap")
@@ -580,6 +653,8 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
 @router.post("/apps/{app_id}/directory/sync-roles")
 def sync_keycloak_roles(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     """Fetch Keycloak realm roles and client roles directly into the Roles catalog without overwriting existing roles."""
+    if get_settings().is_on_premises:
+        raise HTTPException(status_code=403, detail="Keycloak is disabled in on-premises mode")
     resolved = resolve_app_id(app_id, central)
     client = KeycloakAdminClient()
     realm_roles = client.list_realm_roles()

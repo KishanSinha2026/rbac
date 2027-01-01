@@ -30,7 +30,7 @@ class ProvisioningRuleWrite(BaseModel):
     attributeKey: str | None = None
     attributeOperator: Literal["eq", "ne", "contains", "starts_with", "in"] = "eq"
     attributeValue: str | None = None
-    roleId: str = Field(min_length=1)
+    roleId: str | None = None
     scopeInstanceId: str | None = None
 
 
@@ -48,7 +48,7 @@ class RevokeAccessRequest(BaseModel):
 
 
 def _serialize_rule(rule: ProvisioningRule, db: Session) -> dict:
-    role = db.get(Role, rule.role_id)
+    role = db.get(Role, rule.role_id) if rule.role_id else None
     inst = db.get(ScopeInstance, rule.scope_instance_id) if rule.scope_instance_id else None
     return {
         "id": rule.id,
@@ -63,7 +63,7 @@ def _serialize_rule(rule: ProvisioningRule, db: Session) -> dict:
         "attributeOperator": rule.attribute_operator,
         "attributeValue": rule.attribute_value,
         "roleId": rule.role_id,
-        "roleName": role.name if role else rule.role_id,
+        "roleName": role.name if role else (rule.role_id or "Allowlist only (no role)"),
         "scopeInstanceId": rule.scope_instance_id,
         "scopeValue": (inst.display_name or inst.value) if inst else "Global",
         "updatedAt": rule.updated_at,
@@ -84,9 +84,11 @@ def list_provisioning_rules(central: Session = Depends(get_central_db), actor: P
 def create_provisioning_rule(body: ProvisioningRuleWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     app = ensure_primary_application(central, actor.subject)
     with tenant_db(app.id, central) as db:
-        role = db.get(Role, body.roleId)
-        if not role or role.status != "Active":
-            raise HTTPException(status_code=422, detail="Choose an active role for provisioning")
+        clean_role_id = (body.roleId or "").strip() or None
+        if clean_role_id:
+            role = db.get(Role, clean_role_id)
+            if not role or role.status != "Active":
+                raise HTTPException(status_code=422, detail="Choose an active role for provisioning")
         if body.scopeInstanceId and not db.get(ScopeInstance, body.scopeInstanceId):
             raise HTTPException(status_code=422, detail="Selected scope instance does not exist")
         if not body.isDefault and not (body.identityProviderAlias or body.directoryGroup or body.attributeKey):
@@ -103,7 +105,7 @@ def create_provisioning_rule(body: ProvisioningRuleWrite, central: Session = Dep
             attribute_key=(body.attributeKey or "").strip() or None,
             attribute_operator=body.attributeOperator,
             attribute_value=(body.attributeValue or "").strip() or None,
-            role_id=body.roleId,
+            role_id=clean_role_id,
             scope_instance_id=body.scopeInstanceId or None,
         )
         db.add(rule)
@@ -128,9 +130,11 @@ def update_provisioning_rule(rule_id: str, body: ProvisioningRuleWrite, central:
         rule = db.get(ProvisioningRule, rule_id)
         if not rule:
             raise HTTPException(status_code=404, detail="Provisioning rule not found")
-        role = db.get(Role, body.roleId)
-        if not role or role.status != "Active":
-            raise HTTPException(status_code=422, detail="Choose an active role for provisioning")
+        clean_role_id = (body.roleId or "").strip() or None
+        if clean_role_id:
+            role = db.get(Role, clean_role_id)
+            if not role or role.status != "Active":
+                raise HTTPException(status_code=422, detail="Choose an active role for provisioning")
         if body.scopeInstanceId and not db.get(ScopeInstance, body.scopeInstanceId):
             raise HTTPException(status_code=422, detail="Selected scope instance does not exist")
         rule.name = body.name
@@ -144,7 +148,7 @@ def update_provisioning_rule(rule_id: str, body: ProvisioningRuleWrite, central:
         rule.attribute_key = (body.attributeKey or "").strip() or None
         rule.attribute_operator = body.attributeOperator
         rule.attribute_value = (body.attributeValue or "").strip() or None
-        rule.role_id = body.roleId
+        rule.role_id = clean_role_id
         rule.scope_instance_id = body.scopeInstanceId or None
         db.add(AuditEvent(
             actor=actor.subject,

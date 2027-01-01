@@ -464,11 +464,14 @@ def _sync_resource_actions(db: Session, resource: t.Resource, tags: list[str]) -
 def _sync_role_grants(db: Session, role: t.Role, tags: list[str]) -> None:
     db.query(t.RolePermission).filter(t.RolePermission.role_id == role.id).delete()
     seen: set[str] = set()
+    is_custom = role.type not in {"System", "Built-in"}
     for raw_name in tags:
         name = normalize_permission_name(raw_name)
         permission = db.scalar(select(t.Permission).where(func.lower(t.Permission.name) == name, t.Permission.status == "Active"))
         if not permission:
             raise HTTPException(status_code=422, detail=f"Unknown permission: {raw_name}")
+        if is_custom and getattr(permission, "assignable", True) is False:
+            raise HTTPException(status_code=422, detail=f"Permission '{permission.name}' is not assignable to custom roles")
         if permission.id not in seen:
             seen.add(permission.id)
             db.add(t.RolePermission(role_id=role.id, permission_id=permission.id))
@@ -953,7 +956,18 @@ def delete_record(kind: str, id: str, app_id: str | None, central: Session, acto
         if kind == "roles" and role_has_immutable_references(db, item.id):
             db.add(t.AuditEvent(actor=actor.subject, action="role:delete-blocked-immutable", target=id, result="Denied", source="Admin API", category="Security"))
             db.commit()
-            raise HTTPException(status_code=409, detail="Cannot delete role referenced by immutable assignments or provisioning rules")
+            raise HTTPException(status_code=409, detail="Cannot delete role referenced by immutable assignments or external role mappings")
+        if kind == "roles":
+            in_use = (
+                db.scalar(select(t.UserRole.id).where(t.UserRole.role_id == item.id, t.UserRole.status == "Active", t.UserRole.revoked_at.is_(None)))
+                or db.scalar(select(t.RoleScopeAssignment.id).where(t.RoleScopeAssignment.role_id == item.id, t.RoleScopeAssignment.status == "Active", t.RoleScopeAssignment.revoked_at.is_(None)))
+                or db.scalar(select(t.GroupRoleMapping.id).where(t.GroupRoleMapping.role_id == item.id, t.GroupRoleMapping.status == "Active", t.GroupRoleMapping.revoked_at.is_(None)))
+                or db.scalar(select(t.GroupRoleScopeAssignment.id).where(t.GroupRoleScopeAssignment.role_id == item.id, t.GroupRoleScopeAssignment.status == "Active", t.GroupRoleScopeAssignment.revoked_at.is_(None)))
+            )
+            if in_use:
+                db.add(t.AuditEvent(actor=actor.subject, action="role:delete-blocked-in-use", target=id, result="Denied", source="Admin API", category="Security"))
+                db.commit()
+                raise HTTPException(status_code=409, detail="Cannot delete role while it has active assignments; reassign users and groups first")
         if kind == "scopes" and scope_has_immutable_references(db, item.id):
             db.add(t.AuditEvent(actor=actor.subject, action="scope:delete-blocked-immutable", target=id, result="Denied", source="Admin API", category="Security"))
             db.commit()

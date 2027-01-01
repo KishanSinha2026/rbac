@@ -107,9 +107,11 @@ def _serialize_idp(row: IdentityProvider) -> dict:
 
 
 def _env_seed_hints() -> dict:
+    from app.services.keycloak_config import public_keycloak_config
     s = get_settings()
+    kc = public_keycloak_config()
     return {
-        "keycloak": {"url": s.keycloak_issuer_url, "realm": s.keycloak_realm, "clientId": s.keycloak_ui_client_id, "configured": bool(s.keycloak_admin_client_secret)},
+        "keycloak": {"url": kc["issuerUrl"], "realm": kc["realm"], "clientId": kc["uiClientId"], "configured": kc["hasAdminClientSecret"], "source": kc["source"]},
         "ldap": {"url": s.ldap_url, "baseDn": s.ldap_base_dn, "bindDn": s.ldap_bind_dn, "useSsl": s.ldap_use_ssl, "configured": bool(s.ldap_url and s.ldap_base_dn)},
         "entra": {"tenantId": s.entra_tenant_id, "url": s.entra_issuer, "clientId": s.entra_client_id, "configured": bool(s.entra_client_id)},
         "okta": {"domain": s.okta_domain, "url": s.okta_issuer, "clientId": s.okta_client_id, "configured": bool(s.okta_domain and s.okta_client_id)},
@@ -117,6 +119,33 @@ def _env_seed_hints() -> dict:
         "oidc": {"url": s.oidc_issuer_url, "clientId": s.oidc_client_id, "configured": bool(s.oidc_issuer_url and s.oidc_client_id)},
         "saml": {"entityId": s.saml_entity_id, "metadataUrl": s.saml_idp_metadata_url, "ssoUrl": s.saml_sso_url, "configured": bool(s.saml_entity_id or s.saml_idp_metadata_url)},
     }
+
+
+class KeycloakConfigWrite(BaseModel):
+    enabled: bool = True
+    url: str = Field(min_length=1, max_length=500)
+    issuerUrl: str | None = Field(default=None, max_length=500)
+    realm: str = Field(min_length=1, max_length=120)
+    audience: str = Field(default="nexyom-access-api", max_length=180)
+    uiClientId: str = Field(default="nexyom-access-ui", max_length=180)
+    adminClientId: str = Field(default="nexyom-access-admin", max_length=180)
+    adminClientSecret: str | None = None
+
+
+@router.get("/keycloak")
+def get_keycloak_settings(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    """Return DB-backed Keycloak configuration (secret redacted)."""
+    from app.services.keycloak_config import public_keycloak_config
+    return public_keycloak_config(central)
+
+
+@router.put("/keycloak")
+def update_keycloak_settings(body: KeycloakConfigWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    """Save Keycloak configuration in central PostgreSQL with AES-256-GCM encrypted admin client secret."""
+    if get_settings().is_on_premises:
+        raise HTTPException(status_code=403, detail="Keycloak is only supported in local mode (RBAC=local) and is disabled in on-premises mode")
+    from app.services.keycloak_config import save_keycloak_config
+    return save_keycloak_config(central, body.model_dump(), actor.subject)
 
 
 @router.get("/mode")
@@ -390,6 +419,16 @@ def update_provider(provider_id: str, body: IdentityProviderWrite, central: Sess
     row.status = body.status
     row.is_primary = body.isPrimary
     row.description = body.description
+    if "applicationId" in body.model_fields_set:
+        row.application_id = body.applicationId or None
+    if "defaultForConsole" in body.model_fields_set:
+        row.default_for_console = body.defaultForConsole and body.protocol in {"OIDC", "SAML", "KERBEROS"} and body.type != "CSV"
+    if "supportsAuth" in body.model_fields_set and body.supportsAuth is not None:
+        row.supports_auth = body.supportsAuth and body.protocol not in {"CSV", "SCIM"}
+    if "supportsDirectorySync" in body.model_fields_set and body.supportsDirectorySync is not None:
+        row.supports_directory_sync = body.supportsDirectorySync
+    if "supportsProvisioning" in body.model_fields_set and body.supportsProvisioning is not None:
+        row.supports_provisioning = body.supportsProvisioning
     if "admin_client_secret" in secrets:
         merged_cfg["_encryptedAdminClientSecret"] = encrypt(secrets["admin_client_secret"])
     if "refresh_token" in secrets:

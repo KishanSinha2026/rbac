@@ -200,8 +200,8 @@ def provision_user_on_login(
         db.commit()
         raise HTTPException(status_code=403, detail="No valid user provisioning rule matches this identity; access denied")
 
-    role = db.get(Role, rule.role_id)
-    if not role or role.status != "Active":
+    role = db.get(Role, rule.role_id) if rule.role_id else None
+    if rule.role_id and (not role or role.status != "Active"):
         db.add(AuditEvent(
             actor=actor,
             action="provisioning:denied-invalid-role",
@@ -253,7 +253,7 @@ def provision_user_on_login(
 
         link_verified_identity(db, user, issuer=issuer, subject=subject, provider_alias=provider_alias, external_id=external_id, ad_guid=ad_object_guid, tenant_id=tenant_id, actor_subject=actor)
 
-        if scope_instance:
+        if role and scope_instance:
             existing_rsa = db.scalar(
                 select(RoleScopeAssignment).where(
                     RoleScopeAssignment.user_id == user.id,
@@ -270,7 +270,7 @@ def provision_user_on_login(
                     managed_by="System",
                     provisioning_rule_id=rule.id,
                 ))
-        else:
+        elif role:
             existing_ur = db.scalar(
                 select(UserRole).where(UserRole.user_id == user.id, UserRole.role_id == role.id)
             )
@@ -287,19 +287,20 @@ def provision_user_on_login(
         db.add(AuditEvent(
             actor=actor,
             action="provisioning:assigned",
-            target=f"{user.subject}:{role.name}",
+            target=f"{user.subject}:{role.name if role else 'allowlist'}",
             result="Allowed",
             source="Provisioning Engine",
             category="Provisioning",
             metadata_json={
                 "ruleId": rule.id,
                 "ruleName": rule.name,
-                "roleId": role.id,
-                "roleName": role.name,
+                "roleId": role.id if role else None,
+                "roleName": role.name if role else None,
                 "scopeInstanceId": scope_instance.id if scope_instance else None,
                 "scopeValue": scope_instance.value if scope_instance else "Global",
                 "immutable": True,
                 "managedBy": "System",
+                "allowlistOnly": role is None,
             },
         ))
         db.commit()
@@ -324,12 +325,13 @@ def provision_user_on_login(
         "alreadyProvisioned": False,
         "userId": user.id,
         "subject": user.subject,
-        "roleId": role.id,
-        "roleName": role.name,
+        "roleId": role.id if role else None,
+        "roleName": role.name if role else None,
         "scopeInstanceId": scope_instance.id if scope_instance else None,
         "scopeValue": scope_instance.value if scope_instance else "Global",
         "ruleId": rule.id,
         "ruleName": rule.name,
         "immutable": True,
         "managedBy": "System",
+        "allowlistOnly": role is None,
     }

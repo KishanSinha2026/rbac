@@ -120,7 +120,8 @@ def test_oidc_provider(provider_type: str, config: dict) -> dict:
     allow_local = provider_type == "Keycloak" and get_settings().environment != "production"
     raw_url = str(config.get("issuerUrl") or config.get("url") or "").strip()
     if provider_type == "Keycloak" and raw_url and "/realms/" not in raw_url:
-        realm = str(config.get("realm") or get_settings().keycloak_realm or "").strip()
+        from app.services.keycloak_config import resolve_keycloak_config
+        realm = str(config.get("realm") or resolve_keycloak_config().realm or "").strip()
         if realm:
             raw_url = f"{raw_url.rstrip('/')}/realms/{realm}"
     has_manual = all(str(config.get(k) or "").strip() for k in ("authorizationEndpoint", "tokenEndpoint", "jwksUri"))
@@ -332,7 +333,7 @@ class IdentityBroker:
         return representation, entity_id or metadata_url, callback
 
     def _request(self, method: str, path: str, payload: dict | None = None, allow_missing: bool = False) -> dict | list | None:
-        url = f"{self.settings.keycloak_url.rstrip('/')}/admin/realms/{self.settings.keycloak_realm}/identity-provider/instances{path}"
+        url = f"{self.admin.base_url}/admin/realms/{self.admin.realm}/identity-provider/instances{path}"
         token = self.admin._token()
         try:
             response = httpx.request(method, url, headers={"Authorization": f"Bearer {token}"}, json=payload, timeout=10, follow_redirects=False)

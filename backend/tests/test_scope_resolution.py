@@ -20,7 +20,6 @@ Covers all 18 mandatory scenarios across two independent local applications:
 17. Resolver SSRF and unsafe redirect attempts are rejected.
 18. Existing policy simulation remains functional and isolated from production enforcement.
 """
-from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
@@ -379,3 +378,618 @@ def test_resolver_ssrf_and_unsafe_redirects_rejected(monkeypatch):
         scope_resolution._call_trusted_resolver("https://resolver.example.com/resolve", allow_private=False, secret="s", payload={"appId": "a1"})
     assert exc.value.status_code == 403
     assert "redirect" in str(exc.value.detail).lower()
+
+
+# --- Consolidated from test_gateway_attestation.py ---
+
+"""Regression tests for Fix 10: gateway attestation freshness, replay protection, and production secret enforcement."""
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from app.services import scope_resolution
+
+
+def test_verify_gateway_secret_fail_closed_in_production(monkeypatch):
+    monkeypatch.setattr(
+        scope_resolution,
+        "get_settings",
+        lambda: SimpleNamespace(environment="production", gateway_shared_secret=""),
+    )
+    with pytest.raises(HTTPException) as exc:
+        scope_resolution.verify_gateway_secret("anything")
+    assert exc.value.status_code == 503
+
+    monkeypatch.setattr(
+        scope_resolution,
+        "get_settings",
+        lambda: SimpleNamespace(environment="production", gateway_shared_secret="gw-secret-123"),
+    )
+    with pytest.raises(HTTPException) as exc:
+        scope_resolution.verify_gateway_secret("wrong")
+    assert exc.value.status_code == 403
+    scope_resolution.verify_gateway_secret("gw-secret-123")
+
+
+def test_gateway_attestation_freshness_binding_and_replay(monkeypatch):
+    monkeypatch.setattr(
+        scope_resolution,
+        "get_settings",
+        lambda: SimpleNamespace(environment="production", gateway_shared_secret="att-secret-xyz"),
+    )
+    now_ts = int(time.time())
+    sig, ts = scope_resolution.sign_gateway_attestation(
+        method="GET",
+        path="/api/v1/projects/1",
+        subject="user-1",
+        app_id="app-a",
+        resolved_scope="org-a",
+        decision="ALLOW",
+        timestamp=now_ts,
+    )
+    seen: set[str] = set()
+    # Valid attestation accepted once
+    assert scope_resolution.verify_gateway_attestation(
+        signature=sig,
+        timestamp=ts,
+        method="GET",
+        path="/api/v1/projects/1",
+        subject="user-1",
+        app_id="app-a",
+        resolved_scope="org-a",
+        decision="ALLOW",
+        seen_nonces=seen,
+    )
+    # Replay rejected
+    assert not scope_resolution.verify_gateway_attestation(
+        signature=sig,
+        timestamp=ts,
+        method="GET",
+        path="/api/v1/projects/1",
+        subject="user-1",
+        app_id="app-a",
+        resolved_scope="org-a",
+        decision="ALLOW",
+        seen_nonces=seen,
+    )
+    # Multi-worker Redis replay protection (SET NX EX)
+    class FakeRedis:
+        def __init__(self):
+            self.keys = set()
+        def set(self, key, val, nx=False, ex=None):
+            if nx and key in self.keys:
+                return None
+            self.keys.add(key)
+            return True
+
+    r = FakeRedis()
+    assert scope_resolution.verify_gateway_attestation(
+        signature=sig, timestamp=ts, method="GET", path="/api/v1/projects/1",
+        subject="user-1", app_id="app-a", resolved_scope="org-a", decision="ALLOW",
+        redis_client=r,
+    )
+    assert not scope_resolution.verify_gateway_attestation(
+        signature=sig, timestamp=ts, method="GET", path="/api/v1/projects/1",
+        subject="user-1", app_id="app-a", resolved_scope="org-a", decision="ALLOW",
+        redis_client=r,
+    )
+    # Wrong path / method / app / scope rejected
+    assert not scope_resolution.verify_gateway_attestation(
+        signature=sig, timestamp=ts, method="POST", path="/api/v1/projects/1",
+        subject="user-1", app_id="app-a", resolved_scope="org-a", decision="ALLOW",
+    )
+    assert not scope_resolution.verify_gateway_attestation(
+        signature=sig, timestamp=ts, method="GET", path="/api/v1/projects/2",
+        subject="user-1", app_id="app-a", resolved_scope="org-a", decision="ALLOW",
+    )
+    assert not scope_resolution.verify_gateway_attestation(
+        signature=sig, timestamp=ts, method="GET", path="/api/v1/projects/1",
+        subject="user-1", app_id="app-b", resolved_scope="org-a", decision="ALLOW",
+    )
+    # Expired timestamp rejected
+    old_sig, old_ts = scope_resolution.sign_gateway_attestation(
+        method="GET", path="/api/v1/projects/1", subject="user-1",
+        app_id="app-a", resolved_scope="org-a", decision="ALLOW",
+        timestamp=now_ts - 120,
+    )
+    assert not scope_resolution.verify_gateway_attestation(
+        signature=old_sig, timestamp=old_ts, method="GET", path="/api/v1/projects/1",
+        subject="user-1", app_id="app-a", resolved_scope="org-a", decision="ALLOW",
+    )
+
+
+def test_resolver_dns_rebinding_pins_ip_and_blocks_private(monkeypatch):
+    monkeypatch.setattr(
+        scope_resolution,
+        "get_settings",
+        lambda: SimpleNamespace(environment="production", gateway_shared_secret="s"),
+    )
+    # Public IP gets pinned into the URL so httpx cannot re-resolve DNS.
+    monkeypatch.setattr(
+        scope_resolution.socket,
+        "getaddrinfo",
+        lambda host, port, type=None: [(2, 1, 6, "", ("93.184.216.34", port))],
+    )
+    pinned_url, host_hdr = scope_resolution._validate_and_pin_resolver_url("http://resolver.example.com:8080/resolve", allow_private=False)
+    assert pinned_url == "http://93.184.216.34:8080/resolve"
+    assert host_hdr == "resolver.example.com:8080"
+
+    # DNS resolving to metadata IP MUST be rejected.
+    monkeypatch.setattr(
+        scope_resolution.socket,
+        "getaddrinfo",
+        lambda host, port, type=None: [(2, 1, 6, "", ("169.254.169.254", port))],
+    )
+    with pytest.raises(ValueError):
+        scope_resolution._validate_and_pin_resolver_url("http://evil-rebind.example.com/resolve", allow_private=False)
+
+# --- Merged from test_review_fixes.py ---
+
+"""Regression tests for the pre-onboarding RBAC review fixes (commit 75cc527)."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import access, directory, identity, operations, provisioning, rbac, scim
+from app.api.schemas import DecisionRequest, RecordPatch, RecordWrite
+from app.core.config import get_settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import (
+    Principal,
+    assert_actor_authority,
+    assert_actor_can_manage_user,
+    decode_token,
+    get_actor_authority_for_scope,
+)
+from app.models.central import Application, PlatformAuditLog
+from app.models.tenant import (
+    Action,
+    AuditEvent,
+    Group,
+    GroupRoleMapping,
+    Permission,
+    Policy,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserGroup,
+    UserRole,
+)
+from app.services import catalog, decisions
+from app.services.apisix import infer_resource_from_path
+from app.services.delegated_tokens import mint_delegated_token
+from app.services.identity_brokering import IdentityBroker
+
+
+@pytest.fixture()
+def _rf_tenant_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.fixture()
+def _rf_central_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def _rf_seed_two_orgs(db):
+    res = Resource(name="projects", description="Projects", status="Active", type="API")
+    act_r = Action(name="read", description="Read", status="Active", type="Action")
+    act_w = Action(name="write", description="Write", status="Active", type="Action")
+    st_org = ScopeType(name="Organization", resolver_key="org_id", hierarchy_order=1, inherit_permissions=True, type="Custom")
+    db.add_all([res, act_r, act_w, st_org])
+    db.flush()
+
+    ra_r = ResourceAction(resource_id=res.id, action_id=act_r.id)
+    ra_w = ResourceAction(resource_id=res.id, action_id=act_w.id)
+    scope_org = Scope(name="Organization", scope_type_id=st_org.id, inherit_permissions=True, type="Custom")
+    db.add_all([ra_r, ra_w, scope_org])
+    db.flush()
+
+    perm_r = Permission(name="projects:read", resource_action_id=ra_r.id, status="Active", type="Action")
+    perm_w = Permission(name="projects:write", resource_action_id=ra_w.id, status="Active", type="Action")
+    inst_a = ScopeInstance(scope_id=scope_org.id, value="org-a", display_name="Org A", inherit_from_parent=True)
+    inst_b = ScopeInstance(scope_id=scope_org.id, value="org-b", display_name="Org B", inherit_from_parent=True)
+
+    admin_role = Role(name="org-admin", status="Active", type="Custom", scope_access_mode="scoped")
+    member_role = Role(name="org-member", status="Active", type="Custom", scope_access_mode="scoped")
+    global_member_role = Role(name="global-member", status="Active", type="Custom", scope_access_mode="global")
+    pol_admin = Policy(
+        name="org_admin_caps",
+        effect="Allow",
+        type="Delegated",
+        status="Active",
+        priority=50,
+        unconditional=True,
+        oauth_scopes=["roles:assign", "policies:manage", "users:revoke", "users:add", "groups:manage", "roles:create"],
+    )
+    db.add_all([perm_r, perm_w, inst_a, inst_b, admin_role, member_role, global_member_role, pol_admin])
+    db.flush()
+
+    db.add_all([
+        RoleScope(role_id=admin_role.id, scope_id=scope_org.id),
+        RoleScope(role_id=member_role.id, scope_id=scope_org.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_w.id),
+        RolePermission(role_id=member_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=global_member_role.id, permission_id=perm_r.id),
+        RolePolicy(role_id=admin_role.id, policy_id=pol_admin.id),
+    ])
+    actor_user = User(subject="actor-ab", name="Admin A Member B", email="ab@test", status="Active", type="Human")
+    target_b = User(subject="target-b", name="Target B", email="tb@test", status="Active", type="Human")
+    target_a = User(subject="target-a", name="Target A", email="ta@test", status="Active", type="Human")
+    db.add_all([actor_user, target_b, target_a])
+    db.flush()
+
+    # Admin in org A, plain member in org B.
+    db.add_all([
+        RoleScopeAssignment(user_id=actor_user.id, role_id=admin_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=actor_user.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+        RoleScopeAssignment(user_id=target_a.id, role_id=member_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=target_b.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+    ])
+    db.commit()
+    return {
+        "actor": Principal(subject="actor-ab", email="ab@test", client_id=None, platform_admin=False, claims={}),
+        "actor_user": actor_user,
+        "target_a": target_a,
+        "target_b": target_b,
+        "inst_a": inst_a,
+        "inst_b": inst_b,
+        "scope_org": scope_org,
+        "admin_role": admin_role,
+        "member_role": member_role,
+        "global_member_role": global_member_role,
+        "res": res,
+        "act_r": act_r,
+    }
+
+
+def test_infer_resource_from_path_specific_segment():
+    assert infer_resource_from_path("/api/orgs/{org_id}/members/{member_id}") == "members"
+    assert infer_resource_from_path("/api/orgs/{org_id}/connectors/{id}") == "connectors"
+    assert infer_resource_from_path("/api/orgs/{org_id}/api-keys/{id}") == "api_keys"
+    assert infer_resource_from_path("/v1/orders/{id}") == "orders"
+
+
+def test_gateway_blocks_untrusted_scope_header_without_path_or_claim(_rf_tenant_db, monkeypatch):
+    ctx = _rf_seed_two_orgs(_rf_tenant_db)
+    from starlette.requests import Request
+
+    @contextmanager
+    def fake_tenant_db(app_id, central):
+        yield _rf_tenant_db
+
+    monkeypatch.setattr(access, "ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1", enforcement_mode="Enforced"))
+    monkeypatch.setattr(access, "tenant_db", fake_tenant_db)
+
+    req = Request({
+        "type": "http",
+        "method": "GET",
+        "path": "/gateway/apisix/authorize",
+        "headers": [
+            (b"x-forwarded-method", b"GET"),
+            (b"x-forwarded-uri", b"/api/projects"),
+            (b"x-rbac-scope", b"org-a"),
+        ],
+        "client": ("127.0.0.1", 12345),
+    })
+    with pytest.raises(HTTPException) as exc:
+        access.apisix_forward_auth(req, central=None, actor=ctx["actor"])
+    assert exc.value.status_code == 403
+
+
+def test_gateway_rejects_scope_header_even_when_matching_caller_token_claim(_rf_tenant_db, monkeypatch):
+    from starlette.requests import Request
+
+    ctx = _rf_seed_two_orgs(_rf_tenant_db)
+    # Caller HAS org-a in their own token claim, yet URL /api/projects has no scope -> still MUST be rejected!
+    actor_with_claim = Principal(
+        subject="actor-ab",
+        email="ab@test",
+        client_id=None,
+        platform_admin=False,
+        claims={"org_id": "org-a"},
+        tenant_id="org-a",
+    )
+
+    @contextmanager
+    def fake_tenant_db(app_id, central):
+        yield _rf_tenant_db
+
+    monkeypatch.setattr(access, "ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1", enforcement_mode="Enforced"))
+    monkeypatch.setattr(access, "tenant_db", fake_tenant_db)
+
+    req = Request({
+        "type": "http",
+        "method": "GET",
+        "path": "/gateway/apisix/authorize",
+        "headers": [
+            (b"x-forwarded-method", b"GET"),
+            (b"x-forwarded-uri", b"/api/projects"),
+            (b"x-rbac-scope", b"org-a"),
+        ],
+        "client": ("127.0.0.1", 12345),
+    })
+    with pytest.raises(HTTPException) as exc:
+        access.apisix_forward_auth(req, central=None, actor=actor_with_claim)
+    assert exc.value.status_code == 403
+
+# --- Merged from test_enterprise_remediation.py ---
+
+"""Comprehensive security and enterprise readiness regression tests.
+
+Covers all master-prompt remediation items:
+- Same-assignment capability + permission + scope evaluation (prevents cross-role combination)
+- Super Admin role-name spoofing blocked on external IdPs and in production
+- Service account isolation & non-admin enforcement
+- Policy engine OAuth scope fail-closed (never trusts client context) and unknown scope rejection
+- Missing-attribute `ne` / `not_in` cannot widen access
+- Pure O(1) versioned cache invalidation + concurrent version race guard
+- Dynamic auth provider discovery (excludes CSV/Graph-only, never leaks secrets)
+- One-time initial platform admin bootstrap
+- Invitation lifecycle (token hashed, single-use, revoked user cannot regain access)
+- Multi-application isolation (provAI & nexyomAI with identical role names)
+- Lifecycle outbox durability & idempotency
+- Audit retention archival (>= 365 days, preserves append-only protection)
+- Complete audit CSV export & access-review export (> 100 records, zero truncation)
+- SCIM credential app binding & ID token rejection
+- APISIX config strips untrusted X-RBAC-Scope header
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import auth as auth_api, operations, scim
+from app.api.schemas import DecisionRequest
+from app.core.config import Settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import Principal, assert_actor_authority, decode_token, require_tenant_access
+from app.models.central import Application, IdentityProvider, PlatformRoleAssignment, UserInvitation
+from app.models.tenant import (
+    Action,
+    AuditArchive,
+    AuditEvent,
+    LifecycleOutbox,
+    Permission,
+    Policy,
+    PolicyCondition,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserRole,
+)
+from app.services import decisions, outbox
+from app.services.cache import PermissionCache
+from app.services.delegated_tokens import mint_delegated_token
+
+
+@pytest.fixture()
+def _er_tenant_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+@pytest.fixture()
+def _er_central_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_apisix_yaml_strips_untrusted_scope_headers():
+    yaml_path = Path(__file__).resolve().parents[2] / "apisix" / "apisix.yaml"
+    content = yaml_path.read_text(encoding="utf-8")
+    assert "proxy-rewrite:" in content
+    assert '- "X-RBAC-Scope"' in content
+    # Ensure X-RBAC-Scope is NOT inside forward-auth request_headers
+    forward_auth_section = content.split("forward-auth:", 1)[1].split("upstream_headers:", 1)[0]
+    assert "X-RBAC-Scope" not in forward_auth_section
+
+# --- Merged from test_remaining_gaps.py ---
+
+"""Regression tests for remaining RBAC hardening gaps:
+- Valid-but-unauthorized scope spoofing
+- Cross-scope delegation & group membership escalation
+- Dynamic middleware Disabled / Shadow / Enforced / 503 outage behavior
+- Synthetic 10,000-user & 100-group directory sync (zero truncation, zero duplicates)
+- Server-side GET /assignments search, filtering, and pagination
+- Effective access explanation & user offboarding reviewSummary
+"""
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import sessionmaker
+
+from app.api import access, directory, rbac
+from app.api.schemas import DecisionRequest
+from app.core.db import TenantBase
+from app.core.security import Principal
+from app.models.tenant import (
+    Action,
+    Group,
+    GroupRoleMapping,
+    GroupRoleScopeAssignment,
+    Permission,
+    Policy,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    User,
+    UserGroup,
+    UserRole,
+)
+from app.services import decisions
+
+
+@pytest.fixture
+def _rg_tenant_session():
+    engine = create_engine("sqlite:///:memory:")
+    TenantBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    with SessionLocal() as session:
+        yield session
+    engine.dispose()
+
+
+def _rg_seed_orgs(db):
+    res = Resource(name="projects", status="Active", type="Domain")
+    act_read = Action(name="read", status="Active", type="Standard")
+    act_del = Action(name="delete", status="Active", type="Standard")
+    scope_org = Scope(name="Organization", status="Active", type="Custom", inherit_permissions=True)
+    scope_prj = Scope(name="Project", status="Active", type="Custom", inherit_permissions=True)
+    db.add_all([res, act_read, act_del, scope_org, scope_prj])
+    db.flush()
+    link_read = ResourceAction(resource_id=res.id, action_id=act_read.id)
+    link_del = ResourceAction(resource_id=res.id, action_id=act_del.id)
+    db.add_all([link_read, link_del])
+    db.flush()
+    perm_read = Permission(name="projects:read", resource_action_id=link_read.id, status="Active", type="Action")
+    perm_del = Permission(name="projects:delete", resource_action_id=link_del.id, status="Active", type="Action")
+    db.add_all([perm_read, perm_del])
+    db.flush()
+
+    role_reader = Role(name="org-reader", status="Active", type="Custom", scope_access_mode="scoped")
+    role_admin = Role(name="org-power", status="Active", type="Custom", scope_access_mode="scoped")
+    db.add_all([role_reader, role_admin])
+    db.flush()
+    db.add(RolePermission(role_id=role_reader.id, permission_id=perm_read.id))
+    db.add(RolePermission(role_id=role_admin.id, permission_id=perm_read.id))
+    db.add(RolePermission(role_id=role_admin.id, permission_id=perm_del.id))
+    db.add_all([
+        RoleScope(role_id=role_reader.id, scope_id=scope_org.id),
+        RoleScope(role_id=role_reader.id, scope_id=scope_prj.id),
+        RoleScope(role_id=role_admin.id, scope_id=scope_org.id),
+        RoleScope(role_id=role_admin.id, scope_id=scope_prj.id),
+    ])
+
+    inst_a = ScopeInstance(scope_id=scope_org.id, value="org-a", display_name="Org A", inherit_from_parent=True)
+    inst_b = ScopeInstance(scope_id=scope_org.id, value="org-b", display_name="Org B", inherit_from_parent=True)
+    db.add_all([inst_a, inst_b])
+    db.flush()
+    inst_a1 = ScopeInstance(scope_id=scope_prj.id, value="prj-a1", display_name="Prj A1", parent_id=inst_a.id, inherit_from_parent=True)
+    db.add(inst_a1)
+    db.flush()
+    return role_reader, role_admin, inst_a, inst_a1, inst_b
+
+
+def test_dynamic_middleware_modes_and_outage():
+    mw_path = Path(__file__).resolve().parents[2] / "integration-kit" / "nexyomai-backend" / "nexyom_rbac_middleware.py"
+    spec = importlib.util.spec_from_file_location("nexyom_rbac_middleware_test", mw_path)
+    mw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mw)
+    mw.RBAC_APP_ID = "app-test"
+
+    test_app = FastAPI()
+    test_app.add_middleware(mw.NexyomControlPlaneRBACMiddleware)
+
+    @test_app.get("/api/projects")
+    def list_projects():
+        return {"ok": True}
+
+    client = TestClient(test_app)
+    claims = {"sub": "user-1", "application_id": "app-test"}
+
+    def _mock_resp(status_code: int, payload: dict):
+        r = MagicMock()
+        r.status_code = status_code
+        r.json.return_value = payload
+        return r
+
+    with patch.object(mw, "_verify_bearer_token", return_value=claims):
+        # 1. Disabled mode allows
+        with patch.object(mw.httpx, "post", return_value=_mock_resp(200, {"decision": "DENY", "enforcementMode": "Disabled"})):
+            res = client.get("/api/projects", headers={"Authorization": "Bearer tok"})
+            assert res.status_code == 200
+            assert "X-RBAC-Shadow-Decision" not in res.headers
+
+        # 2. Shadow mode allows DENY with audit header
+        with patch.object(mw.httpx, "post", return_value=_mock_resp(200, {"decision": "DENY", "enforcementMode": "Shadow", "reason": "Unmapped"})):
+            res = client.get("/api/projects", headers={"Authorization": "Bearer tok"})
+            assert res.status_code == 200
+            assert res.headers.get("X-RBAC-Shadow-Decision") == "DENY"
+
+        # 3. Enforced mode returns 403 on DENY/unmapped
+        with patch.object(mw.httpx, "post", return_value=_mock_resp(200, {"decision": "DENY", "enforcementMode": "Enforced", "reason": "Default deny"})):
+            res = client.get("/api/projects", headers={"Authorization": "Bearer tok"})
+            assert res.status_code == 403
+
+        # 4. Outage returns 503 fail-closed (never silently allows)
+        with patch.object(mw.httpx, "post", side_effect=httpx.ConnectError("RBAC down")):
+            res = client.get("/api/projects", headers={"Authorization": "Bearer tok"})
+            assert res.status_code == 503

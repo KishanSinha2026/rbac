@@ -1,6 +1,6 @@
 from datetime import datetime
 from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, event
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, synonym
 from app.core.db import TenantBase
 from app.models.common import DisplayMixin, IdMixin, TimestampMixin, utcnow
 
@@ -54,7 +54,7 @@ class UserGroup(IdMixin, TimestampMixin, TenantBase):
 
 
 class Role(DisplayMixin, TenantBase):
-    __tablename__ = "roles"
+    __tablename__ = "application_access_roles"
     __table_args__ = (UniqueConstraint("name", name="uq_role_name"),)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     external_source: Mapped[str | None] = mapped_column(String(40))
@@ -84,19 +84,22 @@ class Permission(DisplayMixin, TenantBase):
     __tablename__ = "permissions"
     __table_args__ = (UniqueConstraint("name", name="uq_permission_name"),)
     resource_action_id: Mapped[str | None] = mapped_column(ForeignKey("resource_actions.id", ondelete="CASCADE"), unique=True)
+    assignable: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
 
 
 class UserRole(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "user_roles"
     __table_args__ = (UniqueConstraint("user_id", "role_id", name="uq_user_role"),)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True)
+    role_id: Mapped[str] = mapped_column(ForeignKey("application_access_roles.id", ondelete="CASCADE"), nullable=False, index=True)
     assigned_by: Mapped[str] = mapped_column(String(180), nullable=False)
     is_immutable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     managed_by: Mapped[str] = mapped_column(String(24), default="Manual", nullable=False)
     provisioning_rule_id: Mapped[str | None] = mapped_column(String(36))
     status: Mapped[str] = mapped_column(String(24), default="Active", nullable=False)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at = synonym("valid_until")
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_by: Mapped[str | None] = mapped_column(String(180))
 
@@ -104,7 +107,7 @@ class UserRole(IdMixin, TimestampMixin, TenantBase):
 class RolePermission(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "role_permissions"
     __table_args__ = (UniqueConstraint("role_id", "permission_id", name="uq_role_permission"),)
-    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True)
+    role_id: Mapped[str] = mapped_column(ForeignKey("application_access_roles.id", ondelete="CASCADE"), nullable=False, index=True)
     permission_id: Mapped[str] = mapped_column(ForeignKey("permissions.id", ondelete="CASCADE"), nullable=False)
 
 
@@ -136,23 +139,25 @@ class ScopeInstance(IdMixin, TimestampMixin, TenantBase):
 
 
 class RoleScopeAssignment(IdMixin, TimestampMixin, TenantBase):
-    __tablename__ = "role_scope_assignments"
+    __tablename__ = "user_role_assignments"
     __table_args__ = (UniqueConstraint("user_id", "role_id", "scope_instance_id", name="uq_role_scope_assignment"),)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False)
+    role_id: Mapped[str] = mapped_column(ForeignKey("application_access_roles.id", ondelete="CASCADE"), nullable=False)
     scope_instance_id: Mapped[str] = mapped_column(ForeignKey("scope_instances.id", ondelete="CASCADE"), nullable=False, index=True)
     is_immutable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     managed_by: Mapped[str] = mapped_column(String(24), default="Manual", nullable=False)
     provisioning_rule_id: Mapped[str | None] = mapped_column(String(36))
     assigned_by: Mapped[str] = mapped_column(String(180), default="system", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="Active", nullable=False)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at = synonym("valid_until")
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_by: Mapped[str | None] = mapped_column(String(180))
 
 
 class ProvisioningRule(DisplayMixin, TenantBase):
-    __tablename__ = "provisioning_rules"
+    __tablename__ = "external_role_mappings"
     priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False, index=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     identity_provider_alias: Mapped[str | None] = mapped_column(String(120), index=True)
@@ -160,7 +165,7 @@ class ProvisioningRule(DisplayMixin, TenantBase):
     attribute_key: Mapped[str | None] = mapped_column(String(180))
     attribute_operator: Mapped[str] = mapped_column(String(20), default="eq", nullable=False)
     attribute_value: Mapped[str | None] = mapped_column(String(500))
-    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="RESTRICT"), nullable=False, index=True)
+    role_id: Mapped[str | None] = mapped_column(ForeignKey("application_access_roles.id", ondelete="RESTRICT"), nullable=True, index=True)
     scope_instance_id: Mapped[str | None] = mapped_column(ForeignKey("scope_instances.id", ondelete="RESTRICT"), index=True)
 
 
@@ -168,11 +173,13 @@ class GroupRoleScopeAssignment(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "group_role_scope_assignments"
     __table_args__ = (UniqueConstraint("group_id", "role_id", "scope_instance_id", name="uq_group_role_scope_assignment"),)
     group_id: Mapped[str] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), nullable=False, index=True)
-    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False)
+    role_id: Mapped[str] = mapped_column(ForeignKey("application_access_roles.id", ondelete="CASCADE"), nullable=False)
     scope_instance_id: Mapped[str] = mapped_column(ForeignKey("scope_instances.id", ondelete="CASCADE"), nullable=False, index=True)
     assigned_by: Mapped[str] = mapped_column(String(180), default="system", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="Active", nullable=False)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at = synonym("valid_until")
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_by: Mapped[str | None] = mapped_column(String(180))
 
@@ -189,7 +196,7 @@ class RoleScope(IdMixin, TimestampMixin, TenantBase):
 
     __tablename__ = "role_scopes"
     __table_args__ = (UniqueConstraint("role_id", "scope_id", name="uq_role_scope"),)
-    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True)
+    role_id: Mapped[str] = mapped_column(ForeignKey("application_access_roles.id", ondelete="CASCADE"), nullable=False, index=True)
     scope_id: Mapped[str] = mapped_column(ForeignKey("scopes.id", ondelete="CASCADE"), nullable=False, index=True)
 
 
@@ -197,10 +204,12 @@ class GroupRoleMapping(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "group_role_mappings"
     __table_args__ = (UniqueConstraint("group_id", "role_id", name="uq_group_role_mapping"),)
     group_id: Mapped[str] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"), nullable=False, index=True)
-    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False)
+    role_id: Mapped[str] = mapped_column(ForeignKey("application_access_roles.id", ondelete="CASCADE"), nullable=False)
     assigned_by: Mapped[str] = mapped_column(String(180), default="system", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="Active", nullable=False)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at = synonym("valid_until")
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_by: Mapped[str | None] = mapped_column(String(180))
 
@@ -213,7 +222,7 @@ class Policy(DisplayMixin, TenantBase):
     allow_without_role: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     resource_id: Mapped[str | None] = mapped_column(ForeignKey("resources.id", ondelete="CASCADE"))
     action_id: Mapped[str | None] = mapped_column(ForeignKey("actions.id", ondelete="CASCADE"))
-    role_id: Mapped[str | None] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"))
+    role_id: Mapped[str | None] = mapped_column(ForeignKey("application_access_roles.id", ondelete="CASCADE"))
     group_id: Mapped[str | None] = mapped_column(ForeignKey("groups.id", ondelete="CASCADE"))
     scope_id: Mapped[str | None] = mapped_column(ForeignKey("scopes.id", ondelete="RESTRICT"))
     scope_instance_id: Mapped[str | None] = mapped_column(ForeignKey("scope_instances.id", ondelete="RESTRICT"))
@@ -226,7 +235,7 @@ class Policy(DisplayMixin, TenantBase):
 class RolePolicy(IdMixin, TimestampMixin, TenantBase):
     __tablename__ = "role_policies"
     __table_args__ = (UniqueConstraint("role_id", "policy_id", name="uq_role_policy"),)
-    role_id: Mapped[str] = mapped_column(ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True)
+    role_id: Mapped[str] = mapped_column(ForeignKey("application_access_roles.id", ondelete="CASCADE"), nullable=False, index=True)
     policy_id: Mapped[str] = mapped_column(ForeignKey("policies.id", ondelete="CASCADE"), nullable=False, index=True)
     attached_by: Mapped[str] = mapped_column(String(180), default="system", nullable=False)
 

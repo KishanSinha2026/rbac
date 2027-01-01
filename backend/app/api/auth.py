@@ -48,6 +48,33 @@ class BootstrapAdminRequest(BaseModel):
     bootstrapToken: str = Field(default="", max_length=256)
 
 
+class BreakGlassSetupRequest(BaseModel):
+    firstName: str = Field(min_length=1, max_length=90)
+    lastName: str = Field(default="", max_length=90)
+    email: str = Field(min_length=5, max_length=320)
+    password: str = Field(min_length=12, max_length=256)
+    bootstrapToken: str = Field(default="", max_length=256)
+
+
+class BreakGlassLoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class InitialIdpSetupRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    type: str = Field(default="Microsoft Entra ID", min_length=2, max_length=80)
+    protocol: str = Field(default="OIDC", pattern="^(OIDC|SAML)$")
+    issuerUrl: str = Field(min_length=8, max_length=500)
+    clientId: str = Field(min_length=1, max_length=240)
+    clientSecret: str | None = Field(default=None, max_length=500)
+    authorizationEndpoint: str | None = Field(default=None, max_length=500)
+    tokenEndpoint: str | None = Field(default=None, max_length=500)
+    jwksUri: str | None = Field(default=None, max_length=500)
+    endSessionEndpoint: str | None = Field(default=None, max_length=500)
+    bootstrapToken: str = Field(default="", max_length=256)
+
+
 class InvitationCreate(BaseModel):
     email: str = Field(min_length=5, max_length=320)
     displayName: str = Field(default="", max_length=180)
@@ -112,26 +139,29 @@ def discover_auth_providers(central: Session = Depends(get_central_db)):
     settings = get_settings()
     providers: list[dict[str, Any]] = []
 
-    # Configured default Keycloak broker (optional in on-prem direct OIDC deployments)
-    if settings.keycloak_url and settings.keycloak_realm and settings.keycloak_ui_client_id:
-        kc_auth = f"{settings.issuer}/protocol/openid-connect"
-        providers.append({
-            "id": "local-keycloak",
-            "alias": "local-keycloak",
-            "name": "Keycloak SSO",
-            "type": "Keycloak",
-            "protocol": "OIDC",
-            "mode": "broker",
-            "isDefault": not bool(settings.console_default_idp_alias),
-            "issuerUrl": settings.issuer,
-            "clientId": settings.keycloak_ui_client_id,
-            "scopes": "openid profile email",
-            "authorizationEndpoint": f"{kc_auth}/auth",
-            "tokenEndpoint": f"{kc_auth}/token",
-            "logoutEndpoint": f"{kc_auth}/logout",
-            "pkceRequired": True,
-            "capabilities": {"authentication": True, "directorySync": False, "provisioning": False},
-        })
+    # Configured default Keycloak broker — strictly local development mode ONLY (never in RBAC=on-premises)
+    if not settings.is_on_premises:
+        from app.services.keycloak_config import resolve_keycloak_config
+        kc = resolve_keycloak_config(central)
+        if kc.is_configured and kc.ui_client_id:
+            kc_auth = f"{kc.issuer}/protocol/openid-connect"
+            providers.append({
+                "id": "local-keycloak",
+                "alias": "local-keycloak",
+                "name": "Keycloak SSO",
+                "type": "Keycloak",
+                "protocol": "OIDC",
+                "mode": "broker",
+                "isDefault": not bool(settings.console_default_idp_alias),
+                "issuerUrl": kc.issuer,
+                "clientId": kc.ui_client_id,
+                "scopes": "openid profile email",
+                "authorizationEndpoint": f"{kc_auth}/auth",
+                "tokenEndpoint": f"{kc_auth}/token",
+                "logoutEndpoint": f"{kc_auth}/logout",
+                "pkceRequired": True,
+                "capabilities": {"authentication": True, "directorySync": False, "provisioning": False},
+            })
 
     # Dynamic OIDC / SAML IdPs registered in DB (never include CSV or Graph-only without auth endpoints).
     rows = central.scalars(
@@ -143,6 +173,8 @@ def discover_auth_providers(central: Session = Depends(get_central_db)):
     ).all()
 
     for row in rows:
+        if settings.is_on_premises and str(row.type or "").strip().lower() == "keycloak":
+            continue
         cfg = row.config or {}
         client_id = str(cfg.get("clientId") or "").strip()
         if row.protocol == "OIDC":
@@ -202,14 +234,47 @@ def discover_auth_providers(central: Session = Depends(get_central_db)):
     if providers and not any(p.get("isDefault") for p in providers):
         providers[0]["isDefault"] = True
 
+    from app.services.break_glass import is_break_glass_configured
     admin_count = central.scalar(select(func.count()).select_from(PlatformRoleAssignment)) or 0
     state_row = central.scalar(select(PlatformSetting).where(PlatformSetting.key == BOOTSTRAP_STATE_KEY))
     initialized = bool((state_row.value or {}).get("initialized")) if state_row else False
     return {
         "deploymentMode": settings.rbac,
         "bootstrapRequired": admin_count == 0 and not initialized,
+        "breakGlassConfigured": is_break_glass_configured(central),
         "providers": providers,
     }
+
+
+@router.post("/break-glass/setup", status_code=201)
+def break_glass_setup(
+    body: BreakGlassSetupRequest,
+    central: Session = Depends(get_central_db),
+    x_nexyom_bootstrap_token: str = Header(default=""),
+):
+    """One-time creation of the single break-glass platform administrator (outside any IdP)."""
+    from app.services.break_glass import setup_break_glass_admin
+
+    token = (x_nexyom_bootstrap_token.strip() if isinstance(x_nexyom_bootstrap_token, str) else "") or (body.bootstrapToken or "").strip()
+    return setup_break_glass_admin(
+        central,
+        first_name=body.firstName,
+        last_name=body.lastName,
+        email=body.email,
+        password=body.password,
+        bootstrap_token=token,
+    )
+
+
+@router.post("/break-glass/login")
+def break_glass_login(
+    body: BreakGlassLoginRequest,
+    central: Session = Depends(get_central_db),
+):
+    """Authenticate the single local break-glass platform administrator."""
+    from app.services.break_glass import login_break_glass_admin
+
+    return login_break_glass_admin(central, email=body.email, password=body.password)
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -295,6 +360,137 @@ def issue_bootstrap_credential(central: Session, *, ttl_minutes: int = 30) -> tu
     ))
     central.commit()
     return raw_token, expires_at
+
+
+@router.post("/setup/idp", status_code=201)
+def setup_initial_idp(
+    body: InitialIdpSetupRequest,
+    central: Session = Depends(get_central_db),
+    x_nexyom_bootstrap_token: str = Header(default=""),
+):
+    """Day-0 setup: register the first enterprise Identity Provider before any platform admin exists.
+
+    Protected by the one-time expiring bootstrap credential (`X-Nexyom-Bootstrap-Token`).
+    Does NOT mark the credential used so the operator can immediately sign in through this IdP and
+    complete `POST /api/v1/auth/bootstrap-admin`. Permanently disabled once an admin exists.
+    """
+    import re
+    from app.core.security import encrypt
+
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    if central.bind and central.bind.dialect.name == "postgresql":
+        central.execute(text("SELECT pg_advisory_xact_lock(74192836501)"))
+
+    existing_admins = central.scalar(select(func.count()).select_from(PlatformRoleAssignment)) or 0
+    state_row = central.scalar(select(PlatformSetting).where(PlatformSetting.key == BOOTSTRAP_STATE_KEY))
+    state = dict(state_row.value or {}) if state_row else {}
+    if existing_admins > 0 or state.get("initialized") is True:
+        _audit_bootstrap(central, "day0-setup", "Denied", "setup_idp_already_initialized")
+        central.commit()
+        raise HTTPException(status_code=403, detail="Platform administrator is already initialized; add identity providers inside the console")
+
+    provided = (x_nexyom_bootstrap_token.strip() if isinstance(x_nexyom_bootstrap_token, str) else "") or (body.bootstrapToken or "").strip()
+    if not provided:
+        _audit_bootstrap(central, "day0-setup", "Denied", "setup_idp_missing_credential")
+        central.commit()
+        raise HTTPException(status_code=403, detail="One-time bootstrap credential is required")
+
+    consumed_hashes: set[str] = {str(h) for h in (state.get("consumedTokenHashes") or []) if h}
+    provided_digest = _hash_token(provided)
+    expected_hash = ""
+    expires_at: datetime | None = None
+    already_used = provided_digest in consumed_hashes
+    if state.get("tokenHash"):
+        expected_hash = str(state.get("tokenHash") or "").strip().lower()
+        expires_at = _parse_iso_utc(str(state.get("expiresAt") or ""))
+        already_used = already_used or bool(state.get("used"))
+    elif settings.bootstrap_admin_token_hash.strip():
+        expected_hash = settings.bootstrap_admin_token_hash.strip().lower()
+        expires_at = _parse_iso_utc(settings.bootstrap_admin_token_expires_at)
+
+    if not expected_hash or already_used or not expires_at or expires_at <= now or not hmac.compare_digest(provided_digest, expected_hash):
+        _audit_bootstrap(central, "day0-setup", "Denied", "setup_idp_invalid_or_expired_credential")
+        central.commit()
+        raise HTTPException(status_code=403, detail="Invalid, used, or expired bootstrap credential")
+
+    if settings.is_on_premises and body.type.strip().lower() == "keycloak":
+        raise HTTPException(status_code=422, detail="Keycloak is disabled in on-premises mode; configure an enterprise IdP (Entra ID, Okta, Google Workspace, OIDC, or SAML)")
+
+    issuer = body.issuerUrl.strip().rstrip("/")
+    if not issuer.startswith("https://") and not (settings.environment != "production" and issuer.startswith("http://")):
+        raise HTTPException(status_code=422, detail="Issuer URL must use HTTPS")
+
+    jwks_uri = (body.jwksUri or "").strip()
+    if not jwks_uri and body.protocol == "OIDC":
+        if body.type == "Microsoft Entra ID":
+            jwks_uri = f"{issuer}/discovery/v2.0/keys"
+        elif body.type == "Okta":
+            jwks_uri = f"{issuer}/v1/keys"
+        elif body.type == "Google Workspace":
+            jwks_uri = "https://www.googleapis.com/oauth2/v3/certs"
+
+    cfg: dict[str, Any] = {
+        "issuerUrl": issuer,
+        "clientId": body.clientId.strip(),
+        "authorizationEndpoint": (body.authorizationEndpoint or "").strip(),
+        "tokenEndpoint": (body.tokenEndpoint or "").strip(),
+        "jwksUri": jwks_uri,
+        "endSessionEndpoint": (body.endSessionEndpoint or "").strip(),
+    }
+    temp_row = IdentityProvider(name=body.name.strip(), alias="tmp", type=body.type.strip(), protocol=body.protocol, status="Active", config=cfg)
+    if body.protocol == "OIDC":
+        derived = _public_oidc_endpoints(temp_row)
+        if not derived["authorizationEndpoint"] or not derived["tokenEndpoint"]:
+            raise HTTPException(status_code=422, detail="For Other OIDC, provide authorizationEndpoint and tokenEndpoint (or use Entra ID, Okta, or Google Workspace)")
+        cfg["authorizationEndpoint"] = derived["authorizationEndpoint"]
+        cfg["tokenEndpoint"] = derived["tokenEndpoint"]
+        if derived["logoutEndpoint"]:
+            cfg["endSessionEndpoint"] = derived["logoutEndpoint"]
+        if not cfg["jwksUri"]:
+            raise HTTPException(status_code=422, detail="JWKS URI is required for Other OIDC")
+
+    base_alias = re.sub(r"[^a-z0-9]+", "-", body.name.strip().lower()).strip("-")[:80] or "enterprise-idp"
+    alias = base_alias
+    suffix = 1
+    while central.scalar(select(IdentityProvider.id).where(IdentityProvider.alias == alias)):
+        suffix += 1
+        alias = f"{base_alias}-{suffix}"
+
+    idp = IdentityProvider(
+        name=body.name.strip(),
+        alias=alias,
+        type=body.type.strip(),
+        protocol=body.protocol,
+        status="Active",
+        deployment_mode=settings.rbac,
+        is_primary=True,
+        default_for_console=True,
+        supports_auth=True,
+        supports_directory_sync=False,
+        supports_provisioning=False,
+        config=cfg,
+        encrypted_secret=encrypt(body.clientSecret.strip()) if body.clientSecret and body.clientSecret.strip() else None,
+    )
+    central.add(idp)
+    central.flush()
+    central.add(PlatformAuditLog(
+        actor_subject="day0-setup",
+        action="platform:setup-idp",
+        target=idp.id,
+        result="Allowed",
+        metadata_json={"alias": idp.alias, "type": idp.type, "protocol": idp.protocol, "issuer": issuer},
+    ))
+    central.commit()
+    return {
+        "id": idp.id,
+        "alias": idp.alias,
+        "name": idp.name,
+        "type": idp.type,
+        "protocol": idp.protocol,
+        "issuerUrl": issuer,
+        "nextStep": "Sign in through this identity provider and complete initial administrator bootstrap.",
+    }
 
 
 @router.post("/bootstrap-admin")

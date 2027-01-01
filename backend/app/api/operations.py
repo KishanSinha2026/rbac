@@ -1,7 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 from app.api.schemas import SettingsWrite
@@ -22,25 +21,10 @@ from app.models.tenant import (
     User,
 )
 from app.services.cache import cache
-from app.services.platform_reset import reset_platform_data
 from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db
 
 
 router = APIRouter(tags=["Operations"])
-
-
-class PlatformResetRequest(BaseModel):
-    confirmation: Literal["FORMAT ALL DATA"]
-
-
-@router.post("/platform/reset")
-def reset_platform(body: PlatformResetRequest, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    settings = get_settings()
-    realm_roles = actor.claims.get("realm_access", {}).get("roles", [])
-    client_roles = actor.claims.get("resource_access", {}).get(settings.keycloak_audience, {}).get("roles", [])
-    if settings.bootstrap_admin_role not in realm_roles and settings.bootstrap_admin_role not in client_roles:
-        raise HTTPException(status_code=403, detail="Keycloak bootstrap administrator role required for platform reset")
-    return reset_platform_data(central, actor.subject)
 
 
 @router.get("/audit")

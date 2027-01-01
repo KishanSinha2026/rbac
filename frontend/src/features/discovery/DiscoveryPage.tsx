@@ -4,6 +4,7 @@ import { Check, Code2, Copy, FileJson, Globe, History, Link2, Plus, RefreshCw, S
 import { api } from '../../lib/api'
 import type { Endpoint } from '../../lib/types'
 import { Badge, Button, Dialog, EmptyState, ErrorState, Field, Loading, PageHeading, statusTone } from '../../components/ui'
+import { HelpTip } from '../../components/HelpTip'
 import { useUI } from '../../app/store'
 
 type Modal = 'import'|'manual'|'map'|'bulk'|'bulkJson'|'directGuide'|null
@@ -159,7 +160,18 @@ export function DiscoveryPage() {
         title="API Discovery"
         description="Discover routes via optional Apache APISIX Admin API, OpenAPI/Swagger, manual entry, or bulk import. Normalize, deduplicate, reconcile, and map to resource actions."
         action={
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <HelpTip
+              title="Discover & map APIs"
+              text="Register your backend HTTP endpoints, then map each endpoint to a canonical resource and action."
+              steps={[
+                'Click Import OpenAPI (URL or JSON), Bulk import routes, or Add endpoint.',
+                'Select unmapped rows and click Map selected.',
+                'Pick a singular snake_case Resource and Action (GET → read, POST/PUT/PATCH/DELETE → write).',
+              ]}
+              example={'GET    /api/dashboards/{id}  → dashboard : read\nPOST   /api/dashboards       → dashboard : write\nDELETE /api/dashboards/{id}  → dashboard : write'}
+              tip="Login/health routes (/auth/*, /health/*) are automatically excluded from authorization mapping."
+            />
             <Button onClick={() => setOpen('manual')}><Plus size={15} />Add endpoint</Button>
             <Button onClick={() => setOpen('bulkJson')}><FileJson size={15} />Bulk import</Button>
             <Button variant="primary" onClick={() => setOpen('import')}><UploadCloud size={15} />Import OpenAPI</Button>

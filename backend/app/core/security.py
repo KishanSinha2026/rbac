@@ -32,15 +32,20 @@ def jwks_client_for(url: str) -> PyJWKClient:
 
 
 def jwks_client() -> PyJWKClient:
-    return jwks_client_for(get_settings().jwks_url)
+    from app.services.keycloak_config import resolve_keycloak_config
+    kc = resolve_keycloak_config()
+    return jwks_client_for(kc.jwks_url or get_settings().jwks_url)
 
 
 def _trusted_oidc_sources() -> list[tuple[str, str, str]]:
-    """Return list of (issuer, jwks_url, audience) for local Keycloak and configured enterprise OIDC IdPs."""
+    """Return list of (issuer, jwks_url, audience) for local Keycloak (DB-first) and configured enterprise OIDC IdPs."""
+    from app.services.keycloak_config import resolve_keycloak_config
     settings = get_settings()
     sources: list[tuple[str, str, str]] = []
-    if settings.keycloak_url and settings.keycloak_realm:
-        sources.append((settings.issuer, settings.jwks_url, settings.keycloak_audience))
+    if not settings.is_on_premises:
+        kc = resolve_keycloak_config()
+        if kc.is_configured:
+            sources.append((kc.issuer, kc.jwks_url, kc.audience))
     if settings.entra_issuer and settings.entra_client_id:
         sources.append((settings.entra_issuer, f"{settings.entra_issuer}/discovery/v2.0/keys", settings.entra_client_id))
     if settings.okta_issuer and settings.okta_client_id:
@@ -63,6 +68,8 @@ def _trusted_oidc_sources() -> list[tuple[str, str, str]]:
                     IdentityProvider.status == "Active",
                 )
             ).all()
+            if settings.is_on_premises:
+                rows = [r for r in rows if str(r.type or "").strip().lower() != "keycloak"]
             for row in rows:
                 cfg = row.config or {}
                 issuer = str(cfg.get("issuerUrl") or cfg.get("url") or "").strip().rstrip("/")
@@ -175,13 +182,28 @@ def decode_token(token: str) -> Principal:
 
     sources = _trusted_oidc_sources()
     selected = next((src for src in sources if src[0].rstrip("/") == unverified_issuer), None)
+    from app.services.break_glass import BREAK_GLASS_ISSUER, verify_break_glass_token
+    if unverified_issuer == BREAK_GLASS_ISSUER:
+        claims = verify_break_glass_token(token)
+        return Principal(
+            subject=str(claims["sub"]),
+            email=str(claims.get("email") or "").strip().lower() or None,
+            client_id=str(claims.get("client_id") or "nexyom-break-glass-ui"),
+            platform_admin=True,
+            claims=claims,
+        )
+
+    from app.services.keycloak_config import resolve_keycloak_config
+    kc = resolve_keycloak_config()
     if selected is None:
         # Reject tokens from disabled or deleted IdentityProviders instead of falling back to default Keycloak.
-        if unverified_issuer and unverified_issuer != settings.issuer.rstrip("/"):
+        if unverified_issuer and unverified_issuer != kc.issuer.rstrip("/"):
             _assert_idp_enabled(unverified_issuer, None)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Untrusted, disabled, or deleted identity provider")
         # Always attempt default Keycloak verification when issuer matches default or is absent so errors stay predictable.
-        selected = (settings.issuer, settings.jwks_url, settings.keycloak_audience)
+        if not kc.is_configured:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Untrusted, disabled, or deleted identity provider")
+        selected = (kc.issuer, kc.jwks_url, kc.audience)
 
     expected_issuer, target_jwks, expected_audience = selected
     try:
@@ -202,7 +224,7 @@ def decode_token(token: str) -> Principal:
     _assert_idp_enabled(str(claims.get("iss") or ""), broker_alias)
 
     realm_roles = claims.get("realm_access", {}).get("roles", []) or []
-    client_roles = claims.get("resource_access", {}).get(settings.keycloak_audience, {}).get("roles", []) or []
+    client_roles = claims.get("resource_access", {}).get(kc.audience or settings.keycloak_audience, {}).get("roles", []) or []
     generic_roles = claims.get("roles", []) or []
     if isinstance(generic_roles, str):
         generic_roles = [generic_roles]
@@ -253,14 +275,22 @@ def current_principal(credentials: HTTPAuthorizationCredentials | None = Depends
 
 
 def _is_assignment_active(row, now) -> bool:
+    from datetime import timezone
     status_val = str(getattr(row, "status", "Active") or "Active")
     if status_val != "Active":
         return False
     if getattr(row, "revoked_at", None) is not None:
         return False
-    exp = getattr(row, "expires_at", None)
+    vf = getattr(row, "valid_from", None)
+    if vf is not None:
+        if vf.tzinfo is None:
+            vf = vf.replace(tzinfo=timezone.utc)
+        if vf > now:
+            return False
+    exp = getattr(row, "valid_until", None)
+    if exp is None:
+        exp = getattr(row, "expires_at", None)
     if exp is not None:
-        from datetime import timezone
         if exp.tzinfo is None:
             exp = exp.replace(tzinfo=timezone.utc)
         if exp <= now:

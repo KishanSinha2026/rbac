@@ -18,7 +18,6 @@ import {
   Shield,
   ShieldCheck,
   Sun,
-  Trash2,
   Users,
   X,
 } from 'lucide-react'
@@ -113,10 +112,6 @@ export function AppLayout() {
   const [term, setTerm] = useState('')
   const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
-  const [formatOpen, setFormatOpen] = useState(false)
-  const [confirmation, setConfirmation] = useState('')
-  const [formatPending, setFormatPending] = useState(false)
-  const [formatError, setFormatError] = useState('')
   const [expanded, setExpanded] = useState<string>(() => activeSectionId(location.pathname) || 'integration')
 
   useEffect(() => {
@@ -137,24 +132,6 @@ export function AppLayout() {
   const deployMode = appInfo.data?.deploymentMode || 'local'
   const current = allItems.find(item => item.path === location.pathname)
   const filtered = allItems.filter(item => item.label.toLowerCase().includes(term.toLowerCase()))
-
-  async function formatAllData() {
-    if (confirmation !== 'FORMAT ALL DATA') return
-    setFormatPending(true)
-    setFormatError('')
-    try {
-      const result = await api.resetPlatform()
-      await queryClient.invalidateQueries()
-      setFormatOpen(false)
-      setConfirmation('')
-      navigate('/application')
-      showToast(`Formatted platform data: ${result.applicationsRemoved} application record(s) removed`)
-    } catch (error) {
-      setFormatError(error instanceof Error ? error.message : 'Platform reset failed')
-    } finally {
-      setFormatPending(false)
-    }
-  }
 
   const enfTone = enfMode === 'Enforced' ? 'success' : enfMode === 'Shadow' ? 'warning' : 'neutral'
 
@@ -318,11 +295,6 @@ export function AppLayout() {
               <Search size={15} />Search anything <kbd className="ml-auto rounded border border-slate-200 px-1 text-[10px] dark:border-slate-700">⌘ K</kbd>
             </button>
             <Button size="icon" variant="ghost" className="md:hidden" onClick={() => setSearchOpen(true)} aria-label="Search"><Search size={18} /></Button>
-            {auth.live && (
-              <Button size="sm" variant="danger" onClick={() => { setConfirmation(''); setFormatError(''); setFormatOpen(true) }} aria-label="Format all data">
-                <Trash2 size={15} /><span className="hidden lg:inline">Format all data</span>
-              </Button>
-            )}
             <Button size="icon" variant="ghost" onClick={toggleTheme} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}>{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</Button>
             <div className="relative">
               <Button size="icon" variant="ghost" onClick={() => setNotificationsOpen(!notificationsOpen)} aria-label="Notifications">
@@ -369,11 +341,6 @@ export function AppLayout() {
           <button onClick={clearToast} aria-label="Dismiss notification"><X size={15} /></button>
         </div>
       )}
-      <Dialog open={formatOpen} onOpenChange={open => { if (formatPending) return; setFormatOpen(open); if (!open) { setConfirmation(''); setFormatError('') } }} title="Format all platform data" description="This permanently removes all RBAC records and resets configuration." footer={<><Button type="button" onClick={() => { setFormatOpen(false); setConfirmation(''); setFormatError('') }} disabled={formatPending}>Cancel</Button><Button type="button" variant="danger" onClick={formatAllData} disabled={formatPending || confirmation !== 'FORMAT ALL DATA'}>{formatPending ? 'Formatting...' : 'Format all data'}</Button></>}>
-        <p className="text-sm muted">Users, roles, permissions, policies, and settings will be erased. Append-only audit records, the database schema, and external identity accounts are preserved. A Keycloak bootstrap-admin role is required.</p>
-        <label className="mt-4 block text-xs font-semibold">Type FORMAT ALL DATA to confirm<input className="field mt-2 w-full" value={confirmation} onChange={event => setConfirmation(event.target.value)} autoComplete="off" /></label>
-        {formatError && <p role="alert" className="mt-3 text-xs font-medium text-red-700 dark:text-red-400">{formatError}</p>}
-      </Dialog>
       <Dialog open={searchOpen} onOpenChange={setSearchOpen} title="Search the platform" description="Jump to a module or configuration area.">
         <div className="relative"><Search size={17} className="absolute left-3 top-2.5 text-slate-400" /><input autoFocus className="field pl-10" placeholder="Search modules..." value={term} onChange={event => setTerm(event.target.value)} /></div>
         <div className="mt-3 max-h-80 overflow-y-auto">

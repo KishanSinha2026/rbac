@@ -35,6 +35,7 @@ export interface DiscoveredAuthProvider {
 export interface AuthDiscoveryResponse {
   deploymentMode: string
   bootstrapRequired: boolean
+  breakGlassConfigured?: boolean
   providers: DiscoveredAuthProvider[]
 }
 
@@ -103,11 +104,14 @@ export const auth = {
       return null
     }
   },
-  async discoverProviders(): Promise<AuthDiscoveryResponse> {
+  clearDiscoveryCache() {
+    cachedDiscovery = null
+  },
+  async discoverProviders(force = false): Promise<AuthDiscoveryResponse> {
     if (!live) {
       return { deploymentMode: 'local', bootstrapRequired: false, providers: [fallbackProvider()] }
     }
-    if (cachedDiscovery) return cachedDiscovery
+    if (!force && cachedDiscovery) return cachedDiscovery
     try {
       const resp = await fetch(`${apiBase}/auth/providers`)
       if (resp.ok) {
@@ -116,15 +120,18 @@ export const auth = {
         return data
       }
     } catch {
-      // Fall back gracefully only if discovery API is unreachable
+      // Do not silently inject a Keycloak fallback in live mode.
     }
-    return { deploymentMode: 'local', bootstrapRequired: false, providers: [fallbackProvider()] }
+    return { deploymentMode: 'on-premises', bootstrapRequired: false, providers: [] }
   },
   async login(forcePrompt = true, provider?: DiscoveredAuthProvider) {
     let selected = provider || this.activeProvider
     if (!selected) {
       const disc = await this.discoverProviders()
-      selected = disc.providers.find(p => p.isDefault) || disc.providers[0] || fallbackProvider()
+      selected = disc.providers.find(p => p.isDefault) || disc.providers[0] || (!live ? fallbackProvider() : null)
+    }
+    if (!selected) {
+      throw new Error('No authentication provider is currently enabled')
     }
     const verifier = randomString()
     const state = randomString()
@@ -199,6 +206,52 @@ export const auth = {
     sessionStorage.removeItem('nexyom-oidc-state')
     sessionStorage.removeItem('nexyom-oidc-nonce')
     history.replaceState({}, '', url.pathname)
+
+    const pendingInvite = sessionStorage.getItem('nexyom-pending-invite')
+    if (pendingInvite) {
+      sessionStorage.removeItem('nexyom-pending-invite')
+      const inviteResp = await fetch(`${apiBase}/auth/invitations/accept`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ token: pendingInvite }),
+      })
+      if (!inviteResp.ok) {
+        sessionStorage.removeItem('nexyom-access-token')
+        sessionStorage.removeItem('nexyom-id-token')
+        sessionStorage.removeItem('nexyom-refresh-token')
+        sessionStorage.removeItem('nexyom-token-expiry')
+        const body = (await inviteResp.json().catch(() => ({}))) as { detail?: string }
+        throw new Error(body.detail || 'Unable to accept invitation')
+      }
+    }
+
+    const pendingBootstrap = sessionStorage.getItem('nexyom-pending-bootstrap')
+    const pendingBootstrapName = sessionStorage.getItem('nexyom-pending-bootstrap-name') || ''
+    if (pendingBootstrap !== null) {
+      sessionStorage.removeItem('nexyom-pending-bootstrap')
+      sessionStorage.removeItem('nexyom-pending-bootstrap-name')
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tokens.access_token}`,
+      }
+      if (pendingBootstrap) headers['X-Nexyom-Bootstrap-Token'] = pendingBootstrap
+      const bootResp = await fetch(`${apiBase}/auth/bootstrap-admin`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ displayName: pendingBootstrapName }),
+      })
+      if (!bootResp.ok) {
+        sessionStorage.removeItem('nexyom-access-token')
+        sessionStorage.removeItem('nexyom-id-token')
+        sessionStorage.removeItem('nexyom-refresh-token')
+        sessionStorage.removeItem('nexyom-token-expiry')
+        const body = (await bootResp.json().catch(() => ({}))) as { detail?: string }
+        throw new Error(body.detail || 'Initial administrator setup was denied')
+      }
+    }
   },
   async refresh(): Promise<boolean> {
     if (!live) return true
@@ -226,14 +279,24 @@ export const auth = {
       return false
     }
   },
+  setLocalSession(accessToken: string, expiresIn: number) {
+    sessionStorage.setItem('nexyom-access-token', accessToken)
+    sessionStorage.setItem('nexyom-token-expiry', String(Date.now() + expiresIn * 1000))
+    sessionStorage.setItem('nexyom-auth-mode', 'break-glass')
+    sessionStorage.removeItem('nexyom-auth-provider')
+    sessionStorage.removeItem('nexyom-id-token')
+    sessionStorage.removeItem('nexyom-refresh-token')
+  },
   logout() {
+    const authMode = sessionStorage.getItem('nexyom-auth-mode')
     const idToken = sessionStorage.getItem('nexyom-id-token')
-    const selected = this.activeProvider || fallbackProvider()
+    const selected = this.activeProvider
     sessionStorage.removeItem('nexyom-access-token')
     sessionStorage.removeItem('nexyom-id-token')
     sessionStorage.removeItem('nexyom-refresh-token')
     sessionStorage.removeItem('nexyom-token-expiry')
-    if (selected.logoutEndpoint) {
+    sessionStorage.removeItem('nexyom-auth-mode')
+    if (authMode !== 'break-glass' && selected?.logoutEndpoint) {
       const params: Record<string, string> = {
         client_id: selected.clientId,
         post_logout_redirect_uri: redirectUri(),

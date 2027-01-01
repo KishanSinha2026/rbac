@@ -417,5 +417,17 @@ export const api = {
     request<{ processed: number; completed: number; failed: number; pending: number; recovered?: number }>(`/lifecycle/outbox/process?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}&includeFailed=${includeFailed}`, { method: 'POST' }),
   retryLifecycleOutboxEntry: (entryId: string, appId?: string) =>
     request<Record<string, unknown>>(`/lifecycle/outbox/${encodeURIComponent(entryId)}/retry?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}`, { method: 'POST' }),
-  resetPlatform: () => request<{ applicationsRemoved: number; tenantDatabasesRemoved: number }>('/platform/reset', { method: 'POST', body: json({ confirmation: 'FORMAT ALL DATA' }) }),
+  importAccessModel: (
+    appId: string,
+    payload: {
+      resources?: Array<{ name: string; description?: string; actions: string[] }>
+      roles?: Array<{ name: string; description?: string; permissions: string[] }>
+      endpointMappings?: Array<{ method: string; path: string; operation?: string; resource: string; action: string }>
+      groupRoleMappings?: Array<{ externalGroupId: string; roleName: string }>
+    },
+  ) =>
+    request<{ resources: number; roles: number; endpoints: number; groups: number }>(
+      `/apps/${encodeURIComponent(appId)}/access-model/import`,
+      { method: 'POST', body: json(payload) },
+    ),
 }

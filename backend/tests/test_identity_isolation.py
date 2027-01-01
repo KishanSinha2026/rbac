@@ -14,7 +14,6 @@ Covers:
 11. Cross-application identity permissions remain isolated.
 12. Invitation identity bindings remain secure.
 """
-from __future__ import annotations
 
 from contextlib import contextmanager
 import os
@@ -393,7 +392,8 @@ def test_9_existing_role_assignments_survive_migrations_postgres(monkeypatch):
         with t_eng.connect() as conn:
             assert conn.execute(text("SELECT count(*) FROM user_roles WHERE id = 'ur-1'")).scalar() == 1
             assert conn.execute(text("SELECT count(*) FROM user_identities WHERE id = 'ui-1'")).scalar() == 1
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "tenant_0016"
+            assert conn.execute(text("SELECT count(*) FROM application_access_roles WHERE id = 'r-1'")).scalar() == 1
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "tenant_0017"
     finally:
         c_eng.dispose()
         t_eng.dispose()
@@ -402,3 +402,293 @@ def test_9_existing_role_assignments_survive_migrations_postgres(monkeypatch):
             conn.execute(text(f'DROP DATABASE IF EXISTS "{t_db}" WITH (FORCE)'))
         admin_eng.dispose()
         get_settings.cache_clear()
+
+
+# --- Consolidated from test_identity_validation_encryption.py ---
+
+"""Verify AES-256-GCM secret encryption (with Fernet backward compat) and UI-only IDP validation."""
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from cryptography.fernet import Fernet
+from fastapi import HTTPException
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+
+from app.api import identity
+from app.core.db import CentralBase
+from app.core.security import Principal, decrypt, encrypt
+from app.models.central import IdentityProvider
+
+
+@pytest.fixture
+def central_session():
+    engine = create_engine("sqlite:///:memory:")
+    CentralBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    with SessionLocal() as session:
+        yield session
+    engine.dispose()
+
+
+def test_encrypt_uses_aes256gcm_and_decrypt_supports_legacy_fernet(monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("FERNET_KEY", key)
+    from app.core.config import get_settings
+    get_settings.cache_clear()
+    try:
+        ct = encrypt("super-secret-value")
+        assert ct.startswith("v2:aes256gcm:")
+        assert "super-secret-value" not in ct
+        assert decrypt(ct) == "super-secret-value"
+
+        legacy = Fernet(key.encode()).encrypt(b"legacy-secret").decode()
+        assert decrypt(legacy) == "legacy-secret"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_create_provider_validates_before_saving_and_never_uses_env_fallback(central_session, monkeypatch):
+    key = Fernet.generate_key().decode()
+    monkeypatch.setenv("FERNET_KEY", key)
+    monkeypatch.setenv("KEYCLOAK_ADMIN_CLIENT_SECRET", "env-secret-must-not-be-used")
+    monkeypatch.setenv("KEYCLOAK_ADMIN_CLIENT_ID", "env-admin-client")
+    from app.core.config import get_settings
+    get_settings.cache_clear()
+    admin = Principal(subject="admin-1", email="admin@test", client_id=None, platform_admin=True, claims={})
+    try:
+        # 1. Partial admin credentials must fail 422 without saving
+        with pytest.raises(HTTPException) as exc:
+            identity.create_provider(
+                identity.IdentityProviderWrite(
+                    name="kc-partial",
+                    type="Keycloak",
+                    protocol="OIDC",
+                    status="Active",
+                    config={"url": "http://localhost:8080", "realm": "nexyom", "adminClientId": "kc-admin"},
+                ),
+                central=central_session,
+                actor=admin,
+            )
+        assert exc.value.status_code == 422
+        assert central_session.scalars(select(IdentityProvider)).all() == []
+
+        # 2. Failed live validation must fail 422 without saving (e.g. realm typo 'nexyon')
+        with patch("app.api.identity.KeycloakAdminClient.test_connection", return_value={"success": False, "message": "Realm not found"}):
+            with pytest.raises(HTTPException) as exc2:
+                identity.create_provider(
+                    identity.IdentityProviderWrite(
+                        name="kc-typo",
+                        type="Keycloak",
+                        protocol="OIDC",
+                        status="Active",
+                        config={
+                            "url": "http://localhost:8080",
+                            "realm": "nexyon",
+                            "adminClientId": "kc-admin",
+                            "adminClientSecret": "ui-secret",
+                        },
+                    ),
+                    central=central_session,
+                    actor=admin,
+                )
+        assert exc2.value.status_code == 422
+        assert "Realm not found" in str(exc2.value.detail)
+        assert central_session.scalars(select(IdentityProvider)).all() == []
+
+        # 3. Successful validation saves secret encrypted with AES-256-GCM and never leaks it in response
+        with patch("app.api.identity.KeycloakAdminClient.test_connection", return_value={"success": True, "message": "Connected"}):
+            saved = identity.create_provider(
+                identity.IdentityProviderWrite(
+                    name="kc-valid",
+                    type="Keycloak",
+                    protocol="OIDC",
+                    status="Active",
+                    config={
+                        "url": "http://localhost:8080",
+                        "realm": "nexyom",
+                        "clientId": "nexyom-access-ui",
+                        "clientSecret": "ui-client-secret",
+                        "adminClientId": "kc-admin",
+                        "adminClientSecret": "ui-admin-secret",
+                    },
+                ),
+                central=central_session,
+                actor=admin,
+            )
+        assert saved["hasSecret"] is True
+        assert saved["hasAdminSecret"] is True
+        assert saved["lastTestStatus"] == "Success"
+        assert "ui-admin-secret" not in str(saved)
+        assert "ui-client-secret" not in str(saved)
+
+        db_row = central_session.get(IdentityProvider, saved["id"])
+        assert db_row.encrypted_secret.startswith("v2:aes256gcm:")
+        assert db_row.config["_encryptedAdminClientSecret"].startswith("v2:aes256gcm:")
+        assert decrypt(db_row.encrypted_secret) == "ui-client-secret"
+        assert decrypt(db_row.config["_encryptedAdminClientSecret"]) == "ui-admin-secret"
+
+        # 4. _run_provider_validation uses .env secret ONLY when adminClientId matches env client ID
+        with patch("app.api.identity.KeycloakAdminClient") as kc_mock:
+            kc_mock.return_value.test_connection.return_value = {"success": True, "message": "Connected"}
+            res_env = identity._run_provider_validation(
+                provider_type="Keycloak",
+                protocol="OIDC",
+                cfg={"url": "http://localhost:8080", "realm": "nexyom", "adminClientId": "env-admin-client"},
+            )
+        assert res_env["success"] is True
+        assert kc_mock.call_args.kwargs["client_secret"] == "env-secret-must-not-be-used"
+
+        # 5. Different adminClientId without its own secret must still fail
+        res_other = identity._run_provider_validation(
+            provider_type="Keycloak",
+            protocol="OIDC",
+            cfg={"url": "http://localhost:8080", "realm": "nexyom", "adminClientId": "other-client"},
+        )
+        assert res_other["success"] is False
+    finally:
+        get_settings.cache_clear()
+
+# --- Merged from test_enterprise_remediation.py ---
+
+"""Comprehensive security and enterprise readiness regression tests.
+
+Covers all master-prompt remediation items:
+- Same-assignment capability + permission + scope evaluation (prevents cross-role combination)
+- Super Admin role-name spoofing blocked on external IdPs and in production
+- Service account isolation & non-admin enforcement
+- Policy engine OAuth scope fail-closed (never trusts client context) and unknown scope rejection
+- Missing-attribute `ne` / `not_in` cannot widen access
+- Pure O(1) versioned cache invalidation + concurrent version race guard
+- Dynamic auth provider discovery (excludes CSV/Graph-only, never leaks secrets)
+- One-time initial platform admin bootstrap
+- Invitation lifecycle (token hashed, single-use, revoked user cannot regain access)
+- Multi-application isolation (provAI & nexyomAI with identical role names)
+- Lifecycle outbox durability & idempotency
+- Audit retention archival (>= 365 days, preserves append-only protection)
+- Complete audit CSV export & access-review export (> 100 records, zero truncation)
+- SCIM credential app binding & ID token rejection
+- APISIX config strips untrusted X-RBAC-Scope header
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import auth as auth_api, operations, scim
+from app.api.schemas import DecisionRequest
+from app.core.config import Settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import Principal, assert_actor_authority, decode_token, require_tenant_access
+from app.models.central import Application, IdentityProvider, PlatformRoleAssignment, UserInvitation
+from app.models.tenant import (
+    Action,
+    AuditArchive,
+    AuditEvent,
+    LifecycleOutbox,
+    Permission,
+    Policy,
+    PolicyCondition,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserRole,
+)
+from app.services import decisions, outbox
+from app.services.cache import PermissionCache
+from app.services.delegated_tokens import mint_delegated_token
+
+
+@pytest.fixture()
+def _er_tenant_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+@pytest.fixture()
+def _er_central_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_super_admin_role_spoofing_blocked_on_external_idp_and_production(monkeypatch):
+    import app.core.security as sec
+
+    fake_key = SimpleNamespace(key="pub")
+    monkeypatch.setattr(sec, "jwks_client_for", lambda _url: SimpleNamespace(get_signing_key_from_jwt=lambda _t: fake_key))
+    monkeypatch.setattr(sec, "_trusted_oidc_sources", lambda: [("https://external.idp.example", "https://external.idp.example/jwks", "my-client")])
+
+    # External IdP tries to spoof realm_access.roles = ["nexyom-platform-admin"]
+    monkeypatch.setattr(
+        sec.jwt,
+        "decode",
+        lambda token, *args, **kwargs: {
+            "iss": "https://external.idp.example",
+            "sub": "attacker",
+            "aud": "my-client",
+            "exp": 9999999999,
+            "iat": 1,
+            "realm_access": {"roles": ["nexyom-platform-admin"]},
+            "roles": ["nexyom-platform-admin"],
+        },
+    )
+    principal = decode_token("header.payload.sig")
+    assert principal.platform_admin is False
+
+    # Production environment also rejects role-name fallback even on primary issuer when issuer+group not set!
+    prod_settings = Settings(
+        environment="production",
+        _env_file=None,
+        central_database_url="postgresql+psycopg://app:strong@db.internal:5432/nexyom",
+        tenant_database_password="strong",
+        redis_url="rediss://redis.internal:6379/0",
+        fernet_key="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+        keycloak_url="https://auth.example.com",
+        keycloak_issuer_url="https://auth.example.com",
+        cors_origins="https://rbac.example.com",
+    )
+    monkeypatch.setattr(sec, "get_settings", lambda: prod_settings)
+    monkeypatch.setattr(sec, "_trusted_oidc_sources", lambda: [(prod_settings.issuer, prod_settings.jwks_url, prod_settings.keycloak_audience)])
+    monkeypatch.setattr(
+        sec.jwt,
+        "decode",
+        lambda token, *args, **kwargs: {
+            "iss": prod_settings.issuer,
+            "sub": "spoofed",
+            "aud": prod_settings.keycloak_audience,
+            "exp": 9999999999,
+            "iat": 1,
+            "realm_access": {"roles": [prod_settings.bootstrap_admin_role]},
+        },
+    )
+    principal_prod = decode_token("header.payload.sig")
+    assert principal_prod.platform_admin is False

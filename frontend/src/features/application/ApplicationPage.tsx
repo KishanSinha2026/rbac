@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2, Plug, Save, ShieldCheck, XCircle } from 'lucide-react'
 import { api } from '../../lib/api'
 import { Badge, Button, ErrorState, Field, Loading, PageHeading } from '../../components/ui'
+import { HelpTip } from '../../components/HelpTip'
 import { useUI } from '../../app/store'
 import { ApplicationCredentialsPanel } from './ApplicationCredentialsPanel'
 import { AuthenticationPanel, AuthorizationPanel, IntegrationKitPanel, IntegrationValidationPanel } from './ApplicationIntegrationPanels'
@@ -78,16 +79,57 @@ export function ApplicationPage() {
   if (query.isLoading) return <Loading />
   if (query.isError) return <ErrorState message={query.error.message} retry={() => query.refetch()} />
   const app = query.data!
-  const workflow: { label: string; tab: Tab; complete: boolean }[] = [
-    { label: 'Configure application', tab: 'general', complete: Boolean(app.config.backendBaseUrl) },
-    { label: 'Validate backend', tab: 'general', complete: validationQ.data?.checks.find(check => check.id === 'backend')?.status === 'Passed' },
-    { label: 'Configure authentication', tab: 'authentication', complete: Boolean(authQ.data?.configured) },
-    { label: 'Configure authorization', tab: 'authorization', complete: Boolean(authorizationQ.data?.configured) },
-    { label: 'Configure credentials', tab: 'credentials', complete: Boolean(app.credentials && (app.credentials.hasAccessKey || app.credentials.authMethod !== 'None')) },
-    { label: 'Generate integration kit', tab: 'kit', complete: validationQ.data?.checks.find(check => check.id === 'kit')?.status === 'Passed' },
-    { label: 'Deploy connected app', tab: 'kit', complete: Boolean(validationQ.data?.deployed) },
-    { label: 'Validate end to end', tab: 'validation', complete: Boolean(validationQ.data?.ready) },
-    { label: 'Activate enforcement', tab: 'authorization', complete: app.enforcementMode === 'Enforced' },
+  const workflow: { label: string; tab: Tab; complete: boolean; helpTitle: string; helpText: string; helpSteps: string[]; helpExample: string; helpTip?: string }[] = [
+    {
+      label: 'App connection',
+      tab: 'general',
+      complete: Boolean(app.config.backendBaseUrl) && validationQ.data?.checks.find(check => check.id === 'backend')?.status === 'Passed',
+      helpTitle: 'Step 1 · App connection',
+      helpText: 'Register your protected backend URL and verify Nexyom can reach its health check.',
+      helpSteps: ['Enter Backend Base URL (HTTPS in production).', 'Set Health Check Path (e.g. /health/live).', 'Click Save configuration, then Validate connection.'],
+      helpExample: 'Name: provAI\nEnvironment: Staging\nBackend URL: https://api.provai.example\nHealth Path: /health/live',
+      helpTip: 'A passing health check only proves reachability; complete Validation before activating Enforced mode.',
+    },
+    {
+      label: 'Authentication',
+      tab: 'authentication',
+      complete: Boolean(authQ.data?.configured),
+      helpTitle: 'Step 2 · Authentication',
+      helpText: 'Bind this application to an active identity provider and OIDC client settings.',
+      helpSteps: ['Select an active provider configured under Identity connections.', 'Enter Client ID, Issuer, Audience, JWKS URL, and Redirect URI.', 'Enable PKCE for public web/mobile clients.'],
+      helpExample: 'Provider: Company Entra ID\nIssuer: https://login.microsoftonline.com/<tid>/v2.0\nClient ID: 12345678-abcd-...\nRedirect URI: https://app.example.com/callback',
+      helpTip: 'Mobile apps in Production should use HTTPS Universal/App Links.',
+    },
+    {
+      label: 'Credentials & kit',
+      tab: 'credentials',
+      complete: Boolean(app.credentials && (app.credentials.hasAccessKey || app.credentials.authMethod !== 'None')) && validationQ.data?.checks.find(check => check.id === 'kit')?.status === 'Passed',
+      helpTitle: 'Step 3 · Credentials & kit',
+      helpText: 'Create service credentials for your backend and download the integration kit.',
+      helpSteps: ['Generate an access key under Credentials (stored hashed).', 'Open Integration Kit and download the files for your framework.', 'Place the key in your backend env variables.'],
+      helpExample: 'NEXYOM_RBAC_URL=https://rbac.company.com\nNEXYOM_APP_ID=<your-app-id>\nNEXYOM_ACCESS_KEY=nx_app_xxxxxxxx',
+      helpTip: 'Never embed nx_app_ keys in browser or mobile client code.',
+    },
+    {
+      label: 'Authorization',
+      tab: 'authorization',
+      complete: Boolean(authorizationQ.data?.configured),
+      helpTitle: 'Step 4 · Authorization',
+      helpText: 'Tell Nexyom how your backend calls the decision API or API gateway.',
+      helpSteps: ['Set your RBAC API URL and method (Middleware or Gateway).', 'Add a trusted resource resolver URL if using scoped resources.', 'Save configuration before running validation.'],
+      helpExample: 'Method: Middleware\nRBAC API URL: http://rbac-api:8000\nResolver URL: https://api.provai.example/internal/resolve-scope',
+      helpTip: 'Never trust client-supplied X-RBAC-Scope headers.',
+    },
+    {
+      label: 'Validate & activate',
+      tab: 'validation',
+      complete: Boolean(validationQ.data?.ready) && app.enforcementMode === 'Enforced',
+      helpTitle: 'Step 5 · Validate & activate',
+      helpText: 'Verify allow, deny, cross-scope, and revocation checks before switching to Enforced.',
+      helpSteps: ['Run each check on the Validation tab.', 'Start in Shadow mode to observe decisions without blocking traffic.', 'Switch to Enforced once all required checks pass.'],
+      helpExample: 'Disabled → Shadow (log only) → Enforced (block unauthorized)',
+      helpTip: 'Enforced mode fails closed if the resolver or DB is unreachable.',
+    },
   ]
 
   function handleSubmit(event: FormEvent) {
@@ -102,7 +144,8 @@ export function ApplicationPage() {
         title="Application Configuration"
         description="Configure the single protected application, validate backend connectivity, and integrate authorization enforcement."
         action={tab === 'general' ?
-          <div className="flex gap-2">
+          <div className="flex items-center gap-2">
+            <HelpTip title="Application setup" text="Save your backend URL and health endpoint first, then run Validate connection to confirm reachability." steps={['Fill Application Name, Environment, Backend Base URL, and Framework.', 'Click Save configuration.', 'Click Validate connection to test reachability.']} />
             <Button onClick={() => validate.mutate()} disabled={validate.isPending}><Plug size={15} />{validate.isPending ? 'Validating...' : 'Validate connection'}</Button>
             <Button variant="primary" onClick={handleSubmit} disabled={save.isPending}><Save size={15} />{save.isPending ? 'Saving...' : 'Save configuration'}</Button>
           </div> : undefined
@@ -114,10 +157,17 @@ export function ApplicationPage() {
       </div>
 
       <div className="surface mb-5 rounded-lg p-4">
-        <p className="mb-3 text-xs font-bold">Integration workflow · Configuration is not deployment</p>
-        <div className="grid gap-2 sm:grid-cols-3 xl:grid-cols-9">{workflow.map((step, index) => <button key={step.label} onClick={() => setTab(step.tab)} className="rounded-md border border-slate-200 p-2 text-left text-xs dark:border-slate-700">
-          <span className="muted">{index + 1}.</span> {step.label}<br /><span className={step.complete ? 'text-emerald-600' : 'muted'}>{step.complete ? 'Complete' : 'Pending'}</span>
-        </button>)}</div>
+        <p className="mb-3 flex items-center gap-2 text-xs font-bold">
+          Integration workflow · 5 steps
+          <HelpTip align="left" title="How onboarding works" text="Complete these 5 steps in order to connect, verify, and enforce RBAC for this application." steps={['App connection (backend health)', 'Authentication (IdP & OIDC client)', 'Credentials & integration kit', 'Authorization settings', 'Validate checks & activate enforcement']} />
+        </p>
+        <div className="grid gap-2 sm:grid-cols-5">{workflow.map((step, index) => <div key={step.label} role="button" tabIndex={0} onClick={() => setTab(step.tab)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') setTab(step.tab) }} className="cursor-pointer rounded-md border border-slate-200 p-2.5 text-left text-xs hover:border-blue-300 dark:border-slate-700">
+          <div className="flex items-start justify-between gap-1">
+            <span><span className="muted">{index + 1}.</span> {step.label}</span>
+            <HelpTip align={index >= 3 ? 'right' : 'left'} title={step.helpTitle} text={step.helpText} steps={step.helpSteps} example={step.helpExample} tip={step.helpTip} />
+          </div>
+          <span className={`mt-1 block ${step.complete ? 'text-emerald-600' : 'muted'}`}>{step.complete ? 'Complete' : 'Pending'}</span>
+        </div>)}</div>
       </div>
 
       {tab === 'general' && <>

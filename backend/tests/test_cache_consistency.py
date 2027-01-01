@@ -502,3 +502,293 @@ def test_pg_triggers_direct_sql_bulk_dml_cascades_and_shared_idp(monkeypatch):
                     assert rev_b3 == rev_b2 + 1
             finally:
                 fastapi_app.dependency_overrides.clear()
+
+# --- Merged from test_review_fixes.py ---
+
+"""Regression tests for the pre-onboarding RBAC review fixes (commit 75cc527)."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import access, directory, identity, operations, provisioning, rbac, scim
+from app.api.schemas import DecisionRequest, RecordPatch, RecordWrite
+from app.core.config import get_settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import (
+    Principal,
+    assert_actor_authority,
+    assert_actor_can_manage_user,
+    decode_token,
+    get_actor_authority_for_scope,
+)
+from app.models.central import Application, PlatformAuditLog
+from app.models.tenant import (
+    Action,
+    AuditEvent,
+    Group,
+    GroupRoleMapping,
+    Permission,
+    Policy,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserGroup,
+    UserRole,
+)
+from app.services import catalog, decisions
+from app.services.apisix import infer_resource_from_path
+from app.services.delegated_tokens import mint_delegated_token
+from app.services.identity_brokering import IdentityBroker
+
+
+@pytest.fixture()
+def _rf_tenant_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.fixture()
+def _rf_central_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def _rf_seed_two_orgs(db):
+    res = Resource(name="projects", description="Projects", status="Active", type="API")
+    act_r = Action(name="read", description="Read", status="Active", type="Action")
+    act_w = Action(name="write", description="Write", status="Active", type="Action")
+    st_org = ScopeType(name="Organization", resolver_key="org_id", hierarchy_order=1, inherit_permissions=True, type="Custom")
+    db.add_all([res, act_r, act_w, st_org])
+    db.flush()
+
+    ra_r = ResourceAction(resource_id=res.id, action_id=act_r.id)
+    ra_w = ResourceAction(resource_id=res.id, action_id=act_w.id)
+    scope_org = Scope(name="Organization", scope_type_id=st_org.id, inherit_permissions=True, type="Custom")
+    db.add_all([ra_r, ra_w, scope_org])
+    db.flush()
+
+    perm_r = Permission(name="projects:read", resource_action_id=ra_r.id, status="Active", type="Action")
+    perm_w = Permission(name="projects:write", resource_action_id=ra_w.id, status="Active", type="Action")
+    inst_a = ScopeInstance(scope_id=scope_org.id, value="org-a", display_name="Org A", inherit_from_parent=True)
+    inst_b = ScopeInstance(scope_id=scope_org.id, value="org-b", display_name="Org B", inherit_from_parent=True)
+
+    admin_role = Role(name="org-admin", status="Active", type="Custom", scope_access_mode="scoped")
+    member_role = Role(name="org-member", status="Active", type="Custom", scope_access_mode="scoped")
+    global_member_role = Role(name="global-member", status="Active", type="Custom", scope_access_mode="global")
+    pol_admin = Policy(
+        name="org_admin_caps",
+        effect="Allow",
+        type="Delegated",
+        status="Active",
+        priority=50,
+        unconditional=True,
+        oauth_scopes=["roles:assign", "policies:manage", "users:revoke", "users:add", "groups:manage", "roles:create"],
+    )
+    db.add_all([perm_r, perm_w, inst_a, inst_b, admin_role, member_role, global_member_role, pol_admin])
+    db.flush()
+
+    db.add_all([
+        RoleScope(role_id=admin_role.id, scope_id=scope_org.id),
+        RoleScope(role_id=member_role.id, scope_id=scope_org.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_w.id),
+        RolePermission(role_id=member_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=global_member_role.id, permission_id=perm_r.id),
+        RolePolicy(role_id=admin_role.id, policy_id=pol_admin.id),
+    ])
+    actor_user = User(subject="actor-ab", name="Admin A Member B", email="ab@test", status="Active", type="Human")
+    target_b = User(subject="target-b", name="Target B", email="tb@test", status="Active", type="Human")
+    target_a = User(subject="target-a", name="Target A", email="ta@test", status="Active", type="Human")
+    db.add_all([actor_user, target_b, target_a])
+    db.flush()
+
+    # Admin in org A, plain member in org B.
+    db.add_all([
+        RoleScopeAssignment(user_id=actor_user.id, role_id=admin_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=actor_user.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+        RoleScopeAssignment(user_id=target_a.id, role_id=member_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=target_b.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+    ])
+    db.commit()
+    return {
+        "actor": Principal(subject="actor-ab", email="ab@test", client_id=None, platform_admin=False, claims={}),
+        "actor_user": actor_user,
+        "target_a": target_a,
+        "target_b": target_b,
+        "inst_a": inst_a,
+        "inst_b": inst_b,
+        "scope_org": scope_org,
+        "admin_role": admin_role,
+        "member_role": member_role,
+        "global_member_role": global_member_role,
+        "res": res,
+        "act_r": act_r,
+    }
+
+
+def test_directory_record_sync_invalidates_cache_after_commit(_rf_tenant_db, monkeypatch):
+    order: list[str] = []
+    orig_commit = _rf_tenant_db.commit
+    monkeypatch.setattr(_rf_tenant_db, "commit", lambda: (order.append("commit"), orig_commit()))
+    monkeypatch.setattr(directory.cache, "invalidate_app", lambda app_id: order.append("invalidate"))
+    admin = Principal(subject="super-admin", email=None, client_id=None, platform_admin=True, claims={})
+
+    directory.record_sync(_rf_tenant_db, admin, "app-1", 1, 2, "directory:sync")
+    assert order == ["commit", "invalidate"]
+
+# --- Merged from test_enterprise_remediation.py ---
+
+"""Comprehensive security and enterprise readiness regression tests.
+
+Covers all master-prompt remediation items:
+- Same-assignment capability + permission + scope evaluation (prevents cross-role combination)
+- Super Admin role-name spoofing blocked on external IdPs and in production
+- Service account isolation & non-admin enforcement
+- Policy engine OAuth scope fail-closed (never trusts client context) and unknown scope rejection
+- Missing-attribute `ne` / `not_in` cannot widen access
+- Pure O(1) versioned cache invalidation + concurrent version race guard
+- Dynamic auth provider discovery (excludes CSV/Graph-only, never leaks secrets)
+- One-time initial platform admin bootstrap
+- Invitation lifecycle (token hashed, single-use, revoked user cannot regain access)
+- Multi-application isolation (provAI & nexyomAI with identical role names)
+- Lifecycle outbox durability & idempotency
+- Audit retention archival (>= 365 days, preserves append-only protection)
+- Complete audit CSV export & access-review export (> 100 records, zero truncation)
+- SCIM credential app binding & ID token rejection
+- APISIX config strips untrusted X-RBAC-Scope header
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import auth as auth_api, operations, scim
+from app.api.schemas import DecisionRequest
+from app.core.config import Settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import Principal, assert_actor_authority, decode_token, require_tenant_access
+from app.models.central import Application, IdentityProvider, PlatformRoleAssignment, UserInvitation
+from app.models.tenant import (
+    Action,
+    AuditArchive,
+    AuditEvent,
+    LifecycleOutbox,
+    Permission,
+    Policy,
+    PolicyCondition,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserRole,
+)
+from app.services import decisions, outbox
+from app.services.cache import PermissionCache
+from app.services.delegated_tokens import mint_delegated_token
+
+
+@pytest.fixture()
+def _er_tenant_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+@pytest.fixture()
+def _er_central_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_cache_o1_versioned_invalidation_and_race_guard():
+    store: dict[str, str] = {}
+    hashes: dict[str, dict[str, int]] = {}
+
+    class FakeRedis:
+        def get(self, k):
+            return store.get(k)
+
+        def setnx(self, k, v):
+            store.setdefault(k, v)
+
+        def setex(self, k, _ttl, v):
+            store[k] = v
+
+        def incr(self, k):
+            store[k] = str(int(store.get(k, "0")) + 1)
+            return int(store[k])
+
+        def hincrby(self, k, f, n):
+            hashes.setdefault(k, {})
+            hashes[k][f] = hashes[k].get(f, 0) + n
+
+        def scan_iter(self, *args, **kwargs):
+            raise AssertionError("invalidate_app must NOT scan Redis keys")
+
+    pc = PermissionCache()
+    pc.client = FakeRedis()
+    v1 = pc.current_version("app-1")
+    k1 = pc.key("app-1", "alice", "docs", "read", "", policy_version=v1)
+    assert k1.startswith("rbac:app-1:decision:v1:")
+    v2 = pc.invalidate_app("app-1")
+    assert v2 == 2
+    # Concurrent stale request with v1 MUST NOT repopulate cache!
+    assert pc.set_if_version("app-1", v1, k1, {"decision": "ALLOW"}) is False
+    # Fresh request with v2 succeeds!
+    k2 = pc.key("app-1", "alice", "docs", "read", "", policy_version=str(v2))
+    assert pc.set_if_version("app-1", str(v2), k2, {"decision": "DENY"}) is True

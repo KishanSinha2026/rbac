@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { api } from '../../lib/api'
 import { Badge, Button, Dialog, Loading, PageHeading } from '../../components/ui'
+import { HelpTip } from '../../components/HelpTip'
 import { SearchableSelect } from '../../components/SearchableSelect'
 import { useUI } from '../../app/store'
 import type { ScopeInstanceItem, ScopeTypeItem } from '../../lib/types'
@@ -455,6 +456,19 @@ export function ScopesPage() {
         eyebrow="Access boundaries"
         title="Scopes & Hierarchy"
         description="Build nested hierarchy levels (Organization → Team → Project) or create standalone custom scopes, then manage permissions, roles, policies, users, and groups."
+        action={
+          <HelpTip
+            title="Scopes & hierarchy"
+            text="Define where a role applies (e.g. org → project). Parent assignments inherit down to child scopes when inheritance is enabled."
+            steps={[
+              'Create Hierarchy Levels (e.g. org → project).',
+              'Add concrete scope instances (e.g. org-3 → proj-12).',
+              'Assign users or groups on Users & Groups with optional validFrom / validUntil.',
+            ]}
+            example={'org-3 (admin)\n  └── proj-12 (inherits admin; project_owner: alice)\n  └── proj-14 (inherits admin; project_user: bob)'}
+            tip="An admin of org-3 has zero access to org-4."
+          />
+        }
       />
 
       <div className="mb-5 flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-700">

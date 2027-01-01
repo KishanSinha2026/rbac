@@ -8,11 +8,13 @@ class KeycloakAdminClient:
     """Keycloak Admin REST API client with full pagination, authorization discovery, and realm policy management."""
 
     def __init__(self, url: str | None = None, realm: str | None = None, client_id: str | None = None, client_secret: str | None = None):
+        from app.services.keycloak_config import resolve_keycloak_config
         self.settings = get_settings()
-        self.base_url = (url or self.settings.keycloak_url).rstrip("/")
-        self.realm = realm or self.settings.keycloak_realm
-        self.client_id = client_id or self.settings.keycloak_admin_client_id
-        self.client_secret = client_secret if client_secret is not None else self.settings.keycloak_admin_client_secret
+        kc = resolve_keycloak_config()
+        self.base_url = (url or kc.url).rstrip("/")
+        self.realm = realm or kc.realm
+        self.client_id = client_id or kc.admin_client_id
+        self.client_secret = client_secret if client_secret is not None else kc.admin_client_secret
 
     def _token(self) -> str:
         if not self.client_secret:

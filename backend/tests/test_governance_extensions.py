@@ -219,3 +219,194 @@ def test_token_exchange_blocks_revoked_delegated_token(tenant_session):
             )
         assert rev_exc.value.status_code == 401
         assert "revoked" in str(rev_exc.value.detail).lower()
+
+# --- Merged from test_review_fixes.py ---
+
+"""Regression tests for the pre-onboarding RBAC review fixes (commit 75cc527)."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import access, directory, identity, operations, provisioning, rbac, scim
+from app.api.schemas import DecisionRequest, RecordPatch, RecordWrite
+from app.core.config import get_settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import (
+    Principal,
+    assert_actor_authority,
+    assert_actor_can_manage_user,
+    decode_token,
+    get_actor_authority_for_scope,
+)
+from app.models.central import Application, PlatformAuditLog
+from app.models.tenant import (
+    Action,
+    AuditEvent,
+    Group,
+    GroupRoleMapping,
+    Permission,
+    Policy,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserGroup,
+    UserRole,
+)
+from app.services import catalog, decisions
+from app.services.apisix import infer_resource_from_path
+from app.services.delegated_tokens import mint_delegated_token
+from app.services.identity_brokering import IdentityBroker
+
+
+@pytest.fixture()
+def _rf_tenant_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.fixture()
+def _rf_central_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def _rf_seed_two_orgs(db):
+    res = Resource(name="projects", description="Projects", status="Active", type="API")
+    act_r = Action(name="read", description="Read", status="Active", type="Action")
+    act_w = Action(name="write", description="Write", status="Active", type="Action")
+    st_org = ScopeType(name="Organization", resolver_key="org_id", hierarchy_order=1, inherit_permissions=True, type="Custom")
+    db.add_all([res, act_r, act_w, st_org])
+    db.flush()
+
+    ra_r = ResourceAction(resource_id=res.id, action_id=act_r.id)
+    ra_w = ResourceAction(resource_id=res.id, action_id=act_w.id)
+    scope_org = Scope(name="Organization", scope_type_id=st_org.id, inherit_permissions=True, type="Custom")
+    db.add_all([ra_r, ra_w, scope_org])
+    db.flush()
+
+    perm_r = Permission(name="projects:read", resource_action_id=ra_r.id, status="Active", type="Action")
+    perm_w = Permission(name="projects:write", resource_action_id=ra_w.id, status="Active", type="Action")
+    inst_a = ScopeInstance(scope_id=scope_org.id, value="org-a", display_name="Org A", inherit_from_parent=True)
+    inst_b = ScopeInstance(scope_id=scope_org.id, value="org-b", display_name="Org B", inherit_from_parent=True)
+
+    admin_role = Role(name="org-admin", status="Active", type="Custom", scope_access_mode="scoped")
+    member_role = Role(name="org-member", status="Active", type="Custom", scope_access_mode="scoped")
+    global_member_role = Role(name="global-member", status="Active", type="Custom", scope_access_mode="global")
+    pol_admin = Policy(
+        name="org_admin_caps",
+        effect="Allow",
+        type="Delegated",
+        status="Active",
+        priority=50,
+        unconditional=True,
+        oauth_scopes=["roles:assign", "policies:manage", "users:revoke", "users:add", "groups:manage", "roles:create"],
+    )
+    db.add_all([perm_r, perm_w, inst_a, inst_b, admin_role, member_role, global_member_role, pol_admin])
+    db.flush()
+
+    db.add_all([
+        RoleScope(role_id=admin_role.id, scope_id=scope_org.id),
+        RoleScope(role_id=member_role.id, scope_id=scope_org.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_w.id),
+        RolePermission(role_id=member_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=global_member_role.id, permission_id=perm_r.id),
+        RolePolicy(role_id=admin_role.id, policy_id=pol_admin.id),
+    ])
+    actor_user = User(subject="actor-ab", name="Admin A Member B", email="ab@test", status="Active", type="Human")
+    target_b = User(subject="target-b", name="Target B", email="tb@test", status="Active", type="Human")
+    target_a = User(subject="target-a", name="Target A", email="ta@test", status="Active", type="Human")
+    db.add_all([actor_user, target_b, target_a])
+    db.flush()
+
+    # Admin in org A, plain member in org B.
+    db.add_all([
+        RoleScopeAssignment(user_id=actor_user.id, role_id=admin_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=actor_user.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+        RoleScopeAssignment(user_id=target_a.id, role_id=member_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=target_b.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+    ])
+    db.commit()
+    return {
+        "actor": Principal(subject="actor-ab", email="ab@test", client_id=None, platform_admin=False, claims={}),
+        "actor_user": actor_user,
+        "target_a": target_a,
+        "target_b": target_b,
+        "inst_a": inst_a,
+        "inst_b": inst_b,
+        "scope_org": scope_org,
+        "admin_role": admin_role,
+        "member_role": member_role,
+        "global_member_role": global_member_role,
+        "res": res,
+        "act_r": act_r,
+    }
+
+
+def test_service_account_token_accepted_by_decode_token(_rf_tenant_db, monkeypatch):
+    import hashlib
+    sa = ServiceAccount(
+        name="SVC",
+        client_id="svc-test",
+        client_secret_hash=hashlib.sha256(b"s").hexdigest(),
+        allowed_audiences=[get_settings().keycloak_audience],
+        oauth_scopes=["decisions:check"],
+        status="Active",
+    )
+    _rf_tenant_db.add(sa)
+    _rf_tenant_db.commit()
+
+    token, _ = mint_delegated_token(
+        subject="svc-test",
+        audience=get_settings().keycloak_audience,
+        scopes=["decisions:check"],
+        token_type="service-account-token",
+        extra_claims={"service_account": True, "application_id": "app-1"},
+    )
+
+    @contextmanager
+    def fake_central():
+        yield None
+
+    @contextmanager
+    def fake_tenant_db(app_id, central):
+        yield _rf_tenant_db
+
+    monkeypatch.setattr("app.core.db.CentralSession", fake_central)
+    monkeypatch.setattr("app.services.tenants.ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1"))
+    monkeypatch.setattr("app.services.tenants.resolve_app_id", lambda app_id, central: app_id)
+    monkeypatch.setattr("app.services.tenants.tenant_db", fake_tenant_db)
+
+    principal = decode_token(token)
+    assert principal.subject == "svc-test"
+    assert principal.platform_admin is False
+    assert principal.claims.get("service_account") is True

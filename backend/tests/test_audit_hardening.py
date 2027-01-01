@@ -309,3 +309,644 @@ def test_disabled_mode_writes_observational_decision_and_audit(tenant_session):
     audits = tenant_session.scalars(select(AuditEvent)).all()
     assert len(decs) == 2 and all(d.enforcement_mode == "Disabled" for d in decs)
     assert len(audits) == 2 and all(a.metadata_json.get("observedOnly") is True for a in audits)
+
+
+# --- Consolidated from test_audit_compliance.py ---
+
+"""Real PostgreSQL integration tests for Fix 9:
+append-only UPDATE/DELETE/TRUNCATE protection, least-privilege runtime DB role,
+platform reset & app deletion preservation, deterministic 12-month retention & atomic archival,
+tamper detection, CSV formula injection prevention, audit isolation, durable deleted-IdP state,
+and shared IdP platform-level outbox queue surviving app removal.
+"""
+
+import csv
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import time
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import sessionmaker
+
+from app.api import applications as apps_api
+from app.api import identity as idp_api
+from app.api import operations as ops_api
+from app.core.audit import redact_sensitive
+from app.core.config import get_settings
+from app.core.db import get_central_db
+from app.core.security import Principal, _assert_idp_enabled, current_principal
+from app.main import app as fastapi_app
+from app.models.central import (
+    Application,
+    IdentityProvider,
+    PlatformAuditArchive,
+    PlatformAuditLog,
+    PlatformLifecycleOutbox,
+    RevokedIdentityProvider,
+)
+from app.models.tenant import AuditArchive, AuditEvent
+from app.services import audit_archive, outbox, tenants
+
+
+
+
+
+@pytest.mark.skipif(os.getenv("NEXYOM_INTEGRATION") != "1", reason="Requires real PostgreSQL")
+def test_audit_compliance_triggers_retention_archives_and_isolation(tmp_path, monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+
+    monkeypatch.setenv("AUDIT_ARCHIVE_DIR", str(tmp_path / "archives"))
+    settings = get_settings()
+    base_dir = Path(__file__).resolve().parents[1]
+    base_url = make_url(settings.central_database_url)
+    c_name = f"nexyom_aud_c_{uuid4().hex[:8]}"
+    c_url = base_url.set(database=c_name).render_as_string(hide_password=False)
+    admin_eng = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
+    c_eng = create_engine(c_url, pool_size=8, max_overflow=8)
+    old_c_env = os.environ.get("CENTRAL_DATABASE_URL")
+    created_dbs: list[str] = [c_name]
+    rt_role = f"nexyom_rt_{uuid4().hex[:6]}"
+    rt_pass = f"Rt!{uuid4().hex[:12]}"
+
+    try:
+        with admin_eng.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{c_name}"'))
+        os.environ["CENTRAL_DATABASE_URL"] = c_url
+        get_settings.cache_clear()
+        c_cfg = Config(str(base_dir / "alembic.ini"))
+        c_cfg.set_main_option("sqlalchemy.url", c_url.replace("%", "%%"))
+        command.upgrade(c_cfg, "head")
+        CSess = sessionmaker(bind=c_eng, expire_on_commit=False)
+        monkeypatch.setattr("app.core.db.CentralSession", CSess)
+
+        with CSess() as cdb:
+            app_a = Application(name="AuditA", slug="audit-a", owner_subject="admin", status="Active", type="Internal")
+            app_b = Application(name="AuditB", slug="audit-b", owner_subject="admin", status="Active", type="Internal")
+            cdb.add_all([app_a, app_b])
+            cdb.flush()
+            db_a = tenants.provision_database(app_a, cdb)
+            db_b = tenants.provision_database(app_b, cdb)
+            created_dbs.extend([db_a.database_name, db_b.database_name])
+            cdb.commit()
+            app_a_id, app_b_id = app_a.id, app_b.id
+            url_a = tenants.tenant_url(db_a.database_name)
+
+        eng_a = create_engine(url_a, pool_size=8, max_overflow=8)
+        ASess = sessionmaker(bind=eng_a, expire_on_commit=False)
+        try:
+            old_ts = datetime.now(timezone.utc) - timedelta(days=400)
+            recent_ts = datetime.now(timezone.utc) - timedelta(days=10)
+
+            with ASess() as db:
+                # Seed 2 old events (eligible for archive), 1 recent event, and 120 events for full export + CSV injection test.
+                db.add(AuditEvent(time=old_ts, actor="old-actor", action="auth:login", target="portal", result="Allowed", source="OIDC", category="Security", tenant_key="org-a", metadata_json=redact_sensitive({"clientSecret": "top-secret-123", "note": "Bearer eyJ.abc.def"})))
+                db.add(AuditEvent(time=old_ts + timedelta(seconds=10), actor="old-actor-2", action="=SUM(1,2)", target="+cmd|' /C calc'!A0", result="Denied", source="Test", category="Authorization", tenant_key="org-b"))
+                db.add(AuditEvent(time=recent_ts, actor="recent-actor", action="policy:update", target="p1", result="Changed", source="Admin API", category="RBAC", tenant_key="org-a"))
+                for i in range(120):
+                    db.add(AuditEvent(time=recent_ts + timedelta(seconds=i), actor=f"bulk-{i}", action="decision:check", target=f"r-{i}", result="Allowed", source="API", category="Authorization", tenant_key="org-a"))
+                db.commit()
+
+            # 22. Verify secrets and Bearer tokens are redacted in stored audit metadata.
+            with ASess() as db:
+                ev0 = db.scalar(select(AuditEvent).where(AuditEvent.actor == "old-actor"))
+                assert "top-secret-123" not in json.dumps(ev0.metadata_json)
+                assert "eyJ.abc.def" not in json.dumps(ev0.metadata_json)
+
+            # 1, 2, 3. Unauthorized UPDATE, DELETE, TRUNCATE rejected by PostgreSQL triggers!
+            with eng_a.connect() as conn:
+                with pytest.raises(DBAPIError):
+                    conn.execute(text("UPDATE audit_events SET result = 'Denied' WHERE actor = 'old-actor'"))
+                conn.rollback()
+                with pytest.raises(DBAPIError):
+                    conn.execute(text("DELETE FROM audit_events WHERE actor = 'old-actor'"))
+                conn.rollback()
+                with pytest.raises(DBAPIError):
+                    conn.execute(text("TRUNCATE TABLE audit_events"))
+                conn.rollback()
+
+            with c_eng.connect() as conn:
+                with pytest.raises(DBAPIError):
+                    conn.execute(text("TRUNCATE TABLE platform_audit_logs"))
+                conn.rollback()
+
+            # 4. Least-privilege runtime DB role CANNOT disable audit trigger or mutate/truncate audit_events!
+            with eng_a.connect() as conn:
+                conn.execute(text(f"CREATE ROLE {rt_role} LOGIN PASSWORD '{rt_pass}' NOSUPERUSER NOCREATEDB NOCREATEROLE"))
+                conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {rt_role}"))
+                conn.execute(text(f"GRANT SELECT, INSERT ON TABLE audit_events TO {rt_role}"))
+                conn.commit()
+            rt_url = make_url(url_a).set(username=rt_role, password=rt_pass)
+            rt_eng = create_engine(rt_url)
+            try:
+                with rt_eng.connect() as rconn:
+                    for sql in (
+                        "ALTER TABLE audit_events DISABLE TRIGGER ALL",
+                        "UPDATE audit_events SET result='Denied'",
+                        "DELETE FROM audit_events",
+                        "TRUNCATE TABLE audit_events",
+                    ):
+                        with pytest.raises(DBAPIError):
+                            rconn.execute(text(sql))
+                        rconn.rollback()
+            finally:
+                rt_eng.dispose()
+                with eng_a.connect() as conn:
+                    conn.execute(text(f"REVOKE ALL ON TABLE audit_events FROM {rt_role}"))
+                    conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {rt_role}"))
+                    conn.execute(text(f"DROP ROLE IF EXISTS {rt_role}"))
+                    conn.commit()
+
+            # 6. Application deactivation preserves audit history!
+            admin = Principal(subject="super-admin", email="admin@corp.example", client_id="ui", platform_admin=True, claims={"iss": "https://idp.test"})
+            with CSess() as cdb:
+                apps_api.deactivate_application(app_b_id, central=cdb, actor=admin)
+                assert cdb.get(Application, app_b_id).status == "Paused"
+                assert cdb.scalar(select(PlatformAuditLog).where(PlatformAuditLog.action == "application:deactivate")) is not None
+
+            # 7. Retention shorter than 12 months rejected (422)!
+            with pytest.raises(HTTPException) as exc:
+                audit_archive.archive_tenant_audit_events(ASess(), app_a_id, retention_days=180, actor_subject="admin")
+            assert exc.value.status_code == 422
+
+            # 15. Storage failure preserves original audit records!
+            orig_replace = os.replace
+            monkeypatch.setattr(audit_archive.os, "replace", lambda src, dst: (_ for _ in ()).throw(OSError("disk full")))
+            with ASess() as db:
+                before_count = db.execute(text("SELECT COUNT(*) FROM audit_events")).scalar()
+                with pytest.raises(OSError):
+                    audit_archive.archive_tenant_audit_events(db, app_a_id, retention_days=365, actor_subject="admin")
+                assert db.execute(text("SELECT COUNT(*) FROM audit_events")).scalar() == before_count
+            monkeypatch.setattr(audit_archive.os, "replace", orig_replace)
+
+            # 16. Interrupted archival leaves stale .tmp.* file which is cleaned up safely on next run!
+            app_dir = audit_archive.safe_archive_subdir(app_a_id)
+            stale_tmp = app_dir / "audit-old.jsonl.gz.tmp.123.deadbeef"
+            stale_tmp.write_bytes(b"partial")
+            old_mtime = time.time() - 7200
+            os.utime(stale_tmp, (old_mtime, old_mtime))
+
+            # 8, 9, 10, 12. Concurrent retention workers archive ONLY the 2 older records (window_key dedup)!
+            def _run_ret(_i: int) -> dict:
+                with ASess() as ws:
+                    return audit_archive.archive_tenant_audit_events(ws, app_a_id, retention_days=365, actor_subject=f"ret-{_i}")
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                ret_results = list(pool.map(_run_ret, range(4)))
+            assert sum(r.get("archived", 0) for r in ret_results) == 2
+            assert not stale_tmp.exists()
+
+            # 11. Repeated archival does NOT duplicate existing archives!
+            with ASess() as db:
+                rep = audit_archive.archive_tenant_audit_events(db, app_a_id, retention_days=365, actor_subject="admin")
+                assert rep["archived"] == 0 and rep["skippedWindows"] == 1
+                archives = db.scalars(select(AuditArchive)).all()
+                assert len(archives) == 1
+                arch = archives[0]
+                assert arch.record_count == 2
+                # Recent record within 12-month window remains in DB and NOT in archive!
+                raw_gz = Path(arch.storage_location).read_bytes()
+                assert hashlib.sha256(raw_gz).hexdigest() == arch.sha256_checksum
+                arch_lines = [json.loads(line) for line in gzip.decompress(raw_gz).decode("utf-8").splitlines() if line]
+                assert len(arch_lines) == 2
+                assert all(r["actor"] != "recent-actor" for r in arch_lines)
+
+            # 13, 14, 19, 20, 21. HTTP checks: checksum verification, tampered download rejection, >100 export, CSV injection, unauthorized download!
+            def override_central():
+                with CSess() as cs:
+                    yield cs
+
+            fastapi_app.dependency_overrides[get_central_db] = override_central
+            try:
+                client = TestClient(fastapi_app)
+                # 21. Unauthorized user cannot download archive -> 403
+                fastapi_app.dependency_overrides[current_principal] = lambda: Principal(subject="user", email="u@test", client_id="ui", platform_admin=False, claims={"iss": "https://idp.test"})
+                assert client.get(f"/api/v1/audit/archives/{arch.id}/download?appId={app_a_id}").status_code == 403
+
+                # 13. Authorized download succeeds + verifies SHA-256 + audits download
+                fastapi_app.dependency_overrides[current_principal] = lambda: admin
+                dl = client.get(f"/api/v1/audit/archives/{arch.id}/download?appId={app_a_id}")
+                assert dl.status_code == 200 and dl.headers["X-Archive-SHA256"] == arch.sha256_checksum
+
+                # 19 & 20. Full CSV export returns >100 records AND neutralizes formula injection!
+                exp = client.get(f"/api/v1/audit/export?appId={app_a_id}")
+                assert exp.status_code == 200
+                assert int(exp.headers["X-Total-Count"]) >= 123
+                parsed = list(csv.reader(io.StringIO(exp.text)))
+                assert any(row[6].startswith("'=SUM(1,2)") for row in parsed[1:])
+                assert any(row[7].startswith("'+cmd|") for row in parsed[1:])
+
+                # 14. Tampered archive file MUST be rejected with HTTP 500!
+                saved_bytes = Path(arch.storage_location).read_bytes()
+                Path(arch.storage_location).write_bytes(b"corrupted-bytes")
+                try:
+                    bad_dl = client.get(f"/api/v1/audit/archives/{arch.id}/download?appId={app_a_id}")
+                    assert bad_dl.status_code == 500
+                    listed = client.get(f"/api/v1/audit/archives?appId={app_a_id}").json()
+                    assert listed[0]["integrityOk"] is False
+                finally:
+                    Path(arch.storage_location).write_bytes(saved_bytes)
+            finally:
+                fastapi_app.dependency_overrides.clear()
+
+            # 23 & 24. Shared deleted IdP uses durable RevokedIdentityProvider + central PlatformLifecycleOutbox (survives audit archival & app removal)!
+            class DownBroker:
+                def delete(self, alias):
+                    raise RuntimeError("broker down")
+
+            monkeypatch.setattr(idp_api, "IdentityBroker", DownBroker)
+            monkeypatch.setattr(idp_api, "get_settings", lambda: SimpleNamespace(is_on_premises=False, keycloak_admin_client_secret="sec"))
+            with CSess() as cdb:
+                shared = IdentityProvider(
+                    name="Shared Deleted",
+                    alias="shared-del-idp",
+                    type="Other OIDC",
+                    protocol="OIDC",
+                    status="Active",
+                    application_id=None,
+                    config={"issuerUrl": "https://shared-del.example", "jwksUri": "https://shared-del.example/jwks", "clientId": "c1"},
+                )
+                cdb.add(shared)
+                cdb.commit()
+                sid = shared.id
+                del_res = idp_api.delete_provider(sid, central=cdb, actor=admin)
+                assert del_res["brokerCleanup"]["removed"] is False
+                assert cdb.scalar(select(RevokedIdentityProvider).where(RevokedIdentityProvider.alias == "shared-del-idp")) is not None
+                assert cdb.scalar(select(PlatformLifecycleOutbox).where(PlatformLifecycleOutbox.target_ref == "shared-del-idp")) is not None
+
+            # Deleted IdP remains blocked even with zero matching PlatformAuditLog rows!
+            with pytest.raises(HTTPException) as exc:
+                _assert_idp_enabled("https://shared-del.example", "shared-del-idp")
+            assert exc.value.status_code == 401
+
+            # 5. Platform compliance tables (RevokedIdentityProvider, PlatformLifecycleOutbox) persist and complete independently of applications!
+            with CSess() as cdb:
+                assert cdb.scalar(select(RevokedIdentityProvider).where(RevokedIdentityProvider.alias == "shared-del-idp")) is not None
+                assert cdb.scalar(select(PlatformLifecycleOutbox).where(PlatformLifecycleOutbox.target_ref == "shared-del-idp")) is not None
+
+            # Platform outbox retry completes cleanly even when broker was previously unavailable!
+            deleted_aliases: list[str] = []
+
+            class UpBroker:
+                def delete(self, alias):
+                    deleted_aliases.append(alias)
+
+            monkeypatch.setattr(outbox, "IdentityBroker", UpBroker)
+            with CSess() as cdb:
+                p_row = cdb.scalar(select(PlatformLifecycleOutbox).where(PlatformLifecycleOutbox.target_ref == "shared-del-idp"))
+                p_row.next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+                cdb.commit()
+                p_res = outbox.process_platform_outbox(cdb, actor_subject="platform-worker")
+                assert p_res["completed"] == 1
+                assert deleted_aliases == ["shared-del-idp"]
+        finally:
+            eng_a.dispose()
+    finally:
+        if old_c_env is None:
+            os.environ.pop("CENTRAL_DATABASE_URL", None)
+        else:
+            os.environ["CENTRAL_DATABASE_URL"] = old_c_env
+        get_settings.cache_clear()
+        c_eng.dispose()
+        with admin_eng.connect() as conn:
+            for dname in created_dbs:
+                conn.execute(text(f'DROP DATABASE IF EXISTS "{dname}" WITH (FORCE)'))
+        admin_eng.dispose()
+
+# --- Merged from test_review_fixes.py ---
+
+"""Regression tests for the pre-onboarding RBAC review fixes (commit 75cc527)."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import access, directory, identity, operations, provisioning, rbac, scim
+from app.api.schemas import DecisionRequest, RecordPatch, RecordWrite
+from app.core.config import get_settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import (
+    Principal,
+    assert_actor_authority,
+    assert_actor_can_manage_user,
+    decode_token,
+    get_actor_authority_for_scope,
+)
+from app.models.central import Application, PlatformAuditLog
+from app.models.tenant import (
+    Action,
+    AuditEvent,
+    Group,
+    GroupRoleMapping,
+    Permission,
+    Policy,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserGroup,
+    UserRole,
+)
+from app.services import catalog, decisions
+from app.services.apisix import infer_resource_from_path
+from app.services.delegated_tokens import mint_delegated_token
+from app.services.identity_brokering import IdentityBroker
+
+
+@pytest.fixture()
+def _rf_tenant_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.fixture()
+def _rf_central_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def _rf_seed_two_orgs(db):
+    res = Resource(name="projects", description="Projects", status="Active", type="API")
+    act_r = Action(name="read", description="Read", status="Active", type="Action")
+    act_w = Action(name="write", description="Write", status="Active", type="Action")
+    st_org = ScopeType(name="Organization", resolver_key="org_id", hierarchy_order=1, inherit_permissions=True, type="Custom")
+    db.add_all([res, act_r, act_w, st_org])
+    db.flush()
+
+    ra_r = ResourceAction(resource_id=res.id, action_id=act_r.id)
+    ra_w = ResourceAction(resource_id=res.id, action_id=act_w.id)
+    scope_org = Scope(name="Organization", scope_type_id=st_org.id, inherit_permissions=True, type="Custom")
+    db.add_all([ra_r, ra_w, scope_org])
+    db.flush()
+
+    perm_r = Permission(name="projects:read", resource_action_id=ra_r.id, status="Active", type="Action")
+    perm_w = Permission(name="projects:write", resource_action_id=ra_w.id, status="Active", type="Action")
+    inst_a = ScopeInstance(scope_id=scope_org.id, value="org-a", display_name="Org A", inherit_from_parent=True)
+    inst_b = ScopeInstance(scope_id=scope_org.id, value="org-b", display_name="Org B", inherit_from_parent=True)
+
+    admin_role = Role(name="org-admin", status="Active", type="Custom", scope_access_mode="scoped")
+    member_role = Role(name="org-member", status="Active", type="Custom", scope_access_mode="scoped")
+    global_member_role = Role(name="global-member", status="Active", type="Custom", scope_access_mode="global")
+    pol_admin = Policy(
+        name="org_admin_caps",
+        effect="Allow",
+        type="Delegated",
+        status="Active",
+        priority=50,
+        unconditional=True,
+        oauth_scopes=["roles:assign", "policies:manage", "users:revoke", "users:add", "groups:manage", "roles:create"],
+    )
+    db.add_all([perm_r, perm_w, inst_a, inst_b, admin_role, member_role, global_member_role, pol_admin])
+    db.flush()
+
+    db.add_all([
+        RoleScope(role_id=admin_role.id, scope_id=scope_org.id),
+        RoleScope(role_id=member_role.id, scope_id=scope_org.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_w.id),
+        RolePermission(role_id=member_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=global_member_role.id, permission_id=perm_r.id),
+        RolePolicy(role_id=admin_role.id, policy_id=pol_admin.id),
+    ])
+    actor_user = User(subject="actor-ab", name="Admin A Member B", email="ab@test", status="Active", type="Human")
+    target_b = User(subject="target-b", name="Target B", email="tb@test", status="Active", type="Human")
+    target_a = User(subject="target-a", name="Target A", email="ta@test", status="Active", type="Human")
+    db.add_all([actor_user, target_b, target_a])
+    db.flush()
+
+    # Admin in org A, plain member in org B.
+    db.add_all([
+        RoleScopeAssignment(user_id=actor_user.id, role_id=admin_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=actor_user.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+        RoleScopeAssignment(user_id=target_a.id, role_id=member_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=target_b.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+    ])
+    db.commit()
+    return {
+        "actor": Principal(subject="actor-ab", email="ab@test", client_id=None, platform_admin=False, claims={}),
+        "actor_user": actor_user,
+        "target_a": target_a,
+        "target_b": target_b,
+        "inst_a": inst_a,
+        "inst_b": inst_b,
+        "scope_org": scope_org,
+        "admin_role": admin_role,
+        "member_role": member_role,
+        "global_member_role": global_member_role,
+        "res": res,
+        "act_r": act_r,
+    }
+
+
+def test_audit_records_are_append_only_and_default_retention_is_365_days(_rf_tenant_db, _rf_central_db):
+    ev = AuditEvent(actor="a", action="test:op", target="t", result="Allowed", source="Test", category="RBAC")
+    _rf_tenant_db.add(ev)
+    _rf_tenant_db.commit()
+
+    ev.result = "Denied"
+    with pytest.raises(RuntimeError, match="append-only"):
+        _rf_tenant_db.flush()
+    _rf_tenant_db.rollback()
+
+    _rf_tenant_db.delete(ev)
+    with pytest.raises(RuntimeError, match="append-only"):
+        _rf_tenant_db.flush()
+    _rf_tenant_db.rollback()
+
+    pev = PlatformAuditLog(actor_subject="a", action="idp:update", target="entra", result="Changed")
+    _rf_central_db.add(pev)
+    _rf_central_db.commit()
+    _rf_central_db.delete(pev)
+    with pytest.raises(RuntimeError, match="append-only"):
+        _rf_central_db.flush()
+    _rf_central_db.rollback()
+
+    admin = Principal(subject="a", email=None, client_id=None, platform_admin=True, claims={})
+    assert operations.get_platform_settings(central=_rf_central_db, actor=admin)["auditRetention"] == "365 days"
+
+
+def test_stored_90_day_retention_upgraded_and_enforced(_rf_central_db):
+    from app.api.schemas import SettingsWrite
+    from app.models.central import PlatformSetting
+
+    _rf_central_db.add(PlatformSetting(key="platform", value={"organization": "Nexyom", "region": "US East", "defaultDecision": "Deny", "sessionMinutes": 60, "syncFrequency": "Hourly", "emailAlerts": True, "auditRetention": "90 days"}))
+    _rf_central_db.commit()
+
+    admin = Principal(subject="super-admin", email=None, client_id=None, platform_admin=True, claims={})
+    assert operations.get_platform_settings(central=_rf_central_db, actor=admin)["auditRetention"] == "365 days"
+
+    with pytest.raises(HTTPException) as exc:
+        operations.update_platform_settings(
+            SettingsWrite(organization="Nexyom", region="US East", defaultDecision="Deny", sessionMinutes=60, syncFrequency="Hourly", emailAlerts=True, auditRetention="90 days"),
+            central=_rf_central_db,
+            actor=admin,
+        )
+    assert exc.value.status_code == 422
+
+# --- Merged from test_enterprise_remediation.py ---
+
+"""Comprehensive security and enterprise readiness regression tests.
+
+Covers all master-prompt remediation items:
+- Same-assignment capability + permission + scope evaluation (prevents cross-role combination)
+- Super Admin role-name spoofing blocked on external IdPs and in production
+- Service account isolation & non-admin enforcement
+- Policy engine OAuth scope fail-closed (never trusts client context) and unknown scope rejection
+- Missing-attribute `ne` / `not_in` cannot widen access
+- Pure O(1) versioned cache invalidation + concurrent version race guard
+- Dynamic auth provider discovery (excludes CSV/Graph-only, never leaks secrets)
+- One-time initial platform admin bootstrap
+- Invitation lifecycle (token hashed, single-use, revoked user cannot regain access)
+- Multi-application isolation (provAI & nexyomAI with identical role names)
+- Lifecycle outbox durability & idempotency
+- Audit retention archival (>= 365 days, preserves append-only protection)
+- Complete audit CSV export & access-review export (> 100 records, zero truncation)
+- SCIM credential app binding & ID token rejection
+- APISIX config strips untrusted X-RBAC-Scope header
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import auth as auth_api, operations, scim
+from app.api.schemas import DecisionRequest
+from app.core.config import Settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import Principal, assert_actor_authority, decode_token, require_tenant_access
+from app.models.central import Application, IdentityProvider, PlatformRoleAssignment, UserInvitation
+from app.models.tenant import (
+    Action,
+    AuditArchive,
+    AuditEvent,
+    LifecycleOutbox,
+    Permission,
+    Policy,
+    PolicyCondition,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserRole,
+)
+from app.services import decisions, outbox
+from app.services.cache import PermissionCache
+from app.services.delegated_tokens import mint_delegated_token
+
+
+@pytest.fixture()
+def _er_tenant_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+@pytest.fixture()
+def _er_central_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_audit_retention_archive_and_complete_export_over_100_records(_er_central_db, _er_tenant_db, monkeypatch):
+    app_rec = Application(name="nexyomAI", slug="nexyomai", owner_subject="admin", status="Active", type="Internal")
+    _er_central_db.add(app_rec)
+    _er_central_db.commit()
+
+    old_time = datetime.now(timezone.utc) - timedelta(days=400)
+    for i in range(135):
+        _er_tenant_db.add(AuditEvent(
+            time=old_time if i < 10 else datetime.now(timezone.utc),
+            actor=f"actor-{i}",
+            action="test:action",
+            target=f"target-{i}",
+            result="Allowed",
+            source="Test",
+            category="Authorization",
+        ))
+    _er_tenant_db.commit()
+
+    @contextmanager
+    def fake__er_tenant_db(app_id, central):
+        yield _er_tenant_db
+
+    monkeypatch.setattr(operations, "tenant_db", fake__er_tenant_db)
+    monkeypatch.setattr(operations, "resolve_app_id", lambda aid, c, **kw: app_rec.id)
+
+    admin = Principal(subject="admin", email="admin@test", client_id="ui", platform_admin=True, claims={})
+    export_resp = operations.export_audit_logs(appId=app_rec.id, central=_er_central_db, actor=admin)
+    assert export_resp.headers["X-Total-Count"] == "135"
+    lines = export_resp.body.decode("utf-8").strip().splitlines()
+    assert len(lines) == 136  # header + 135 rows
+
+    # Archival records manifest without deleting append-only audit rows
+    arch = operations.run_audit_retention_archive(appId=app_rec.id, retentionDays=365, central=_er_central_db, actor=admin)
+    assert arch["archived"] == 10
+    assert arch["checksum"]
+    assert _er_tenant_db.query(AuditArchive).count() == 1
+    assert _er_tenant_db.query(AuditEvent).count() == 136  # 135 + 1 retention audit event

@@ -12,13 +12,13 @@ from datetime import datetime, timezone
 from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.db import get_central_db
 from app.core.security import Principal, decode_token, decrypt
 from app.models.central import IdentityProvider
-from app.models.tenant import AuditEvent, Group, User, UserGroup
+from app.models.tenant import AuditEvent, Group, User, UserGroup, UserIdentity
 from app.services.cache import cache
 from app.services.identity_correlation import find_correlated_user, link_verified_identity
 from app.services.tenants import ensure_primary_application, tenant_db
@@ -38,12 +38,23 @@ def _require_scim_auth(
         raise HTTPException(status_code=401, detail="SCIM bearer token required")
 
     # 1. Check dedicated SCIM 2.0 provider bearer token (constant-time compare)
+    # Match protocol='SCIM', type='SCIM 2.0', or providers with provisioning explicitly enabled.
     scim_idps = central.scalars(
-        select(IdentityProvider).where(IdentityProvider.type == "SCIM 2.0", IdentityProvider.status == "Active")
+        select(IdentityProvider).where(
+            or_(
+                IdentityProvider.protocol == "SCIM",
+                IdentityProvider.type == "SCIM 2.0",
+                IdentityProvider.supports_provisioning.is_(True),
+            ),
+            IdentityProvider.status == "Active",
+        )
     ).all()
     for idp in scim_idps:
         if idp.encrypted_api_token:
-            expected = decrypt(idp.encrypted_api_token)
+            try:
+                expected = decrypt(idp.encrypted_api_token)
+            except Exception:
+                continue
             if expected and hmac.compare_digest(presented, expected):
                 claims: dict[str, Any] = {"scope": "scim", "scim_provider_alias": idp.alias}
                 if getattr(idp, "application_id", None):
@@ -130,6 +141,50 @@ def schemas(actor: Principal = Depends(_require_scim_auth)):
     }
 
 
+def _is_scim_token(actor: Principal) -> bool:
+    return bool((actor.claims or {}).get("scim_provider_alias"))
+
+
+def _parse_scim_eq_filter(raw_filter: str) -> tuple[str, str] | None:
+    """Parse RFC 7644 simple equality filters, including complex paths like emails[type eq "work"].value eq "a@b.com"."""
+    text = (raw_filter or "").strip()
+    if not text:
+        return None
+    m_str = re.match(
+        r'^(emails\[[^\]]+\]\.value|userName|emails\.value|email|externalId|displayName|id)\s+eq\s+"([^"]*)"$',
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m_str:
+        return m_str.group(1).lower(), m_str.group(2).strip().lower()
+    m_bool = re.match(r'^(active)\s+eq\s+(true|false)$', text, flags=re.IGNORECASE)
+    if m_bool:
+        return "active", m_bool.group(2).lower()
+    return ("__unsupported__", "")
+
+
+def _get_scoped_user(db: Session, user_id: str, actor: Principal) -> tuple[User, str | None]:
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    conn_alias = _scim_provider_alias(actor)
+    identity = db.scalar(
+        select(UserIdentity).where(UserIdentity.user_id == user.id, UserIdentity.provider_alias == conn_alias)
+    )
+    if _is_scim_token(actor) and identity is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user, identity.external_id if identity else None
+
+
+def _get_scoped_group(db: Session, group_id: str, actor: Principal) -> Group:
+    group = db.get(Group, group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found")
+    if _is_scim_token(actor) and group.external_source != _scim_provider_alias(actor):
+        raise HTTPException(status_code=404, detail="Group not found")
+    return group
+
+
 @router.get("/Users")
 def list_scim_users(
     filter: str | None = Query(default=None),
@@ -142,23 +197,32 @@ def list_scim_users(
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
     conn_alias = _scim_provider_alias(actor)
     with tenant_db(app_id, central) as db:
-        from app.models.tenant import UserIdentity
         rows = db.scalars(select(User).order_by(User.created_at.asc())).all()
         ext_by_uid = {
             ui.user_id: ui.external_id
             for ui in db.scalars(select(UserIdentity).where(UserIdentity.provider_alias == conn_alias, UserIdentity.external_id.is_not(None))).all()
         }
         # Restrict listing strictly to users linked to this SCIM connection when called with a dedicated SCIM credential.
-        if (actor.claims or {}).get("scim_provider_alias"):
+        if _is_scim_token(actor):
             rows = [u for u in rows if u.id in ext_by_uid]
         if filter:
-            fl = filter.lower()
-            if 'eq "' in fl:
-                val = filter.split('"', 2)[1].strip().lower()
-                if "username" in fl or "email" in fl:
+            parsed = _parse_scim_eq_filter(filter)
+            if parsed:
+                attr, val = parsed
+                if attr in {"username", "email", "emails.value"} or attr.startswith("emails["):
                     rows = [u for u in rows if (u.email or "").lower() == val or (ext_by_uid.get(u.id) or "").lower() == val]
-                elif "externalid" in fl:
+                elif attr == "externalid":
                     rows = [u for u in rows if (ext_by_uid.get(u.id) or "").lower() == val]
+                elif attr == "id":
+                    rows = [u for u in rows if u.id.lower() == val]
+                elif attr == "active":
+                    want = val == "true"
+                    rows = [
+                        u for u in rows
+                        if (u.status == "Active" and not getattr(u, "deleted_in_source", False) and not getattr(u, "access_revoked", False)) == want
+                    ]
+                else:
+                    rows = []
         total = len(rows)
         page = rows[startIndex - 1 : startIndex - 1 + count]
         return {
@@ -245,6 +309,7 @@ def create_scim_user(
                 user.deleted_in_source = True
                 user.access_revoked = True
                 user.revoked_reason = "scim:deactivated"
+                user.revoked_at = datetime.now(timezone.utc)
             db.add(user)
         else:
             user.name = full_name
@@ -273,46 +338,100 @@ def create_scim_user(
         return _scim_user(user, external_id=ext_id)
 
 
+def _apply_user_active_flag(user: User, is_active: bool) -> None:
+    if not is_active:
+        user.status = "Paused"
+        user.deleted_in_source = True
+        user.access_revoked = True
+        if not user.revoked_reason:
+            user.revoked_reason = "scim:deactivated"
+            user.revoked_at = datetime.now(timezone.utc)
+    else:
+        user.deleted_in_source = False
+        # Only clear revocation if it was caused by SCIM deactivation (never override admin emergency revoke).
+        if getattr(user, "revoked_reason", None) == "scim:deactivated":
+            user.access_revoked = False
+            user.revoked_reason = None
+            user.revoked_at = None
+        if not getattr(user, "access_revoked", False):
+            user.status = "Active"
+
+
+def _set_name_part(user: User, part: str, value: str) -> None:
+    parts = (user.name or "").split(" ", 1)
+    given = parts[0] if parts else ""
+    family = parts[1] if len(parts) > 1 else ""
+    if part == "given":
+        given = value.strip()
+    else:
+        family = value.strip()
+    combined = f"{given} {family}".strip()
+    if combined:
+        user.name = combined
+
+
 @router.get("/Users/{user_id}")
 def get_scim_user(user_id: str, x_nexyom_app_id: str = Header(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(_require_scim_auth)):
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
     with tenant_db(app_id, central) as db:
-        user = db.get(User, user_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-        return _scim_user(user)
+        user, ext_id = _get_scoped_user(db, user_id, actor)
+        return _scim_user(user, external_id=ext_id)
 
 
 @router.patch("/Users/{user_id}")
 def patch_scim_user(user_id: str, body: SCIMPatchOp, x_nexyom_app_id: str = Header(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(_require_scim_auth)):
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
+    conn_alias = _scim_provider_alias(actor)
     with tenant_db(app_id, central) as db:
-        user = db.get(User, user_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
+        user, ext_id = _get_scoped_user(db, user_id, actor)
         for op in body.Operations:
-            path = str(op.get("path") or "").lower()
+            path = str(op.get("path") or "").strip().lower()
             val = op.get("value")
-            if path == "active" or (not path and isinstance(val, dict) and "active" in val):
-                is_active = _parse_scim_bool(val["active"] if isinstance(val, dict) else val, True)
-                if not is_active:
-                    user.status = "Paused"
-                    user.deleted_in_source = True
-                    user.access_revoked = True
-                    if not user.revoked_reason:
-                        user.revoked_reason = "scim:deactivated"
-                        user.revoked_at = datetime.now(timezone.utc)
-                else:
-                    user.deleted_in_source = False
-                    # Only clear revocation if it was caused by SCIM deactivation (never override admin emergency revoke).
-                    if getattr(user, "revoked_reason", None) == "scim:deactivated":
-                        user.access_revoked = False
-                        user.revoked_reason = None
-                        user.revoked_at = None
-                    if not getattr(user, "access_revoked", False):
-                        user.status = "Active"
-            if path == "name.formatted" and isinstance(val, str):
-                user.name = val
+            if not path and isinstance(val, dict):
+                if "active" in val:
+                    _apply_user_active_flag(user, _parse_scim_bool(val["active"], True))
+                if isinstance(val.get("userName"), str) and "@" in val["userName"]:
+                    user.email = val["userName"].strip()
+                if isinstance(val.get("name"), dict):
+                    nobj = val["name"]
+                    if isinstance(nobj.get("formatted"), str) and nobj["formatted"].strip():
+                        user.name = nobj["formatted"].strip()
+                    else:
+                        if isinstance(nobj.get("givenName"), str):
+                            _set_name_part(user, "given", nobj["givenName"])
+                        if isinstance(nobj.get("familyName"), str):
+                            _set_name_part(user, "family", nobj["familyName"])
+                if isinstance(val.get("emails"), list):
+                    primary = next((e.get("value") for e in val["emails"] if isinstance(e, dict) and e.get("value")), None)
+                    if primary:
+                        user.email = str(primary).strip()
+                if isinstance(val.get("externalId"), str) and val["externalId"].strip():
+                    ext_id = val["externalId"].strip()
+                    ident = db.scalar(select(UserIdentity).where(UserIdentity.user_id == user.id, UserIdentity.provider_alias == conn_alias))
+                    if ident:
+                        ident.external_id = ext_id
+                continue
+            if path == "active":
+                _apply_user_active_flag(user, _parse_scim_bool(val, True))
+            elif path == "name.formatted" and isinstance(val, str) and val.strip():
+                user.name = val.strip()
+            elif path == "name.givenname" and isinstance(val, str):
+                _set_name_part(user, "given", val)
+            elif path == "name.familyname" and isinstance(val, str):
+                _set_name_part(user, "family", val)
+            elif path == "username" and isinstance(val, str) and "@" in val:
+                user.email = val.strip()
+            elif (path == "emails" and isinstance(val, list)):
+                primary = next((e.get("value") for e in val if isinstance(e, dict) and e.get("value")), None)
+                if primary:
+                    user.email = str(primary).strip()
+            elif path.startswith("emails[") and path.endswith("].value") and isinstance(val, str) and val.strip():
+                user.email = val.strip()
+            elif path == "externalid" and isinstance(val, str) and val.strip():
+                ext_id = val.strip()
+                ident = db.scalar(select(UserIdentity).where(UserIdentity.user_id == user.id, UserIdentity.provider_alias == conn_alias))
+                if ident:
+                    ident.external_id = ext_id
         user.last_synced_at = datetime.now(timezone.utc)
         db.add(AuditEvent(actor=actor.subject, action="scim:user-patch", target=user.id, result="Changed", source="SCIM 2.0", category="DirectorySync"))
         db.commit()
@@ -320,16 +439,14 @@ def patch_scim_user(user_id: str, body: SCIMPatchOp, x_nexyom_app_id: str = Head
             cache.invalidate_app(app_id)
         except Exception:
             pass
-        return _scim_user(user)
+        return _scim_user(user, external_id=ext_id)
 
 
 @router.delete("/Users/{user_id}", status_code=204)
 def delete_scim_user(user_id: str, x_nexyom_app_id: str = Header(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(_require_scim_auth)):
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
     with tenant_db(app_id, central) as db:
-        user = db.get(User, user_id)
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
+        user, _ = _get_scoped_user(db, user_id, actor)
         user.status = "Paused"
         user.deleted_in_source = True
         if not getattr(user, "access_revoked", False):
@@ -346,22 +463,55 @@ def delete_scim_user(user_id: str, x_nexyom_app_id: str = Header(default=""), ce
 
 
 @router.get("/Groups")
-def list_scim_groups(x_nexyom_app_id: str = Header(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(_require_scim_auth)):
+def list_scim_groups(
+    filter: str | None = Query(default=None),
+    startIndex: int = Query(default=1, ge=1),
+    count: int = Query(default=100, ge=1, le=200),
+    x_nexyom_app_id: str = Header(default=""),
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(_require_scim_auth),
+):
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
+    conn_alias = _scim_provider_alias(actor)
     with tenant_db(app_id, central) as db:
         groups = db.scalars(select(Group).order_by(Group.name.asc())).all()
+        if _is_scim_token(actor):
+            groups = [g for g in groups if g.external_source == conn_alias]
+        if filter:
+            parsed = _parse_scim_eq_filter(filter)
+            if parsed:
+                attr, val = parsed
+                if attr == "displayname":
+                    groups = [g for g in groups if (g.name or "").lower() == val]
+                elif attr == "externalid":
+                    groups = [g for g in groups if (g.external_id or "").lower() == val]
+                elif attr == "id":
+                    groups = [g for g in groups if g.id.lower() == val]
+                else:
+                    groups = []
+        total = len(groups)
+        page = groups[startIndex - 1 : startIndex - 1 + count]
         resources = []
-        for g in groups:
+        for g in page:
             ugs = db.scalars(select(UserGroup).where(UserGroup.group_id == g.id)).all()
             members = [{"value": ug.user_id} for ug in ugs]
             resources.append(_scim_group(g, members))
         return {
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-            "totalResults": len(resources),
-            "startIndex": 1,
+            "totalResults": total,
+            "startIndex": startIndex,
             "itemsPerPage": len(resources),
             "Resources": resources,
         }
+
+
+@router.get("/Groups/{group_id}")
+def get_scim_group(group_id: str, x_nexyom_app_id: str = Header(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(_require_scim_auth)):
+    app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
+    with tenant_db(app_id, central) as db:
+        group = _get_scoped_group(db, group_id, actor)
+        ugs = db.scalars(select(UserGroup).where(UserGroup.group_id == group.id)).all()
+        return _scim_group(group, [{"value": ug.user_id} for ug in ugs])
 
 
 @router.post("/Groups", status_code=201)
@@ -398,9 +548,7 @@ def create_scim_group(payload: dict[str, Any], x_nexyom_app_id: str = Header(def
 def patch_scim_group(group_id: str, body: SCIMPatchOp, x_nexyom_app_id: str = Header(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(_require_scim_auth)):
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
     with tenant_db(app_id, central) as db:
-        group = db.get(Group, group_id)
-        if not group:
-            raise HTTPException(status_code=404, detail="Group not found")
+        group = _get_scoped_group(db, group_id, actor)
         for op in body.Operations:
             kind = str(op.get("op") or "").lower()
             raw_path = str(op.get("path") or "")
@@ -456,9 +604,7 @@ def patch_scim_group(group_id: str, body: SCIMPatchOp, x_nexyom_app_id: str = He
 def delete_scim_group(group_id: str, x_nexyom_app_id: str = Header(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(_require_scim_auth)):
     app_id = _resolve_scim_app_id(central, actor, x_nexyom_app_id)
     with tenant_db(app_id, central) as db:
-        group = db.get(Group, group_id)
-        if not group:
-            raise HTTPException(status_code=404, detail="Group not found")
+        group = _get_scoped_group(db, group_id, actor)
         group.status = "Paused"
         group.deleted_in_source = True
         db.add(AuditEvent(actor=actor.subject, action="scim:group-delete", target=group.id, result="Changed", source="SCIM 2.0", category="DirectorySync"))

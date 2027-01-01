@@ -271,3 +271,100 @@ def test_multi_app_provai_and_nexyomai_isolation(monkeypatch):
             for dname in created_dbs:
                 conn.execute(text(f'DROP DATABASE IF EXISTS "{dname}" WITH (FORCE)'))
         admin_eng.dispose()
+
+# --- Merged from test_enterprise_remediation.py ---
+
+"""Comprehensive security and enterprise readiness regression tests.
+
+Covers all master-prompt remediation items:
+- Same-assignment capability + permission + scope evaluation (prevents cross-role combination)
+- Super Admin role-name spoofing blocked on external IdPs and in production
+- Service account isolation & non-admin enforcement
+- Policy engine OAuth scope fail-closed (never trusts client context) and unknown scope rejection
+- Missing-attribute `ne` / `not_in` cannot widen access
+- Pure O(1) versioned cache invalidation + concurrent version race guard
+- Dynamic auth provider discovery (excludes CSV/Graph-only, never leaks secrets)
+- One-time initial platform admin bootstrap
+- Invitation lifecycle (token hashed, single-use, revoked user cannot regain access)
+- Multi-application isolation (provAI & nexyomAI with identical role names)
+- Lifecycle outbox durability & idempotency
+- Audit retention archival (>= 365 days, preserves append-only protection)
+- Complete audit CSV export & access-review export (> 100 records, zero truncation)
+- SCIM credential app binding & ID token rejection
+- APISIX config strips untrusted X-RBAC-Scope header
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import auth as auth_api, operations, scim
+from app.api.schemas import DecisionRequest
+from app.core.config import Settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import Principal, assert_actor_authority, decode_token, require_tenant_access
+from app.models.central import Application, IdentityProvider, PlatformRoleAssignment, UserInvitation
+from app.models.tenant import (
+    Action,
+    AuditArchive,
+    AuditEvent,
+    LifecycleOutbox,
+    Permission,
+    Policy,
+    PolicyCondition,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserRole,
+)
+from app.services import decisions, outbox
+from app.services.cache import PermissionCache
+from app.services.delegated_tokens import mint_delegated_token
+
+
+@pytest.fixture()
+def _er_tenant_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+@pytest.fixture()
+def _er_central_db():
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+def test_cross_application_boundary_enforced_even_in_single_mode():
+    p_app_a = Principal(subject="u1", email="u1@test", client_id="c1", platform_admin=False, claims={"application_id": "app-provai"})
+    with pytest.raises(HTTPException) as exc:
+        require_tenant_access("app-nexyomai", p_app_a)
+    assert exc.value.status_code == 403
+    require_tenant_access("app-provai", p_app_a)

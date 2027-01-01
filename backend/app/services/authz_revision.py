@@ -25,7 +25,7 @@ AUTHZ_AFFECTING_TENANT_TABLES: frozenset[str] = frozenset({
     "user_identities",
     "groups",
     "user_groups",
-    "roles",
+    "application_access_roles",
     "resources",
     "actions",
     "resource_actions",
@@ -35,7 +35,7 @@ AUTHZ_AFFECTING_TENANT_TABLES: frozenset[str] = frozenset({
     "scopes",
     "scope_types",
     "scope_instances",
-    "role_scope_assignments",
+    "user_role_assignments",
     "group_role_mappings",
     "group_role_scope_assignments",
     "role_scopes",
@@ -43,7 +43,7 @@ AUTHZ_AFFECTING_TENANT_TABLES: frozenset[str] = frozenset({
     "role_policies",
     "policy_conditions",
     "resource_endpoints",
-    "provisioning_rules",
+    "external_role_mappings",
     "external_access_grants",
     "service_accounts",
     "revoked_tokens",
@@ -270,15 +270,21 @@ def compute_decision_ttl(
     if not user:
         return default_ttl
 
-    expiries: list[datetime] = []
+    boundaries: list[datetime] = []
     for row in db.scalars(select(UserRole).where(UserRole.user_id == user.id, UserRole.status == "Active")).all():
-        exp = _as_utc(row.expires_at)
+        vf = _as_utc(getattr(row, "valid_from", None))
+        if vf is not None:
+            boundaries.append(vf)
+        exp = _as_utc(getattr(row, "valid_until", row.expires_at))
         if exp is not None:
-            expiries.append(exp)
+            boundaries.append(exp)
     for row in db.scalars(select(RoleScopeAssignment).where(RoleScopeAssignment.user_id == user.id, RoleScopeAssignment.status == "Active")).all():
-        exp = _as_utc(row.expires_at)
+        vf = _as_utc(getattr(row, "valid_from", None))
+        if vf is not None:
+            boundaries.append(vf)
+        exp = _as_utc(getattr(row, "valid_until", row.expires_at))
         if exp is not None:
-            expiries.append(exp)
+            boundaries.append(exp)
     gids = list(db.scalars(
         select(UserGroup.group_id)
         .join(Group, Group.id == UserGroup.group_id)
@@ -286,18 +292,24 @@ def compute_decision_ttl(
     ).all())
     if gids:
         for row in db.scalars(select(GroupRoleMapping).where(GroupRoleMapping.group_id.in_(gids), GroupRoleMapping.status == "Active")).all():
-            exp = _as_utc(row.expires_at)
+            vf = _as_utc(getattr(row, "valid_from", None))
+            if vf is not None:
+                boundaries.append(vf)
+            exp = _as_utc(getattr(row, "valid_until", row.expires_at))
             if exp is not None:
-                expiries.append(exp)
+                boundaries.append(exp)
         for row in db.scalars(select(GroupRoleScopeAssignment).where(GroupRoleScopeAssignment.group_id.in_(gids), GroupRoleScopeAssignment.status == "Active")).all():
-            exp = _as_utc(row.expires_at)
+            vf = _as_utc(getattr(row, "valid_from", None))
+            if vf is not None:
+                boundaries.append(vf)
+            exp = _as_utc(getattr(row, "valid_until", row.expires_at))
             if exp is not None:
-                expiries.append(exp)
+                boundaries.append(exp)
 
-    future_expiries = [e for e in expiries if e > now]
-    if not future_expiries:
+    future_boundaries = [e for e in boundaries if e > now]
+    if not future_boundaries:
         return default_ttl
-    earliest = min(future_expiries)
+    earliest = min(future_boundaries)
     remaining = int((earliest - now).total_seconds())
     if remaining <= 0:
         return 0

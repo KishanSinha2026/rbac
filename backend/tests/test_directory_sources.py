@@ -197,6 +197,116 @@ def test_scim_server_auth_and_user_group_lifecycle(monkeypatch):
         app.dependency_overrides.clear()
 
 
+def test_scim_entra_filters_patch_attrs_bad_token_resilience_and_isolation(monkeypatch):
+    monkeypatch.setenv("FERNET_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    from app.core.config import get_settings
+    get_settings.cache_clear()
+    CSess, TSess = _make_dbs(monkeypatch, scim_api)
+    token_a = "scim-token-conn-a"
+    token_b = "scim-token-conn-b"
+    with CSess() as cs:
+        cs.add_all([
+            # Corrupted token row must NOT break auth for valid SCIM providers
+            IdentityProvider(
+                name="Broken SCIM",
+                alias="broken-scim",
+                type="SCIM 2.0",
+                protocol="SCIM",
+                deployment_mode="on-premises",
+                status="Active",
+                application_id="primary",
+                encrypted_api_token="not-valid-fernet-ciphertext",
+            ),
+            # Entra ID row using supports_provisioning=True + protocol='OIDC'
+            IdentityProvider(
+                name="Entra Prov",
+                alias="entra-a",
+                type="Microsoft Entra ID",
+                protocol="OIDC",
+                supports_provisioning=True,
+                deployment_mode="on-premises",
+                status="Active",
+                application_id="primary",
+                encrypted_api_token=encrypt(token_a),
+            ),
+            IdentityProvider(
+                name="SCIM B",
+                alias="scim-b",
+                type="SCIM 2.0",
+                protocol="SCIM",
+                deployment_mode="on-premises",
+                status="Active",
+                application_id="primary",
+                encrypted_api_token=encrypt(token_b),
+            ),
+        ])
+        cs.commit()
+
+    def override_central():
+        with CSess() as cs:
+            yield cs
+
+    app.dependency_overrides[get_central_db] = override_central
+    try:
+        client = TestClient(app)
+        hdr_a = {"Authorization": f"Bearer {token_a}"}
+        hdr_b = {"Authorization": f"Bearer {token_b}"}
+
+        created = client.post(
+            "/api/v1/scim/v2/Users",
+            headers=hdr_a,
+            json={"userName": "alice@corp.local", "externalId": "entra-oid-1", "name": {"givenName": "Alice", "familyName": "Old"}, "active": True},
+        )
+        assert created.status_code == 201
+        uid = created.json()["id"]
+
+        # Complex RFC 7644 emails filter (previously broke split('"'))
+        by_email = client.get('/api/v1/scim/v2/Users?filter=emails[type eq "work"].value eq "alice@corp.local"', headers=hdr_a)
+        assert by_email.status_code == 200 and by_email.json()["totalResults"] == 1
+        assert by_email.json()["Resources"][0]["id"] == uid
+
+        # Unsupported filter must fail closed (0 results), not return every user
+        unknown = client.get('/api/v1/scim/v2/Users?filter=department eq "Sales"', headers=hdr_a)
+        assert unknown.status_code == 200 and unknown.json()["totalResults"] == 0
+
+        # Entra-style PATCH attributes (familyName, email, dict-without-path)
+        patched = client.patch(
+            f"/api/v1/scim/v2/Users/{uid}",
+            headers=hdr_a,
+            json={
+                "Operations": [
+                    {"op": "replace", "path": "name.familyName", "value": "New"},
+                    {"op": "replace", "path": 'emails[type eq "work"].value', "value": "alice.new@corp.local"},
+                    {"op": "replace", "value": {"externalId": "entra-oid-1-updated"}},
+                ]
+            },
+        )
+        assert patched.status_code == 200
+        assert patched.json()["name"]["formatted"] == "Alice New"
+        assert patched.json()["emails"][0]["value"] == "alice.new@corp.local"
+        assert patched.json()["externalId"] == "entra-oid-1-updated"
+
+        # Group filter & GET /Groups/{id}
+        grp = client.post("/api/v1/scim/v2/Groups", headers=hdr_a, json={"displayName": "Entra Eng", "externalId": "grp-oid-1", "members": [{"value": uid}]})
+        assert grp.status_code == 201
+        gid = grp.json()["id"]
+        assert client.get(f"/api/v1/scim/v2/Groups/{gid}", headers=hdr_a).status_code == 200
+        grp_filtered = client.get('/api/v1/scim/v2/Groups?filter=displayName eq "Entra Eng"', headers=hdr_a)
+        assert grp_filtered.status_code == 200 and grp_filtered.json()["totalResults"] == 1
+        grp_miss = client.get('/api/v1/scim/v2/Groups?filter=displayName eq "Other"', headers=hdr_a)
+        assert grp_miss.status_code == 200 and grp_miss.json()["totalResults"] == 0
+
+        # Cross-connection isolation: SCIM B MUST NOT see, patch, or delete A's users or groups
+        assert client.get(f"/api/v1/scim/v2/Users/{uid}", headers=hdr_b).status_code == 404
+        assert client.patch(f"/api/v1/scim/v2/Users/{uid}", headers=hdr_b, json={"Operations": [{"op": "replace", "path": "active", "value": False}]}).status_code == 404
+        assert client.delete(f"/api/v1/scim/v2/Users/{uid}", headers=hdr_b).status_code == 404
+        assert client.get("/api/v1/scim/v2/Groups", headers=hdr_b).json()["totalResults"] == 0
+        assert client.get(f"/api/v1/scim/v2/Groups/{gid}", headers=hdr_b).status_code == 404
+        assert client.delete(f"/api/v1/scim/v2/Groups/{gid}", headers=hdr_b).status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_keycloak_separate_admin_secret_and_never_serialized(monkeypatch):
     monkeypatch.setenv("FERNET_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
     from app.core.config import get_settings
@@ -302,3 +412,452 @@ def test_oidc_manual_endpoints_and_saml_cert_validation():
     assert ok_saml["success"] is True
     assert ok_saml["acsUrl"] == "https://rbac.example.com/broker/corp/endpoint"
 
+# --- Merged from test_review_fixes.py ---
+
+"""Regression tests for the pre-onboarding RBAC review fixes (commit 75cc527)."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import access, directory, identity, operations, provisioning, rbac, scim
+from app.api.schemas import DecisionRequest, RecordPatch, RecordWrite
+from app.core.config import get_settings
+from app.core.db import CentralBase, TenantBase
+from app.core.security import (
+    Principal,
+    assert_actor_authority,
+    assert_actor_can_manage_user,
+    decode_token,
+    get_actor_authority_for_scope,
+)
+from app.models.central import Application, PlatformAuditLog
+from app.models.tenant import (
+    Action,
+    AuditEvent,
+    Group,
+    GroupRoleMapping,
+    Permission,
+    Policy,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserGroup,
+    UserRole,
+)
+from app.services import catalog, decisions
+from app.services.apisix import infer_resource_from_path
+from app.services.delegated_tokens import mint_delegated_token
+from app.services.identity_brokering import IdentityBroker
+
+
+@pytest.fixture()
+def _rf_tenant_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.fixture()
+def _rf_central_db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def _rf_seed_two_orgs(db):
+    res = Resource(name="projects", description="Projects", status="Active", type="API")
+    act_r = Action(name="read", description="Read", status="Active", type="Action")
+    act_w = Action(name="write", description="Write", status="Active", type="Action")
+    st_org = ScopeType(name="Organization", resolver_key="org_id", hierarchy_order=1, inherit_permissions=True, type="Custom")
+    db.add_all([res, act_r, act_w, st_org])
+    db.flush()
+
+    ra_r = ResourceAction(resource_id=res.id, action_id=act_r.id)
+    ra_w = ResourceAction(resource_id=res.id, action_id=act_w.id)
+    scope_org = Scope(name="Organization", scope_type_id=st_org.id, inherit_permissions=True, type="Custom")
+    db.add_all([ra_r, ra_w, scope_org])
+    db.flush()
+
+    perm_r = Permission(name="projects:read", resource_action_id=ra_r.id, status="Active", type="Action")
+    perm_w = Permission(name="projects:write", resource_action_id=ra_w.id, status="Active", type="Action")
+    inst_a = ScopeInstance(scope_id=scope_org.id, value="org-a", display_name="Org A", inherit_from_parent=True)
+    inst_b = ScopeInstance(scope_id=scope_org.id, value="org-b", display_name="Org B", inherit_from_parent=True)
+
+    admin_role = Role(name="org-admin", status="Active", type="Custom", scope_access_mode="scoped")
+    member_role = Role(name="org-member", status="Active", type="Custom", scope_access_mode="scoped")
+    global_member_role = Role(name="global-member", status="Active", type="Custom", scope_access_mode="global")
+    pol_admin = Policy(
+        name="org_admin_caps",
+        effect="Allow",
+        type="Delegated",
+        status="Active",
+        priority=50,
+        unconditional=True,
+        oauth_scopes=["roles:assign", "policies:manage", "users:revoke", "users:add", "groups:manage", "roles:create"],
+    )
+    db.add_all([perm_r, perm_w, inst_a, inst_b, admin_role, member_role, global_member_role, pol_admin])
+    db.flush()
+
+    db.add_all([
+        RoleScope(role_id=admin_role.id, scope_id=scope_org.id),
+        RoleScope(role_id=member_role.id, scope_id=scope_org.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=admin_role.id, permission_id=perm_w.id),
+        RolePermission(role_id=member_role.id, permission_id=perm_r.id),
+        RolePermission(role_id=global_member_role.id, permission_id=perm_r.id),
+        RolePolicy(role_id=admin_role.id, policy_id=pol_admin.id),
+    ])
+    actor_user = User(subject="actor-ab", name="Admin A Member B", email="ab@test", status="Active", type="Human")
+    target_b = User(subject="target-b", name="Target B", email="tb@test", status="Active", type="Human")
+    target_a = User(subject="target-a", name="Target A", email="ta@test", status="Active", type="Human")
+    db.add_all([actor_user, target_b, target_a])
+    db.flush()
+
+    # Admin in org A, plain member in org B.
+    db.add_all([
+        RoleScopeAssignment(user_id=actor_user.id, role_id=admin_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=actor_user.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+        RoleScopeAssignment(user_id=target_a.id, role_id=member_role.id, scope_instance_id=inst_a.id, status="Active"),
+        RoleScopeAssignment(user_id=target_b.id, role_id=member_role.id, scope_instance_id=inst_b.id, status="Active"),
+    ])
+    db.commit()
+    return {
+        "actor": Principal(subject="actor-ab", email="ab@test", client_id=None, platform_admin=False, claims={}),
+        "actor_user": actor_user,
+        "target_a": target_a,
+        "target_b": target_b,
+        "inst_a": inst_a,
+        "inst_b": inst_b,
+        "scope_org": scope_org,
+        "admin_role": admin_role,
+        "member_role": member_role,
+        "global_member_role": global_member_role,
+        "res": res,
+        "act_r": act_r,
+    }
+
+
+def test_scim_bool_string_reenable_no_email_merge_and_group_filter_remove_replace(_rf_tenant_db, monkeypatch):
+    @contextmanager
+    def fake_tenant_db(app_id, central):
+        yield _rf_tenant_db
+
+    monkeypatch.setattr(scim, "ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1"))
+    monkeypatch.setattr(scim, "tenant_db", fake_tenant_db)
+    monkeypatch.setattr(scim.cache, "invalidate_app", lambda app_id: None)
+    actor = Principal(subject="scim:idp", email=None, client_id="idp", platform_admin=True, claims={"application_id": "app-1"})
+
+    # Existing user with same email MUST NOT be merged by email.
+    existing = User(subject="orig-sub", name="Orig", email="shared@test", status="Active", type="Human")
+    _rf_tenant_db.add(existing)
+    _rf_tenant_db.commit()
+
+    created = scim.create_scim_user(
+        {"externalId": "new-sub", "userName": "new-sub", "emails": [{"value": "shared@test"}], "active": "False"},
+        central=None,
+        actor=actor,
+    )
+    assert created["id"] != existing.id
+    assert created["active"] is False
+
+    # Re-enabling a SCIM-deactivated user restores active status!
+    reenabled = scim.patch_scim_user(
+        created["id"],
+        scim.SCIMPatchOp(Operations=[{"op": "replace", "path": "active", "value": "true"}]),
+        central=None,
+        actor=actor,
+    )
+    assert reenabled["active"] is True
+
+    # Group filter remove & replace
+    u2 = scim.create_scim_user({"externalId": "u2-sub", "userName": "u2", "active": True}, central=None, actor=actor)
+    grp = scim.create_scim_group({"displayName": "SCIM Team", "members": [{"value": created["id"]}, {"value": u2["id"]}]}, central=None, actor=actor)
+    assert len(grp["members"]) == 2
+
+    # Remove via RFC 7644 filter path
+    after_remove = scim.patch_scim_group(
+        grp["id"],
+        scim.SCIMPatchOp(Operations=[{"op": "remove", "path": f'members[value eq "{created["id"]}"]'}]),
+        central=None,
+        actor=actor,
+    )
+    assert [m["value"] for m in after_remove["members"]] == [u2["id"]]
+
+    # Replace members removes old members not listed
+    after_replace = scim.patch_scim_group(
+        grp["id"],
+        scim.SCIMPatchOp(Operations=[{"op": "replace", "path": "members", "value": [{"value": created["id"]}]}]),
+        central=None,
+        actor=actor,
+    )
+    assert [m["value"] for m in after_replace["members"]] == [created["id"]]
+
+
+def test_saml_metadata_only_keeps_signature_validation_enabled():
+    rep, _, _ = IdentityBroker(admin=SimpleNamespace()).prepare_saml(
+        alias="corp-saml",
+        name="Corp SAML",
+        config={"metadataUrl": "https://idp.example.com/metadata.xml"},
+        status="Active",
+    )
+    assert rep["config"]["validateSignature"] == "true"
+
+
+def test_incremental_sync_preserves_unchanged_group_members(_rf_tenant_db):
+    u1 = User(subject="u-1", name="Alice", email="a@test", status="Active", type="Human", external_source="ldap")
+    u2 = User(subject="u-2", name="Bob", email="b@test", status="Active", type="Human", external_source="ldap")
+    g = Group(external_id="g-1", name="Eng", status="Active", type="Synced", external_source="ldap")
+    _rf_tenant_db.add_all([u1, u2, g])
+    _rf_tenant_db.flush()
+    from app.models.tenant import UserIdentity
+    _rf_tenant_db.add_all([
+        UserIdentity(user_id=u1.id, provider_alias="ldap", external_id="u-1"),
+        UserIdentity(user_id=u2.id, provider_alias="ldap", external_id="u-2"),
+        UserGroup(user_id=u1.id, group_id=g.id),
+        UserGroup(user_id=u2.id, group_id=g.id),
+    ])
+    _rf_tenant_db.commit()
+
+    directory.sync_selected_groups(
+        _rf_tenant_db,
+        [{"id": "g-1", "name": "Eng"}],
+        {"g-1": [{"id": "u-1", "name": "Alice", "email": "a@test", "enabled": True}]},
+        source_name="ldap",
+        preserve_missing_members=True,
+    )
+    _rf_tenant_db.commit()
+    remaining = _rf_tenant_db.scalars(select(UserGroup.user_id).where(UserGroup.group_id == g.id)).all()
+    assert set(remaining) == {u1.id, u2.id}
+
+
+def test_entra_test_connection_succeeds_without_organization_permission(monkeypatch):
+    from app.services.directory_connectors import EntraIDConnector
+
+    connector = EntraIDConnector(config={"tenantId": "test-tenant-id", "clientId": "client-123"}, client_secret="secret")
+    monkeypatch.setattr(connector, "_get_token", lambda client: "fake-token")
+
+    class FakeResp:
+        def __init__(self, status_code, payload=None):
+            self.status_code = status_code
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, url, headers=None):
+            if "/users" in url:
+                return FakeResp(200, {"value": [{"id": "u-1"}]})
+            if "/groups" in url:
+                return FakeResp(200, {"value": [{"id": "g-1"}]})
+            if "/organization" in url:
+                return FakeResp(403)
+            return FakeResp(404)
+
+    monkeypatch.setattr("app.services.directory_connectors._client", lambda verify_tls=True: FakeClient())
+    result = connector.test_connection()
+    assert result["success"] is True
+    assert "skipped" in result["message"].lower()
+
+
+def test_entra_synced_user_correlates_by_oid_not_pairwise_sub(_rf_tenant_db):
+    from app.services.identity_correlation import find_correlated_user, link_verified_identity
+
+    ctx = _rf_seed_two_orgs(_rf_tenant_db)
+    entra_oid = "11111111-2222-3333-4444-555555555555"
+    pairwise_sub = "pairwise-sub-for-separate-sso-app"
+    entra_iss = "https://login.microsoftonline.com/test-tenant/v2.0"
+
+    synced_user = User(subject=entra_oid, name="Entra Test User", email="entra@test", status="Active", type="Human", external_source="entra_id")
+    _rf_tenant_db.add(synced_user)
+    _rf_tenant_db.flush()
+    link_verified_identity(_rf_tenant_db, synced_user, provider_alias="entra_id", tenant_id="test-tenant", external_id=entra_oid)
+    _rf_tenant_db.add(UserRole(user_id=synced_user.id, role_id=ctx["global_member_role"].id, assigned_by="admin", status="Active"))
+    _rf_tenant_db.commit()
+
+    # Login correlation finds the SAME synced user via oid even though sub differs!
+    found = find_correlated_user(
+        _rf_tenant_db,
+        subject=pairwise_sub,
+        issuer=entra_iss,
+        external_id=entra_oid,
+        provider_alias="entra_id",
+    )
+    assert found is not None and found.id == synced_user.id
+
+    # Decision evaluation resolves the synced user via verified_external_id (oid) and allows access!
+    res = decisions.evaluate(
+        _rf_tenant_db,
+        DecisionRequest(appId="primary", principal=pairwise_sub, resource="projects", action="read"),
+        verified_issuer=entra_iss,
+        verified_external_id=entra_oid,
+    )
+    assert res.decision == "ALLOW"
+
+# --- Merged from test_remaining_gaps.py ---
+
+"""Regression tests for remaining RBAC hardening gaps:
+- Valid-but-unauthorized scope spoofing
+- Cross-scope delegation & group membership escalation
+- Dynamic middleware Disabled / Shadow / Enforced / 503 outage behavior
+- Synthetic 10,000-user & 100-group directory sync (zero truncation, zero duplicates)
+- Server-side GET /assignments search, filtering, and pagination
+- Effective access explanation & user offboarding reviewSummary
+"""
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import sessionmaker
+
+from app.api import access, directory, rbac
+from app.api.schemas import DecisionRequest
+from app.core.db import TenantBase
+from app.core.security import Principal
+from app.models.tenant import (
+    Action,
+    Group,
+    GroupRoleMapping,
+    GroupRoleScopeAssignment,
+    Permission,
+    Policy,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    RolePolicy,
+    RoleScope,
+    RoleScopeAssignment,
+    Scope,
+    ScopeInstance,
+    User,
+    UserGroup,
+    UserRole,
+)
+from app.services import decisions
+
+
+@pytest.fixture
+def _rg_tenant_session():
+    engine = create_engine("sqlite:///:memory:")
+    TenantBase.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    with SessionLocal() as session:
+        yield session
+    engine.dispose()
+
+
+def _rg_seed_orgs(db):
+    res = Resource(name="projects", status="Active", type="Domain")
+    act_read = Action(name="read", status="Active", type="Standard")
+    act_del = Action(name="delete", status="Active", type="Standard")
+    scope_org = Scope(name="Organization", status="Active", type="Custom", inherit_permissions=True)
+    scope_prj = Scope(name="Project", status="Active", type="Custom", inherit_permissions=True)
+    db.add_all([res, act_read, act_del, scope_org, scope_prj])
+    db.flush()
+    link_read = ResourceAction(resource_id=res.id, action_id=act_read.id)
+    link_del = ResourceAction(resource_id=res.id, action_id=act_del.id)
+    db.add_all([link_read, link_del])
+    db.flush()
+    perm_read = Permission(name="projects:read", resource_action_id=link_read.id, status="Active", type="Action")
+    perm_del = Permission(name="projects:delete", resource_action_id=link_del.id, status="Active", type="Action")
+    db.add_all([perm_read, perm_del])
+    db.flush()
+
+    role_reader = Role(name="org-reader", status="Active", type="Custom", scope_access_mode="scoped")
+    role_admin = Role(name="org-power", status="Active", type="Custom", scope_access_mode="scoped")
+    db.add_all([role_reader, role_admin])
+    db.flush()
+    db.add(RolePermission(role_id=role_reader.id, permission_id=perm_read.id))
+    db.add(RolePermission(role_id=role_admin.id, permission_id=perm_read.id))
+    db.add(RolePermission(role_id=role_admin.id, permission_id=perm_del.id))
+    db.add_all([
+        RoleScope(role_id=role_reader.id, scope_id=scope_org.id),
+        RoleScope(role_id=role_reader.id, scope_id=scope_prj.id),
+        RoleScope(role_id=role_admin.id, scope_id=scope_org.id),
+        RoleScope(role_id=role_admin.id, scope_id=scope_prj.id),
+    ])
+
+    inst_a = ScopeInstance(scope_id=scope_org.id, value="org-a", display_name="Org A", inherit_from_parent=True)
+    inst_b = ScopeInstance(scope_id=scope_org.id, value="org-b", display_name="Org B", inherit_from_parent=True)
+    db.add_all([inst_a, inst_b])
+    db.flush()
+    inst_a1 = ScopeInstance(scope_id=scope_prj.id, value="prj-a1", display_name="Prj A1", parent_id=inst_a.id, inherit_from_parent=True)
+    db.add(inst_a1)
+    db.flush()
+    return role_reader, role_admin, inst_a, inst_a1, inst_b
+
+
+def test_directory_sync_10000_users_and_100_groups_no_duplicates(_rg_tenant_session):
+    num_groups = 100
+    num_users = 10000
+    groups = [{"id": f"grp-{g}", "name": f"Group {g}"} for g in range(num_groups)]
+    members_by_group = {
+        f"grp-{g}": [
+            {
+                "id": f"usr-{g * 100 + i}",
+                "username": f"user_{g * 100 + i}",
+                "email": f"user_{g * 100 + i}@corp.test",
+                "firstName": "User",
+                "lastName": str(g * 100 + i),
+                "enabled": True,
+            }
+            for i in range(100)
+        ]
+        for g in range(num_groups)
+    }
+
+    summary1 = directory.sync_selected_groups(_rg_tenant_session, groups, members_by_group, source_name="keycloak")
+    _rg_tenant_session.commit()
+    assert summary1 == (num_groups, num_users)
+    assert _rg_tenant_session.scalar(select(func.count(Group.id))) == num_groups
+    assert _rg_tenant_session.scalar(select(func.count(User.id))) == num_users
+    assert _rg_tenant_session.scalar(select(func.count(UserGroup.id))) == num_users
+
+    # Repeating sync must produce zero duplicates
+    directory.sync_selected_groups(_rg_tenant_session, groups, members_by_group, source_name="keycloak")
+    _rg_tenant_session.commit()
+    assert _rg_tenant_session.scalar(select(func.count(Group.id))) == num_groups
+    assert _rg_tenant_session.scalar(select(func.count(User.id))) == num_users
+    assert _rg_tenant_session.scalar(select(func.count(UserGroup.id))) == num_users

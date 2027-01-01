@@ -5,7 +5,7 @@ from app.core.db import CentralBase, TenantBase
 
 def test_requested_tables_are_in_separate_metadata():
     assert {"applications", "application_databases", "platform_users", "identity_providers", "platform_audit_logs"}.issubset(CentralBase.metadata.tables)
-    assert {"users", "groups", "roles", "permissions", "resources", "actions", "policies", "authorization_decisions"}.issubset(TenantBase.metadata.tables)
+    assert {"users", "groups", "application_access_roles", "permissions", "role_permissions", "user_role_assignments", "external_role_mappings", "resources", "actions", "policies", "authorization_decisions"}.issubset(TenantBase.metadata.tables)
     assert "users" not in CentralBase.metadata.tables
     assert "applications" not in TenantBase.metadata.tables
 
