@@ -861,3 +861,60 @@ def test_directory_sync_10000_users_and_100_groups_no_duplicates(_rg_tenant_sess
     assert _rg_tenant_session.scalar(select(func.count(Group.id))) == num_groups
     assert _rg_tenant_session.scalar(select(func.count(User.id))) == num_users
     assert _rg_tenant_session.scalar(select(func.count(UserGroup.id))) == num_users
+
+
+def test_directory_sync_scope_groups_only_and_users_only(monkeypatch):
+    monkeypatch.setenv("FERNET_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    from app.core.config import get_settings
+    get_settings.cache_clear()
+    CSess, TSess = _make_dbs(monkeypatch, directory_api)
+    with CSess() as cs:
+        cs.add(IdentityProvider(
+            name="Test Entra",
+            alias="test-entra",
+            type="Microsoft Entra ID",
+            protocol="OIDC",
+            deployment_mode="on-premises",
+            status="Active",
+            application_id="app-1",
+            config={"tenantId": "tid-1", "clientId": "cid-1"},
+            encrypted_secret=encrypt("secret"),
+        ))
+        cs.commit()
+
+    monkeypatch.setattr(directory_api, "get_settings", lambda: SimpleNamespace(is_on_premises=True, issuer="https://issuer.test"))
+    fake_payload = {
+        "groups": [{"id": "g-1", "name": "Data-Eng"}],
+        "users": [{"id": "u-1", "name": "Alice", "email": "alice@test", "enabled": True}],
+        "memberships": {"g-1": [{"id": "u-1", "name": "Alice", "email": "alice@test", "enabled": True}]},
+        "complete": True,
+        "errors": [],
+    }
+    monkeypatch.setattr(
+        directory_api,
+        "build_directory_connector",
+        lambda *args, **kwargs: SimpleNamespace(cfg={"tenantId": "tid-1"}, fetch_directory=lambda: fake_payload),
+    )
+
+    actor = Principal(subject="admin", email="admin@test", client_id="t", platform_admin=True, claims={})
+    with CSess() as cs:
+        # 1. Groups-only sync MUST NOT create users or memberships
+        r_groups = directory_api.sync_directory("app-1", directory_api.DirectorySyncRequest(source="auto", scope="groups"), cs, actor)
+        assert r_groups["scope"] == "groups"
+        assert r_groups["groups"] == 1
+        assert r_groups["users"] == 0
+        with TSess() as ts:
+            assert ts.scalar(select(func.count(Group.id))) == 1
+            assert ts.scalar(select(func.count(User.id))) == 0
+            assert ts.scalar(select(func.count(UserGroup.id))) == 0
+
+        # 2. Users-only sync MUST NOT create/modify groups (or memberships)
+        fake_payload["groups"].append({"id": "g-2", "name": "Should-Not-Sync"})
+        r_users = directory_api.sync_directory("app-1", directory_api.DirectorySyncRequest(source="auto", scope="users"), cs, actor)
+        assert r_users["scope"] == "users"
+        assert r_users["groups"] == 0
+        assert r_users["users"] == 1
+        with TSess() as ts:
+            assert ts.scalar(select(func.count(Group.id))) == 1
+            assert ts.scalar(select(func.count(User.id))) == 1
+            assert ts.scalar(select(func.count(UserGroup.id))) == 0

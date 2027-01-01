@@ -145,8 +145,8 @@ export const api = {
   saveSecurityPolicies: (payload: Record<string, unknown>) => request<Record<string, unknown>>('/identity/security-policies', { method: 'PUT', body: json(payload) }),
 
   // Directory Sync
-  syncDirectory: (_appId = 'primary', opts?: { source?: string; incremental?: boolean; reconcileDeleted?: boolean }) =>
-    request<{ status: string; source?: string; groups?: number; users?: number; disabled?: number; imported: number }>('/directory/sync', { method: 'POST', body: json(opts || { source: 'auto', incremental: false, reconcileDeleted: true }) }),
+  syncDirectory: (_appId = 'primary', opts?: { source?: string; scope?: 'all' | 'users' | 'groups'; incremental?: boolean; reconcileDeleted?: boolean }) =>
+    request<{ status: string; source?: string; scope?: string; groups?: number; users?: number; disabled?: number; imported: number }>('/directory/sync', { method: 'POST', body: json(opts || { source: 'auto', scope: 'all', incremental: false, reconcileDeleted: true }) }),
   syncRoles: () => request<{ status: string; created: number; skipped: number; total: number }>('/directory/sync-roles', { method: 'POST' }),
   directorySyncHistory: () => request<SyncHistoryItem[]>('/directory/sync-history'),
   availableKeycloakGroups: (_appId = 'primary') => request<{ id: string; name: string; selected: boolean }[]>('/directory/available-groups'),

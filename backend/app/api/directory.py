@@ -53,6 +53,7 @@ class DirectorySyncRequest(BaseModel):
     ] = "auto"
     incremental: bool = False
     reconcileDeleted: bool = True
+    scope: Literal["all", "users", "groups"] = "all"
 
 
 class CsvImportRequest(BaseModel):
@@ -81,6 +82,38 @@ def _directory_ad_guid(source_user: dict, source_name: str) -> str | None:
     attributes = source_user.get("attributes") or {}
     raw = attributes.get("ad_object_guid") or attributes.get("objectGUID")
     return normalize_ad_guid(raw[0] if isinstance(raw, list) and raw else raw)
+
+
+def _sync_groups_only(db: Session, sources: list[dict], source_name: str) -> int:
+    """Create or update Group rows without touching User rows or memberships."""
+    now = datetime.now(timezone.utc)
+    count = 0
+    for source in sources:
+        external_id = source.get("id")
+        if not external_id:
+            continue
+        group = db.scalar(select(Group).where(Group.external_id == external_id))
+        if not group:
+            group = Group(
+                external_id=external_id,
+                name=source.get("name", external_id),
+                description=source.get("description") or f"Synced from {source_name}",
+                type="Synced",
+                status="Active",
+                external_source=source_name,
+                last_synced_at=now,
+                deleted_in_source=False,
+            )
+            db.add(group)
+        else:
+            group.name = source.get("name", group.name)
+            group.status = "Active"
+            group.external_source = source_name
+            group.last_synced_at = now
+            group.deleted_in_source = False
+        count += 1
+    db.flush()
+    return count
 
 
 def sync_selected_groups(
@@ -386,6 +419,10 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
 
     use_ldap = effective_source in {"active_directory", "ldap", "kerberos"}
 
+    effective_scope = opts.scope
+    do_groups = effective_scope in {"all", "groups"}
+    do_users = effective_scope in {"all", "users"}
+
     if effective_source in type_match_map:
         from sqlalchemy import or_
         target_type = type_match_map[effective_source]
@@ -428,47 +465,53 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
         now = datetime.now(timezone.utc)
         conn_tenant_id = str((getattr(connector, "cfg", None) or {}).get("tenantId") or "").strip() or None if effective_source == "entra_id" else None
         with tenant_db(resolved, central) as db:
-            group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=effective_source, failed_group_ids=failed_groups, tenant_id=conn_tenant_id)
+            if do_groups and do_users:
+                group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=effective_source, failed_group_ids=failed_groups, tenant_id=conn_tenant_id)
+            elif do_groups:
+                group_count = _sync_groups_only(db, directory_data["groups"], source_name=effective_source)
+            else:
+                group_count = 0
             user_count = 0
             seen_subjects: set[str] = set()
-            for source_user in directory_data.get("users") or []:
-                subject = source_user.get("id")
-                if not subject:
-                    continue
-                if effective_source == "entra_id" and conn_tenant_id:
-                    u_issuer = f"https://login.microsoftonline.com/{conn_tenant_id}/v2.0"
-                    scoped_sub = f"entra:{conn_tenant_id}:{subject}"
-                else:
-                    u_issuer = None
-                    scoped_sub = subject
-                seen_subjects.add(scoped_sub)
-                ad_guid = _directory_ad_guid(source_user, effective_source)
-                user = find_correlated_user(
-                    db,
-                    scoped_sub,
-                    u_issuer,
-                    ad_guid,
-                    external_id=subject,
-                    provider_alias=effective_source,
-                    tenant_id=conn_tenant_id,
-                )
-                is_new = user is None
-                if is_new:
-                    user = User(subject=scoped_sub, name=source_user.get("name") or subject, description=source_user.get("email") or "", type="Human", external_source=effective_source)
-                    db.add(user)
-                user.email = source_user.get("email")
-                user.external_source = effective_source
-                user.last_synced_at = now
-                user.deleted_in_source = False
-                if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
-                    user.status = "Active" if source_user.get("enabled", True) else "Paused"
-                db.flush()
-                link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=effective_source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
-                user_count += 1
-            disabled = _reconcile_deleted_users(db, effective_source, seen_subjects) if (opts.reconcileDeleted and is_complete and seen_subjects) else 0
+            if do_users:
+                for source_user in directory_data.get("users") or []:
+                    subject = source_user.get("id")
+                    if not subject:
+                        continue
+                    if effective_source == "entra_id" and conn_tenant_id:
+                        u_issuer = f"https://login.microsoftonline.com/{conn_tenant_id}/v2.0"
+                        scoped_sub = f"entra:{conn_tenant_id}:{subject}"
+                    else:
+                        u_issuer = None
+                        scoped_sub = subject
+                    seen_subjects.add(scoped_sub)
+                    ad_guid = _directory_ad_guid(source_user, effective_source)
+                    user = find_correlated_user(
+                        db,
+                        scoped_sub,
+                        u_issuer,
+                        ad_guid,
+                        external_id=subject,
+                        provider_alias=effective_source,
+                        tenant_id=conn_tenant_id,
+                    )
+                    is_new = user is None
+                    if is_new:
+                        user = User(subject=scoped_sub, name=source_user.get("name") or subject, description=source_user.get("email") or "", type="Human", external_source=effective_source)
+                        db.add(user)
+                    user.email = source_user.get("email")
+                    user.external_source = effective_source
+                    user.last_synced_at = now
+                    user.deleted_in_source = False
+                    if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
+                        user.status = "Active" if source_user.get("enabled", True) else "Paused"
+                    db.flush()
+                    link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=effective_source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
+                    user_count += 1
+            disabled = _reconcile_deleted_users(db, effective_source, seen_subjects) if (do_users and opts.reconcileDeleted and is_complete and seen_subjects) else 0
             paused_groups = 0
             seen_group_ids = {g["id"] for g in directory_data.get("groups") or [] if g.get("id")}
-            if opts.reconcileDeleted and is_complete and seen_group_ids:
+            if do_groups and opts.reconcileDeleted and is_complete and seen_group_ids:
                 for grp in db.scalars(select(Group).where(Group.external_source == effective_source, Group.deleted_in_source.is_(False))).all():
                     if grp.external_id not in seen_group_ids:
                         grp.status = "Paused"
@@ -481,7 +524,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 resolved,
                 group_count,
                 user_count,
-                f"directory:{effective_source}-sync",
+                f"directory:{effective_source}-sync" if effective_scope == "all" else f"directory:{effective_source}-{effective_scope}-sync",
                 provider_alias=effective_source,
                 sync_mode="incremental" if opts.incremental else ("partial" if not is_complete else "full"),
                 status=sync_status,
@@ -490,7 +533,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 deleted=paused_groups,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-        return {"status": sync_status, "source": effective_source, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
+        return {"status": sync_status, "source": effective_source, "scope": effective_scope, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
 
     if use_ldap:
         if effective_source == "active_directory":
@@ -523,17 +566,26 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
         is_complete = bool(directory_data.get("complete", True)) and not sync_errors and not failed_groups and not effective_incremental
         now = datetime.now(timezone.utc)
         with tenant_db(resolved, central) as db:
-            group_count, user_count = sync_selected_groups(
-                db,
-                directory_data["groups"],
-                directory_data["memberships"],
-                source_name="ldap",
-                failed_group_ids=failed_groups,
-                preserve_missing_members=bool(effective_incremental and last_cursor),
-            )
-            seen_subjects = {u["id"] for members in directory_data["memberships"].values() for u in members if u.get("id")}
-            # Also import directory users with zero group memberships when syncing full scope.
-            if cfg.get("groupScope") != "selected":
+            if do_groups and do_users:
+                group_count, user_count = sync_selected_groups(
+                    db,
+                    directory_data["groups"],
+                    directory_data["memberships"],
+                    source_name="ldap",
+                    failed_group_ids=failed_groups,
+                    preserve_missing_members=bool(effective_incremental and last_cursor),
+                )
+                seen_subjects = {u["id"] for members in directory_data["memberships"].values() for u in members if u.get("id")}
+            elif do_groups:
+                group_count = _sync_groups_only(db, directory_data["groups"], source_name="ldap")
+                user_count = 0
+                seen_subjects = set()
+            else:
+                group_count = 0
+                user_count = 0
+                seen_subjects = set()
+            # Import directory users when syncing users-only or full scope.
+            if do_users and (effective_scope == "users" or cfg.get("groupScope") != "selected"):
                 for source_user in directory_data.get("users") or []:
                     subject = source_user.get("id")
                     if not subject or subject in seen_subjects:
@@ -554,8 +606,8 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                     link_verified_identity(db, user, issuer=None, subject=subject, provider_alias="ldap", external_id=subject, ad_guid=ad_guid)
                     user_count += 1
             group_ids = {group["id"] for group in directory_data["groups"]}
-            disabled = _reconcile_deleted_users(db, "ldap", seen_subjects) if (opts.reconcileDeleted and is_complete and seen_subjects) else 0
-            paused_groups = _pause_unselected_ldap_groups(db, group_ids) if (is_complete and group_ids) else 0
+            disabled = _reconcile_deleted_users(db, "ldap", seen_subjects) if (do_users and opts.reconcileDeleted and is_complete and seen_subjects) else 0
+            paused_groups = _pause_unselected_ldap_groups(db, group_ids) if (do_groups and is_complete and group_ids) else 0
             sync_status = "Success" if is_complete or (effective_incremental and not sync_errors and not failed_groups) else "Partial"
             record_sync(
                 db,
@@ -563,7 +615,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 resolved,
                 group_count,
                 user_count,
-                "directory:ldap-sync",
+                "directory:ldap-sync" if effective_scope == "all" else f"directory:ldap-{effective_scope}-sync",
                 provider_alias="ldap",
                 sync_mode="incremental" if effective_incremental else ("partial" if not is_complete else "full"),
                 status=sync_status,
@@ -573,7 +625,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 duration_ms=int((time.monotonic() - started) * 1000),
                 cursor=directory_data.get("cursor"),
             )
-        return {"status": sync_status, "source": "ldap", "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
+        return {"status": sync_status, "source": "ldap", "scope": effective_scope, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
 
     # Keycloak sync: sync groups + members AND all realm users (even those not assigned to a group).
     with tenant_db(resolved, central) as db:
@@ -600,32 +652,38 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
     seen_subjects.update(u["id"] for u in all_realm_users if u.get("id"))
     now = datetime.now(timezone.utc)
     with tenant_db(resolved, central) as db:
-        group_count, _ = sync_selected_groups(db, sources, memberships, source_name="keycloak", failed_group_ids=failed_groups)
+        if do_groups and do_users:
+            group_count, _ = sync_selected_groups(db, sources, memberships, source_name="keycloak", failed_group_ids=failed_groups)
+        elif do_groups:
+            group_count = _sync_groups_only(db, sources, source_name="keycloak")
+        else:
+            group_count = 0
         user_count = 0
-        for source_user in all_realm_users:
-            subject = source_user.get("id")
-            if not subject:
-                continue
-            ad_guid = _directory_ad_guid(source_user, "keycloak")
-            user = find_correlated_user(db, subject, get_settings().issuer, ad_guid)
-            if not user:
-                name = (f"{source_user.get('firstName', '')} {source_user.get('lastName', '')}").strip() or source_user.get("username") or subject
-                user = User(subject=subject, name=name, description=source_user.get("email") or "", type="Human", external_source="keycloak")
-                db.add(user)
-            user.email = source_user.get("email")
-            user.external_source = "keycloak"
-            user.last_synced_at = now
-            user.deleted_in_source = False
-            if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
-                user.status = "Active" if source_user.get("enabled", True) else "Paused"
-            db.flush()
-            link_verified_identity(db, user, issuer=get_settings().issuer, subject=subject, provider_alias="keycloak", external_id=subject, ad_guid=ad_guid)
-            user_count += 1
-        disabled = _reconcile_deleted_users(db, "keycloak", seen_subjects) if (opts.reconcileDeleted and is_complete and seen_subjects) else 0
+        if do_users:
+            for source_user in all_realm_users:
+                subject = source_user.get("id")
+                if not subject:
+                    continue
+                ad_guid = _directory_ad_guid(source_user, "keycloak")
+                user = find_correlated_user(db, subject, get_settings().issuer, ad_guid)
+                if not user:
+                    name = (f"{source_user.get('firstName', '')} {source_user.get('lastName', '')}").strip() or source_user.get("username") or subject
+                    user = User(subject=subject, name=name, description=source_user.get("email") or "", type="Human", external_source="keycloak")
+                    db.add(user)
+                user.email = source_user.get("email")
+                user.external_source = "keycloak"
+                user.last_synced_at = now
+                user.deleted_in_source = False
+                if not getattr(user, "access_revoked", False) and not (user.provisioned_at and user.status != "Active"):
+                    user.status = "Active" if source_user.get("enabled", True) else "Paused"
+                db.flush()
+                link_verified_identity(db, user, issuer=get_settings().issuer, subject=subject, provider_alias="keycloak", external_id=subject, ad_guid=ad_guid)
+                user_count += 1
+        disabled = _reconcile_deleted_users(db, "keycloak", seen_subjects) if (do_users and opts.reconcileDeleted and is_complete and seen_subjects) else 0
         # Pause groups deleted in Keycloak so their members immediately lose group-derived roles.
         paused_kc_groups = 0
         missing_kc_ids = set(selected_ids) - set(inventory.keys())
-        if is_complete and missing_kc_ids:
+        if do_groups and is_complete and missing_kc_ids:
             for grp in db.scalars(select(Group).where(Group.external_id.in_(missing_kc_ids), Group.deleted_in_source.is_(False))).all():
                 grp.status = "Paused"
                 grp.deleted_in_source = True
@@ -637,7 +695,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
             resolved,
             group_count,
             user_count,
-            "directory:sync",
+            "directory:sync" if effective_scope == "all" else f"directory:{effective_scope}-sync",
             provider_alias="keycloak",
             sync_mode="incremental" if opts.incremental else ("partial" if not is_complete else "full"),
             status=sync_status,
@@ -646,7 +704,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
             deleted=paused_kc_groups if is_complete else 0,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
-    return {"status": sync_status, "source": "keycloak", "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_kc_groups if is_complete else 0, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
+    return {"status": sync_status, "source": "keycloak", "scope": effective_scope, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_kc_groups if is_complete else 0, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
 
 
 @router.post("/directory/sync-roles")
