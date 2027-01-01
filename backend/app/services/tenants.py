@@ -197,8 +197,8 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
     return record
 
 
-def resolve_app_id(app_id: str | None, central: Session) -> str:
-    """Resolve an explicit application ID or slug, or default to the primary application."""
+def resolve_app_id(app_id: str | None, central: Session, *, require_explicit: bool = False) -> str:
+    """Resolve an explicit application ID or slug, or default to primary ONLY when allowed."""
     cleaned = str(app_id or "").strip()
     if cleaned and cleaned not in {"global", "default", "primary"}:
         if central is None:
@@ -211,21 +211,47 @@ def resolve_app_id(app_id: str | None, central: Session) -> str:
             return by_slug.id
         # Return raw ID so downstream tenant_db checks return a clean 404 (never silently fall back to primary!)
         return cleaned
+    if require_explicit and not get_settings().single_application_mode:
+        raise HTTPException(status_code=400, detail="Explicit application identifier is required in multi-application mode")
     app = ensure_primary_application(central)
     return app.id
 
 
-def resolve_request_app_id(request, central: Session, explicit_app_id: str | None = None, actor_subject: str = "system") -> str:
-    """Resolve target application ID from explicit param, query string, or X-Nexyom-App-Id header."""
-    candidate = str(explicit_app_id or "").strip()
-    if not candidate and request is not None:
+def resolve_request_app_id(
+    request,
+    central: Session,
+    explicit_app_id: str | None = None,
+    actor_subject: str = "system",
+    *,
+    allow_primary_fallback: bool | None = None,
+) -> str:
+    """Resolve target application ID from explicit param, X-Nexyom-App-Id header, and query appId.
+
+    Rejects conflicting application identifiers (HTTP 400). In multi-application mode when
+    allow_primary_fallback is False, rejects missing identifiers (HTTP 400) instead of falling back to primary.
+    """
+    candidates: list[str] = []
+    if explicit_app_id and str(explicit_app_id).strip() and str(explicit_app_id).strip() not in {"global", "default", "primary"}:
+        candidates.append(str(explicit_app_id).strip())
+    if request is not None:
         hdrs = getattr(request, "headers", None)
         if hdrs is not None:
-            candidate = str(hdrs.get("X-Nexyom-App-Id") or "").strip()
-        if not candidate and getattr(request, "scope", None) and "query_string" in request.scope:
-            candidate = str(request.query_params.get("appId") or "").strip()
-    if candidate and candidate not in {"global", "default", "primary"}:
-        return resolve_app_id(candidate, central)
+            h_val = str(hdrs.get("X-Nexyom-App-Id") or "").strip()
+            if h_val and h_val not in {"global", "default", "primary"}:
+                candidates.append(h_val)
+        if getattr(request, "scope", None) and "query_string" in request.scope:
+            q_val = str(request.query_params.get("appId") or "").strip()
+            if q_val and q_val not in {"global", "default", "primary"}:
+                candidates.append(q_val)
+    if candidates:
+        resolved = [resolve_app_id(c, central) for c in candidates]
+        distinct = set(resolved)
+        if len(distinct) > 1:
+            raise HTTPException(status_code=400, detail="Conflicting application identifiers supplied")
+        return resolved[0]
+    fallback_allowed = get_settings().single_application_mode if allow_primary_fallback is None else allow_primary_fallback
+    if not fallback_allowed:
+        raise HTTPException(status_code=400, detail="Explicit application identifier is required in multi-application mode")
     return ensure_primary_application(central, actor_subject).id
 
 

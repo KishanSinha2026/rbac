@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from app.core.config import get_settings
 from app.core.db import get_central_db
 from app.core.security import Principal, decode_token, decrypt
 from app.models.central import IdentityProvider
@@ -180,6 +181,8 @@ def _resolve_scim_app_id(central: Session, actor: Principal, x_nexyom_app_id: st
         return bound_app
     if requested:
         return resolve_app_id(requested, central)
+    if not get_settings().single_application_mode:
+        raise HTTPException(status_code=400, detail="Explicit application identifier is required for SCIM operations in multi-application mode")
     return ensure_primary_application(central, actor.subject).id
 
 
@@ -248,7 +251,11 @@ def create_scim_user(
             user.email = email
             user.external_source = conn_alias
             user.deleted_in_source = not active
-            if active and getattr(user, "revoked_reason", None) == "scim:deactivated":
+            if not active and not getattr(user, "access_revoked", False):
+                user.access_revoked = True
+                user.revoked_reason = "scim:deactivated"
+                user.revoked_at = datetime.now(timezone.utc)
+            elif active and getattr(user, "revoked_reason", None) == "scim:deactivated":
                 user.access_revoked = False
                 user.revoked_reason = None
                 user.revoked_at = None
@@ -259,7 +266,10 @@ def create_scim_user(
         link_verified_identity(db, user, issuer=None, subject=None, provider_alias=conn_alias, external_id=ext_id, actor_subject=actor.subject, allow_initial_link=is_new)
         db.add(AuditEvent(actor=actor.subject, action="scim:user-upsert", target=user.id, result="Changed", source="SCIM 2.0", category="DirectorySync", metadata_json={"providerAlias": conn_alias, "externalId": ext_id}))
         db.commit()
-        cache.invalidate_app(app_id)
+        try:
+            cache.invalidate_app(app_id)
+        except Exception:
+            pass
         return _scim_user(user, external_id=ext_id)
 
 
@@ -306,7 +316,10 @@ def patch_scim_user(user_id: str, body: SCIMPatchOp, x_nexyom_app_id: str = Head
         user.last_synced_at = datetime.now(timezone.utc)
         db.add(AuditEvent(actor=actor.subject, action="scim:user-patch", target=user.id, result="Changed", source="SCIM 2.0", category="DirectorySync"))
         db.commit()
-        cache.invalidate_app(app_id)
+        try:
+            cache.invalidate_app(app_id)
+        except Exception:
+            pass
         return _scim_user(user)
 
 
@@ -319,12 +332,16 @@ def delete_scim_user(user_id: str, x_nexyom_app_id: str = Header(default=""), ce
             raise HTTPException(status_code=404, detail="User not found")
         user.status = "Paused"
         user.deleted_in_source = True
-        user.access_revoked = True
-        user.revoked_reason = "scim:deactivated"
-        user.revoked_at = datetime.now(timezone.utc)
+        if not getattr(user, "access_revoked", False):
+            user.access_revoked = True
+            user.revoked_reason = "scim:deactivated"
+            user.revoked_at = datetime.now(timezone.utc)
         db.add(AuditEvent(actor=actor.subject, action="scim:user-delete", target=user.id, result="Changed", source="SCIM 2.0", category="DirectorySync"))
         db.commit()
-        cache.invalidate_app(app_id)
+        try:
+            cache.invalidate_app(app_id)
+        except Exception:
+            pass
     return Response(status_code=204)
 
 
@@ -370,7 +387,10 @@ def create_scim_group(payload: dict[str, Any], x_nexyom_app_id: str = Header(def
                 members_out.append({"value": uid})
         db.add(AuditEvent(actor=actor.subject, action="scim:group-upsert", target=group.id, result="Changed", source="SCIM 2.0", category="DirectorySync"))
         db.commit()
-        cache.invalidate_app(app_id)
+        try:
+            cache.invalidate_app(app_id)
+        except Exception:
+            pass
         return _scim_group(group, members_out)
 
 
@@ -424,7 +444,10 @@ def patch_scim_group(group_id: str, body: SCIMPatchOp, x_nexyom_app_id: str = He
         group.last_synced_at = datetime.now(timezone.utc)
         db.add(AuditEvent(actor=actor.subject, action="scim:group-patch", target=group.id, result="Changed", source="SCIM 2.0", category="DirectorySync"))
         db.commit()
-        cache.invalidate_app(app_id)
+        try:
+            cache.invalidate_app(app_id)
+        except Exception:
+            pass
         ugs = db.scalars(select(UserGroup).where(UserGroup.group_id == group.id)).all()
         return _scim_group(group, [{"value": ug.user_id} for ug in ugs])
 
@@ -440,5 +463,8 @@ def delete_scim_group(group_id: str, x_nexyom_app_id: str = Header(default=""), 
         group.deleted_in_source = True
         db.add(AuditEvent(actor=actor.subject, action="scim:group-delete", target=group.id, result="Changed", source="SCIM 2.0", category="DirectorySync"))
         db.commit()
-        cache.invalidate_app(app_id)
+        try:
+            cache.invalidate_app(app_id)
+        except Exception:
+            pass
     return Response(status_code=204)

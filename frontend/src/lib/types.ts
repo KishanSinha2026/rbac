@@ -320,6 +320,29 @@ export interface RevokedTokenRecord {
   createdAt: string
 }
 
+export interface LifecycleOutboxRecord {
+  id: string
+  eventType: string
+  targetSystem: string
+  targetRef: string
+  status: 'Pending'|'Processing'|'Completed'|'Failed'|string
+  attempts: number
+  maxAttempts: number
+  nextRetryAt?: string|null
+  lastError?: string|null
+  completedAt?: string|null
+  updatedAt?: string|null
+  createdAt?: string|null
+}
+
+export interface LifecycleOutboxSummary {
+  Pending: number
+  Processing: number
+  Completed: number
+  Failed: number
+  total: number
+}
+
 export interface RolePolicyLinkRecord {
   id: string
   name: string

@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, JSON, String, Text, UniqueConstraint, event
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, JSON, String, Text, UniqueConstraint, event
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.db import CentralBase
 from app.models.common import DisplayMixin, IdMixin, TimestampMixin, utcnow
@@ -27,6 +27,7 @@ class Application(DisplayMixin, CentralBase):
     authorization_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     validation_results: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     onboarding_state: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    authz_revision: Mapped[int] = mapped_column(BigInteger, default=1, nullable=False)
 
 
 class ApplicationDatabase(IdMixin, TimestampMixin, CentralBase):

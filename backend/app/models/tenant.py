@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, event
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, event
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.db import TenantBase
 from app.models.common import DisplayMixin, IdMixin, TimestampMixin, utcnow
@@ -454,6 +454,14 @@ class AuditArchive(IdMixin, TimestampMixin, TenantBase):
     storage_location: Mapped[str] = mapped_column(String(500), default="", nullable=False)
     archived_by: Mapped[str] = mapped_column(String(180), nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="Archived", nullable=False)
+
+
+class AuthzRevision(TenantBase):
+    """Single-row monotonic authorization revision updated transactionally on every permission-affecting write."""
+    __tablename__ = "authz_revisions"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="current")
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 def _reject_tenant_audit_mutation(mapper, connection, target) -> None:

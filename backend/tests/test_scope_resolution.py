@@ -76,6 +76,9 @@ class _FakeCache:
     def set_if_version(self, *args, **kwargs):
         return True
 
+    def set_for_db_revision(self, *args, **kwargs):
+        return True
+
     def invalidate_app(self, app_id: str):
         return None
 

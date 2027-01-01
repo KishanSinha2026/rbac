@@ -100,8 +100,12 @@ export const api = {
   getIntegrationKit: () => request<IntegrationKit>('/application/integration-kit'),
   generateIntegrationKit: () => request<IntegrationKit>('/application/integration-kit/generate', { method: 'POST' }),
   downloadIntegrationKitZip: async (mode: 'all'|'gateway'|'direct' = 'all', includeUi = false) => {
+    const activeAppId = useUI.getState().appId
     const response = await fetch(`${base}/application/integration-kit/download?mode=${encodeURIComponent(mode)}&ui=${includeUi ? 'true' : 'false'}`, {
-      headers: auth.token ? { Authorization: `Bearer ${auth.token}` } : {},
+      headers: {
+        ...(activeAppId && activeAppId !== 'global' ? { 'X-Nexyom-App-Id': activeAppId } : {}),
+        ...(auth.token ? { Authorization: `Bearer ${auth.token}` } : {}),
+      },
     })
     if (response.status === 401 && auth.live) {
       sessionStorage.removeItem('nexyom-access-token')
@@ -379,8 +383,16 @@ export const api = {
     if (!response.ok) throw new Error('Access review export failed')
     return { blob: await response.blob(), filename: 'nexyom-access-review.csv' }
   },
-  listLifecycleOutbox: (appId?: string) => request<Array<Record<string, unknown>>>(`/lifecycle/outbox?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}`),
+  listLifecycleOutbox: (appId?: string, status?: string) => {
+    const qs = new URLSearchParams({ appId: appId || useUI.getState().appId || 'primary' })
+    if (status) qs.set('status', status)
+    return request<Array<Record<string, unknown>>>(`/lifecycle/outbox?${qs.toString()}`)
+  },
+  lifecycleOutboxSummary: (appId?: string) =>
+    request<{ Pending: number; Processing: number; Completed: number; Failed: number; total: number }>(`/lifecycle/outbox/summary?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}`),
   processLifecycleOutbox: (appId?: string, includeFailed = false) =>
-    request<{ processed: number; completed: number; failed: number; pending: number }>(`/lifecycle/outbox/process?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}&includeFailed=${includeFailed}`, { method: 'POST' }),
+    request<{ processed: number; completed: number; failed: number; pending: number; recovered?: number }>(`/lifecycle/outbox/process?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}&includeFailed=${includeFailed}`, { method: 'POST' }),
+  retryLifecycleOutboxEntry: (entryId: string, appId?: string) =>
+    request<Record<string, unknown>>(`/lifecycle/outbox/${encodeURIComponent(entryId)}/retry?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}`, { method: 'POST' }),
   resetPlatform: () => request<{ applicationsRemoved: number; tenantDatabasesRemoved: number }>('/platform/reset', { method: 'POST', body: json({ confirmation: 'FORMAT ALL DATA' }) }),
 }

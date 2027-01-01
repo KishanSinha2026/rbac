@@ -559,7 +559,8 @@ def list_lifecycle_outbox(
     actor: Principal = Depends(require_admin),
 ):
     from app.models.tenant import LifecycleOutbox
-    resolved = resolve_app_id(appId, central)
+    from app.services.tenants import resolve_app_id
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
     with tenant_db(resolved, central) as db:
         stmt = select(LifecycleOutbox).order_by(LifecycleOutbox.created_at.desc()).limit(200)
         if status:
@@ -577,10 +578,24 @@ def list_lifecycle_outbox(
                 "nextRetryAt": r.next_retry_at,
                 "lastError": r.last_error,
                 "completedAt": r.completed_at,
+                "updatedAt": r.updated_at,
                 "createdAt": r.created_at,
             }
             for r in rows
         ]
+
+
+@router.get("/lifecycle/outbox/summary")
+def get_lifecycle_outbox_summary(
+    appId: str | None = None,
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(require_admin),
+):
+    from app.services.outbox import outbox_status_counts
+    from app.services.tenants import resolve_app_id
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    with tenant_db(resolved, central) as db:
+        return outbox_status_counts(db)
 
 
 @router.post("/lifecycle/outbox/process")
@@ -591,6 +606,37 @@ def process_lifecycle_outbox(
     actor: Principal = Depends(require_admin),
 ):
     from app.services.outbox import process_pending_outbox
-    resolved = resolve_app_id(appId, central)
+    from app.services.tenants import resolve_app_id
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
     with tenant_db(resolved, central) as db:
         return process_pending_outbox(db, include_failed=includeFailed, actor_subject=actor.subject)
+
+
+@router.post("/lifecycle/outbox/{entry_id}/retry")
+def retry_lifecycle_outbox_entry(
+    entry_id: str,
+    appId: str | None = None,
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(require_admin),
+):
+    from app.services.outbox import retry_outbox_entry
+    from app.services.tenants import resolve_app_id
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    with tenant_db(resolved, central) as db:
+        entry = retry_outbox_entry(db, entry_id, actor_subject=actor.subject)
+        if not entry:
+            raise HTTPException(status_code=404, detail="Lifecycle outbox operation not found")
+        return {
+            "id": entry.id,
+            "eventType": entry.event_type,
+            "targetSystem": entry.target_system,
+            "targetRef": entry.target_ref,
+            "status": entry.status,
+            "attempts": entry.attempts,
+            "maxAttempts": entry.max_attempts,
+            "nextRetryAt": entry.next_retry_at,
+            "lastError": entry.last_error,
+            "completedAt": entry.completed_at,
+            "updatedAt": entry.updated_at,
+            "createdAt": entry.created_at,
+        }

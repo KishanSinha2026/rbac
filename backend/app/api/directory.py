@@ -398,6 +398,14 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=opts.source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
                 user_count += 1
             disabled = _reconcile_deleted_users(db, opts.source, seen_subjects) if (opts.reconcileDeleted and is_complete and seen_subjects) else 0
+            paused_groups = 0
+            seen_group_ids = {g["id"] for g in directory_data.get("groups") or [] if g.get("id")}
+            if opts.reconcileDeleted and is_complete and seen_group_ids:
+                for grp in db.scalars(select(Group).where(Group.external_source == opts.source, Group.deleted_in_source.is_(False))).all():
+                    if grp.external_id not in seen_group_ids:
+                        grp.status = "Paused"
+                        grp.deleted_in_source = True
+                        paused_groups += 1
             sync_status = "Success" if is_complete or (opts.incremental and not sync_errors and not failed_groups) else "Partial"
             record_sync(
                 db,
@@ -411,9 +419,10 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 status=sync_status,
                 errors=sync_errors,
                 disabled=disabled,
+                deleted=paused_groups,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-        return {"status": sync_status, "source": opts.source, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": 0, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
+        return {"status": sync_status, "source": opts.source, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
 
     if use_ldap:
         if opts.source == "active_directory":
@@ -617,7 +626,10 @@ def sync_keycloak_roles(app_id: str = "primary", central: Session = Depends(get_
             metadata_json={"created": created, "skipped": skipped, "total": len(discovered)},
         ))
         db.commit()
-        cache.invalidate_app(resolved)
+        try:
+            cache.invalidate_app(resolved)
+        except Exception:
+            pass
     return {"status": "Success", "created": created, "skipped": skipped, "total": len(discovered)}
 
 

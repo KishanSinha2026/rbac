@@ -4,6 +4,8 @@ import { Badge, Button, Dialog, Field, PageHeading } from '../../components/ui'
 import { useUI } from '../../app/store'
 import { api } from '../../lib/api'
 import type {
+  LifecycleOutboxRecord,
+  LifecycleOutboxSummary,
   LifecycleWebhookRecord,
   RecordItem,
   RevokedTokenRecord,
@@ -14,12 +16,17 @@ import type {
 type Tab = 'service-accounts'|'tokens'|'role-policies'|'webhooks'
 
 export function GovernancePage() {
-  const { showToast } = useUI()
+  const { showToast, appId } = useUI()
+  const activeAppId = appId && appId !== 'global' ? appId : 'primary'
   const [tab, setTab] = useState<Tab>('service-accounts')
 
   const [serviceAccounts, setServiceAccounts] = useState<ServiceAccountRecord[]>([])
   const [revokedTokens, setRevokedTokens] = useState<RevokedTokenRecord[]>([])
   const [webhooks, setWebhooks] = useState<LifecycleWebhookRecord[]>([])
+  const [outboxItems, setOutboxItems] = useState<LifecycleOutboxRecord[]>([])
+  const [outboxSummary, setOutboxSummary] = useState<LifecycleOutboxSummary>({ Pending: 0, Processing: 0, Completed: 0, Failed: 0, total: 0 })
+  const [outboxFilter, setOutboxFilter] = useState<string>('')
+  const [outboxBusy, setOutboxBusy] = useState(false)
   const [roles, setRoles] = useState<RecordItem[]>([])
   const [policies, setPolicies] = useState<RecordItem[]>([])
   const [selectedRoleId, setSelectedRoleId] = useState('')
@@ -52,23 +59,27 @@ export function GovernancePage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [sas, toks, whs, rList, pList] = await Promise.all([
+      const [sas, toks, whs, rList, pList, obList, obSum] = await Promise.all([
         api.listServiceAccounts(),
         api.listRevokedTokens(),
         api.listWebhooks(),
-        api.list('roles', 'primary'),
-        api.list('policies', 'primary'),
+        api.list('roles', activeAppId),
+        api.list('policies', activeAppId),
+        api.listLifecycleOutbox(activeAppId, outboxFilter || undefined).catch(() => []),
+        api.lifecycleOutboxSummary(activeAppId).catch(() => ({ Pending: 0, Processing: 0, Completed: 0, Failed: 0, total: 0 })),
       ])
       setServiceAccounts(sas)
       setRevokedTokens(toks)
       setWebhooks(whs)
       setRoles(rList)
       setPolicies(pList)
+      setOutboxItems(obList as unknown as LifecycleOutboxRecord[])
+      setOutboxSummary(obSum)
       if (!selectedRoleId && rList.length > 0) setSelectedRoleId(rList[0].id)
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Unable to load governance data')
     }
-  }, [selectedRoleId, showToast])
+  }, [activeAppId, outboxFilter, selectedRoleId, showToast])
 
   useEffect(() => {
     void loadAll()
@@ -312,7 +323,7 @@ export function GovernancePage() {
       )}
 
       {tab === 'webhooks' && (
-        <div className="space-y-4">
+        <div className="space-y-6">
           <div className="flex justify-end"><Button variant="primary" onClick={() => setWhOpen(true)}><Webhook size={14} /> Add webhook</Button></div>
           <div className="surface overflow-x-auto rounded-lg">
             <table className="w-full text-left text-xs">
@@ -336,6 +347,66 @@ export function GovernancePage() {
                 ))}
               </tbody>
             </table>
+          </div>
+
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold">Lifecycle Delivery Outbox</h3>
+                <p className="text-xs muted">Durable retries for upstream IdP logouts, broker cleanups, and webhook deliveries.</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="warning">Pending: {outboxSummary.Pending}</Badge>
+                <Badge tone="info">Processing: {outboxSummary.Processing}</Badge>
+                <Badge tone="success">Completed: {outboxSummary.Completed}</Badge>
+                <Badge tone="danger">Failed: {outboxSummary.Failed}</Badge>
+                <select className="field py-1 text-xs" value={outboxFilter} onChange={e => setOutboxFilter(e.target.value)} aria-label="Filter outbox status">
+                  <option value="">All statuses</option>
+                  <option value="Pending">Pending</option>
+                  <option value="Processing">Processing</option>
+                  <option value="Completed">Completed</option>
+                  <option value="Failed">Failed</option>
+                </select>
+                <Button size="sm" variant="secondary" disabled={outboxBusy} onClick={() => {
+                  setOutboxBusy(true)
+                  void api.processLifecycleOutbox(activeAppId, false)
+                    .then(res => { showToast(`Processed ${res.processed} (${res.completed} completed, ${res.failed} failed)`); return loadAll() })
+                    .catch(err => showToast(err instanceof Error ? err.message : 'Outbox processing failed'))
+                    .finally(() => setOutboxBusy(false))
+                }}><RefreshCw size={13} /> Process pending</Button>
+              </div>
+            </div>
+            <div className="surface overflow-x-auto rounded-lg">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-100 text-[11px] uppercase tracking-wider muted dark:border-slate-800">
+                  <tr><th className="px-4 py-3">Event</th><th className="px-4 py-3">Target</th><th className="px-4 py-3">Status</th><th className="px-4 py-3">Attempts</th><th className="px-4 py-3">Last error</th><th className="px-4 py-3 text-right">Actions</th></tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {outboxItems.length === 0 ? <tr><td colSpan={6} className="px-4 py-8 text-center muted">No lifecycle outbox operations recorded.</td></tr> : outboxItems.map(item => (
+                    <tr key={item.id}>
+                      <td className="px-4 py-3 font-mono text-[11px]">{item.eventType}</td>
+                      <td className="px-4 py-3 font-mono text-[11px]">{item.targetSystem}:{item.targetRef}</td>
+                      <td className="px-4 py-3">
+                        <Badge tone={item.status === 'Completed' ? 'success' : item.status === 'Failed' ? 'danger' : item.status === 'Processing' ? 'info' : 'warning'}>{item.status}</Badge>
+                      </td>
+                      <td className="px-4 py-3">{item.attempts}/{item.maxAttempts}</td>
+                      <td className="px-4 py-3 max-w-xs truncate muted">{item.lastError || '—'}</td>
+                      <td className="px-4 py-3 text-right">
+                        {(item.status === 'Failed' || item.status === 'Pending') && (
+                          <Button size="sm" variant="secondary" disabled={outboxBusy} onClick={() => {
+                            setOutboxBusy(true)
+                            void api.retryLifecycleOutboxEntry(item.id, activeAppId)
+                              .then(() => { showToast('Manual retry executed'); return loadAll() })
+                              .catch(err => showToast(err instanceof Error ? err.message : 'Retry failed'))
+                              .finally(() => setOutboxBusy(false))
+                          }}><RefreshCw size={12} /> Retry</Button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}

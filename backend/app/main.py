@@ -32,29 +32,42 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
-async def _outbox_worker_loop(stop_event: asyncio.Event, interval_seconds: int = 30) -> None:
-    """Automatic durable outbox retry loop that recovers pending operations across restarts."""
+def _run_outbox_worker_tick() -> None:
+    """Process one isolated outbox sweep per application database off the async event loop."""
     from sqlalchemy import select
     from app.core.db import CentralSession
     from app.models.central import Application
     from app.services.outbox import process_pending_outbox
     from app.services.tenants import tenant_db
 
+    lease_seconds = max(60, int(os.getenv("OUTBOX_LEASE_SECONDS", "300")))
+    try:
+        with CentralSession() as central:
+            app_ids = list(central.scalars(select(Application.id).where(Application.status.in_(["Active", "Draft"]))).all())
+    except Exception:
+        logger.debug("Outbox worker could not list applications", exc_info=True)
+        return
+
+    seen_dbs: set[str] = set()
+    for app_id in app_ids:
+        # Isolate each application's central + tenant session so one unavailable DB never blocks others.
+        try:
+            with CentralSession() as app_central:
+                with tenant_db(app_id, app_central) as db:
+                    db_name = str(db.bind.url.database) if db.bind is not None else app_id
+                    if db_name in seen_dbs:
+                        continue
+                    seen_dbs.add(db_name)
+                    process_pending_outbox(db, limit=25, actor_subject="system:outbox-worker", lease_seconds=lease_seconds)
+        except Exception:
+            logger.debug("Outbox worker skipped app %s", app_id, exc_info=True)
+
+
+async def _outbox_worker_loop(stop_event: asyncio.Event, interval_seconds: int = 30) -> None:
+    """Automatic durable outbox retry loop that never blocks the FastAPI event loop."""
     while not stop_event.is_set():
         try:
-            with CentralSession() as central:
-                apps = central.scalars(select(Application).where(Application.status.in_(["Active", "Draft"]))).all()
-                seen_dbs: set[str] = set()
-                for app_row in apps:
-                    try:
-                        with tenant_db(app_row.id, central) as db:
-                            db_name = str(db.bind.url.database) if db.bind is not None else app_row.id
-                            if db_name in seen_dbs:
-                                continue
-                            seen_dbs.add(db_name)
-                            process_pending_outbox(db, limit=25, actor_subject="system:outbox-worker")
-                    except Exception:
-                        logger.debug("Outbox worker skipped app %s", app_row.id, exc_info=True)
+            await asyncio.to_thread(_run_outbox_worker_tick)
         except Exception:
             logger.debug("Outbox worker tick failed", exc_info=True)
         try:

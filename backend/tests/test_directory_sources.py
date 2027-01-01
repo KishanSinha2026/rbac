@@ -154,6 +154,7 @@ def test_scim_server_auth_and_user_group_lifecycle(monkeypatch):
             protocol="SCIM",
             deployment_mode="local",
             status="Active",
+            application_id="primary",
             encrypted_api_token=encrypt(token),
         ))
         cs.commit()

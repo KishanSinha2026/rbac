@@ -288,6 +288,8 @@ export function AppLayout() {
                   onChange={e => {
                     const nextId = e.target.value
                     setApp(nextId)
+                    queryClient.cancelQueries({ predicate: q => q.queryKey[0] !== 'applications' && q.queryKey[0] !== 'identity-mode' })
+                    queryClient.removeQueries({ predicate: q => q.queryKey[0] !== 'applications' && q.queryKey[0] !== 'identity-mode' })
                     queryClient.invalidateQueries()
                     const nextApp = allApps.find(a => a.id === nextId)
                     if (nextApp) showToast(`Switched application to ${nextApp.name}`)

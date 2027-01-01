@@ -366,7 +366,7 @@ def test_9_existing_role_assignments_survive_migrations_postgres(monkeypatch):
         with c_eng.connect() as conn:
             assert conn.execute(text("SELECT count(*) FROM platform_role_assignments WHERE id = 'pra-1'")).scalar() == 1
             assert conn.execute(text("SELECT issuer FROM platform_users WHERE id = 'pu-1'")).scalar() is None
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "central_0010"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "central_0012"
 
         # Migrate tenant to tenant_0012, seed User + UserIdentity + Role + UserRole, upgrade to head (tenant_0013).
         t_cfg = Config(str(base_dir / "alembic" / "tenant.ini"))
@@ -393,7 +393,7 @@ def test_9_existing_role_assignments_survive_migrations_postgres(monkeypatch):
         with t_eng.connect() as conn:
             assert conn.execute(text("SELECT count(*) FROM user_roles WHERE id = 'ur-1'")).scalar() == 1
             assert conn.execute(text("SELECT count(*) FROM user_identities WHERE id = 'ui-1'")).scalar() == 1
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "tenant_0013"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "tenant_0015"
     finally:
         c_eng.dispose()
         t_eng.dispose()

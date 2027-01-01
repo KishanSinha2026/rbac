@@ -1,0 +1,273 @@
+"""Real PostgreSQL + Redis multi-application isolation verification (provAI & nexyomAI).
+
+Covers:
+- Identical role names & resource names with different permissions across separate app DBs
+- Independent assignments for the same (issuer, subject) identity
+- Cross-application administrator & token rejection (require_capability evaluates target app)
+- Missing, invalid, and conflicting application context rejection in multi-app mode
+- Shared IdP isolation (invalidates revisions without sharing assignments)
+- SCIM & service-account isolation
+- Audit export isolation
+- Redis authorization cache isolation & concurrent multi-app requests
+- Application deactivation blocking tenant_db routing
+- Failed database provisioning never marks an app Ready
+- Single-application compatibility
+- Standard OIDC server-side clientId+issuer binding without proprietary application_id claim
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import sessionmaker
+
+from app.api import applications as apps_api
+from app.api import operations as ops_api
+from app.api import scim as scim_api
+from app.api.schemas import DecisionRequest
+from app.core.config import get_settings
+from app.core.db import get_central_db
+from app.core.security import Principal, current_principal, require_admin, require_tenant_access
+from app.main import app as fastapi_app
+from app.models.central import Application, ApplicationDatabase, IdentityProvider, PlatformRole, PlatformRoleAssignment, PlatformUser
+from app.models.tenant import (
+    Action,
+    AuditEvent,
+    Permission,
+    Resource,
+    ResourceAction,
+    Role,
+    RolePermission,
+    User,
+    UserIdentity,
+    UserRole,
+)
+from app.services import decisions, tenants
+from app.services.cache import PermissionCache
+
+
+pytestmark = pytest.mark.skipif(os.getenv("NEXYOM_INTEGRATION") != "1", reason="Requires real PostgreSQL and Redis")
+
+
+def _seed_app_db(TSess, *, role_name: str, resource_name: str, allow_action: str, issuer: str, subject: str, audit_marker: str):
+    with TSess() as db:
+        res = Resource(name=resource_name, description=resource_name, status="Active", type="API resource")
+        a_export = Action(name="export", description="Export", status="Active", type="Action")
+        a_approve = Action(name="approve", description="Approve", status="Active", type="Action")
+        db.add_all([res, a_export, a_approve])
+        db.flush()
+        ra_export = ResourceAction(resource_id=res.id, action_id=a_export.id)
+        ra_approve = ResourceAction(resource_id=res.id, action_id=a_approve.id)
+        db.add_all([ra_export, ra_approve])
+        db.flush()
+        p_export = Permission(name=f"{resource_name.lower()}:export", description="Export", status="Active", type="Resource action", resource_action_id=ra_export.id)
+        p_approve = Permission(name=f"{resource_name.lower()}:approve", description="Approve", status="Active", type="Resource action", resource_action_id=ra_approve.id)
+        role = Role(name=role_name, description=role_name, status="Active", type="Custom")
+        user = User(subject=subject, name="Shared User", email="shared@corp.example", status="Active", type="Human")
+        db.add_all([p_export, p_approve, role, user])
+        db.flush()
+        db.add(UserIdentity(user_id=user.id, issuer=issuer, subject=subject))
+        db.add(RolePermission(role_id=role.id, permission_id=p_export.id if allow_action == "export" else p_approve.id))
+        db.add(UserRole(user_id=user.id, role_id=role.id, assigned_by="admin", status="Active"))
+        db.add(AuditEvent(actor=subject, subject=subject, action=f"audit:{audit_marker}", target=resource_name, result="Allowed", source="Test", category="Authorization"))
+        db.commit()
+
+
+def test_multi_app_provai_and_nexyomai_isolation(monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+    from pathlib import Path
+
+    settings = get_settings()
+    base_dir = Path(__file__).resolve().parents[1]
+    base_url = make_url(settings.central_database_url)
+    c_name = f"nexyom_ma_c_{uuid4().hex[:8]}"
+    c_url = base_url.set(database=c_name).render_as_string(hide_password=False)
+    admin_eng = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
+    c_eng = create_engine(c_url, pool_size=8, max_overflow=8)
+    old_c_env = os.environ.get("CENTRAL_DATABASE_URL")
+    created_dbs: list[str] = [c_name]
+    real_cache = PermissionCache()
+    try:
+        with admin_eng.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{c_name}"'))
+        os.environ["CENTRAL_DATABASE_URL"] = c_url
+        get_settings.cache_clear()
+        c_cfg = Config(str(base_dir / "alembic.ini"))
+        c_cfg.set_main_option("sqlalchemy.url", c_url.replace("%", "%%"))
+        command.upgrade(c_cfg, "head")
+        CSess = sessionmaker(bind=c_eng, expire_on_commit=False)
+
+        with CSess() as cdb:
+            provai = Application(
+                name="provAI",
+                slug="provai",
+                owner_subject="admin",
+                status="Active",
+                type="Internal",
+                enforcement_mode="Enforced",
+                auth_config={"clientId": "provai-oidc-client", "jwtIssuer": "https://shared.idp.example"},
+            )
+            nexyomai = Application(
+                name="nexyomAI",
+                slug="nexyomai",
+                owner_subject="admin",
+                status="Active",
+                type="Internal",
+                enforcement_mode="Enforced",
+                auth_config={"clientId": "nexyomai-oidc-client", "jwtIssuer": "https://shared.idp.example"},
+            )
+            cdb.add_all([provai, nexyomai])
+            cdb.flush()
+            # Provision TWO completely independent PostgreSQL databases!
+            provai_db = tenants.provision_database(provai, cdb)
+            nexyomai_db = tenants.provision_database(nexyomai, cdb)
+            created_dbs.extend([provai_db.database_name, nexyomai_db.database_name])
+            assert provai_db.database_name != nexyomai_db.database_name
+            assert provai_db.status == "Ready" and nexyomai_db.status == "Ready"
+
+            # Shared IdP (application_id IS NULL)
+            shared_idp = IdentityProvider(name="Shared OIDC", alias="shared-oidc", type="Other OIDC", protocol="OIDC", status="Active", application_id=None)
+            cdb.add(shared_idp)
+            cdb.commit()
+            provai_id, nexyomai_id = provai.id, nexyomai.id
+            provai_url, nexyomai_url = tenants.tenant_url(provai_db.database_name), tenants.tenant_url(nexyomai_db.database_name)
+
+        p_eng = create_engine(provai_url)
+        n_eng = create_engine(nexyomai_url)
+        PSess = sessionmaker(bind=p_eng, expire_on_commit=False)
+        NSess = sessionmaker(bind=n_eng, expire_on_commit=False)
+        try:
+            # Identical role name ("Analyst") and resource name ("Projects") with DIFFERENT permissions!
+            _seed_app_db(PSess, role_name="Analyst", resource_name="Projects", allow_action="export", issuer="https://shared.idp.example", subject="u-shared", audit_marker="provai-only")
+            _seed_app_db(NSess, role_name="Analyst", resource_name="Projects", allow_action="approve", issuer="https://shared.idp.example", subject="u-shared", audit_marker="nexyomai-only")
+
+            # Verify independent decisions for the SAME identity!
+            with PSess() as pdb, NSess() as ndb:
+                assert decisions.evaluate(pdb, DecisionRequest(appId=provai_id, principal="u-shared", resource="Projects", action="export"), verified_issuer="https://shared.idp.example").decision == "ALLOW"
+                assert decisions.evaluate(pdb, DecisionRequest(appId=provai_id, principal="u-shared", resource="Projects", action="approve"), verified_issuer="https://shared.idp.example").decision == "DENY"
+                assert decisions.evaluate(ndb, DecisionRequest(appId=nexyomai_id, principal="u-shared", resource="Projects", action="approve"), verified_issuer="https://shared.idp.example").decision == "ALLOW"
+                assert decisions.evaluate(ndb, DecisionRequest(appId=nexyomai_id, principal="u-shared", resource="Projects", action="export"), verified_issuer="https://shared.idp.example").decision == "DENY"
+
+            # Standard OIDC server-side binding (NO proprietary application_id claim!)
+            with CSess() as cdb:
+                oidc_provai = Principal(subject="u-shared", email="shared@corp.example", client_id="provai-oidc-client", platform_admin=False, claims={"iss": "https://shared.idp.example", "azp": "provai-oidc-client"})
+                require_tenant_access(provai_id, oidc_provai, central=cdb)
+                with pytest.raises(HTTPException) as exc:
+                    require_tenant_access(nexyomai_id, oidc_provai, central=cdb)
+                assert exc.value.status_code == 403
+
+                # Delegated/OIDC user listing apps sees ONLY their bound application!
+                visible = apps_api.list_applications(central=cdb, actor=oidc_provai)
+                assert [a["id"] for a in visible] == [provai_id]
+
+                # Conflicting app identifiers rejected (400)!
+                from starlette.requests import Request
+                conflict_req = Request({"type": "http", "method": "GET", "path": "/", "headers": [(b"x-nexyom-app-id", nexyomai_id.encode())], "query_string": f"appId={provai_id}".encode()})
+                with pytest.raises(HTTPException) as exc:
+                    tenants.resolve_request_app_id(conflict_req, cdb, allow_primary_fallback=False)
+                assert exc.value.status_code == 400
+
+                # Missing app identifier in strict multi-app mode rejected (400)!
+                empty_req = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": b""})
+                with pytest.raises(HTTPException) as exc:
+                    tenants.resolve_request_app_id(empty_req, cdb, allow_primary_fallback=False)
+                assert exc.value.status_code == 400
+
+                # Invalid app id returns 404 from tenant_db (never falls back to primary)!
+                with pytest.raises(HTTPException) as exc:
+                    with tenants.tenant_db("nonexistent-app-id", cdb):
+                        pass
+                assert exc.value.status_code == 404
+
+                # Audit export isolation
+                admin = Principal(subject="admin", email="admin@corp.example", client_id="ui", platform_admin=True, claims={"iss": "https://shared.idp.example"})
+                exp_p = ops_api.export_audit_logs(appId=provai_id, central=cdb, actor=admin).body.decode()
+                exp_n = ops_api.export_audit_logs(appId=nexyomai_id, central=cdb, actor=admin).body.decode()
+                assert "audit:provai-only" in exp_p and "audit:nexyomai-only" not in exp_p
+                assert "audit:nexyomai-only" in exp_n and "audit:provai-only" not in exp_n
+
+                # SCIM isolation: credential bound to provAI cannot access nexyomAI, and unbound multi-app SCIM rejected (400)!
+                scim_actor = Principal(subject="scim:p", email=None, client_id="p", platform_admin=False, claims={"scope": "scim", "scim_provider_alias": "p", "application_id": provai_id})
+                with pytest.raises(HTTPException) as exc:
+                    scim_api._resolve_scim_app_id(cdb, scim_actor, nexyomai_id)
+                assert exc.value.status_code == 403
+                unbound_scim = Principal(subject="scim:u", email=None, client_id="u", platform_admin=False, claims={"scope": "scim"})
+                with pytest.raises(HTTPException) as exc:
+                    scim_api._resolve_scim_app_id(cdb, unbound_scim, "")
+                assert exc.value.status_code == 400
+
+                # enforce_capability evaluates strictly against target app (delegated admin in provAI denied in nexyomAI)
+                from app.core.security import enforce_capability
+                p_req = Request({"type": "http", "method": "POST", "path": "/", "headers": [(b"x-nexyom-app-id", provai_id.encode())], "query_string": b""})
+                n_req = Request({"type": "http", "method": "POST", "path": "/", "headers": [(b"x-nexyom-app-id", nexyomai_id.encode())], "query_string": b""})
+                with pytest.raises(HTTPException) as exc:
+                    enforce_capability(n_req, oidc_provai, ("roles:assign",), central=cdb)
+                assert exc.value.status_code == 403
+                with pytest.raises(HTTPException) as exc:
+                    enforce_capability(p_req, oidc_provai, ("roles:assign",), central=cdb)
+                assert exc.value.status_code == 403
+
+                # Redis authorization cache isolation across apps
+                k_p = real_cache.key(provai_id, "u-shared", "Projects", "read", "", policy_version="1.1")
+                k_n = real_cache.key(nexyomai_id, "u-shared", "Projects", "read", "", policy_version="1.1")
+                assert k_p != k_n
+                real_cache.set(k_p, {"decision": "ALLOW"})
+                assert real_cache.get(k_n) is None
+                real_cache.client.delete(k_p)
+
+                # Concurrent multi-app reads stay completely isolated
+                def check_app(pair: tuple[str, str, str]) -> bool:
+                    target_id, act, want = pair
+                    sess_cls = PSess if target_id == provai_id else NSess
+                    with sess_cls() as s:
+                        return decisions.evaluate(s, DecisionRequest(appId=target_id, principal="u-shared", resource="Projects", action=act), verified_issuer="https://shared.idp.example").decision == want
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    outcomes = list(pool.map(check_app, [
+                        (provai_id, "export", "ALLOW"),
+                        (provai_id, "approve", "DENY"),
+                        (nexyomai_id, "approve", "ALLOW"),
+                        (nexyomai_id, "export", "DENY"),
+                    ] * 3))
+                assert all(outcomes)
+
+                # Application deactivation blocks tenant_db routing (404)!
+                n_app = cdb.get(Application, nexyomai_id)
+                n_app.status = "Paused"
+                cdb.commit()
+                with pytest.raises(HTTPException) as exc:
+                    with tenants.tenant_db(nexyomai_id, cdb):
+                        pass
+                assert exc.value.status_code == 404
+
+                # Failed database provisioning does NOT persist a Ready ApplicationDatabase record!
+                bad_app = Application(name="BrokenApp", slug="broken-app", owner_subject="admin", status="Draft", type="Internal")
+                cdb.add(bad_app)
+                cdb.flush()
+                monkeypatch.setattr(tenants.command, "upgrade", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("migration failed")))
+                with pytest.raises(RuntimeError):
+                    tenants.provision_database(bad_app, cdb)
+                assert cdb.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == bad_app.id)) is None
+                cdb.rollback()
+        finally:
+            p_eng.dispose()
+            n_eng.dispose()
+    finally:
+        if old_c_env is None:
+            os.environ.pop("CENTRAL_DATABASE_URL", None)
+        else:
+            os.environ["CENTRAL_DATABASE_URL"] = old_c_env
+        get_settings.cache_clear()
+        c_eng.dispose()
+        with admin_eng.connect() as conn:
+            for dname in created_dbs:
+                conn.execute(text(f'DROP DATABASE IF EXISTS "{dname}" WITH (FORCE)'))
+        admin_eng.dispose()

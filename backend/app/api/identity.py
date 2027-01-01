@@ -304,11 +304,55 @@ def create_provider(body: IdentityProviderWrite, central: Session = Depends(get_
     return _serialize_idp(row)
 
 
+def _enqueue_broker_outbox(
+    central: Session,
+    *,
+    application_id: str | None,
+    event_type: str,
+    target_system: str,
+    alias: str,
+    provider_id: str,
+    error_msg: str,
+) -> str | None:
+    """Enqueue durable Keycloak broker cleanup in the bound app DB (or first Ready app DB for shared IdPs)."""
+    try:
+        from app.models.central import Application, ApplicationDatabase
+        from app.services.outbox import _sanitize_error, enqueue_outbox_operation
+        from app.services.tenants import tenant_db
+
+        target_app_id = application_id
+        if not target_app_id:
+            ready = central.scalars(
+                select(ApplicationDatabase.application_id)
+                .join(Application, Application.id == ApplicationDatabase.application_id)
+                .where(ApplicationDatabase.status == "Ready", Application.status.in_(["Active", "Draft"]))
+                .order_by(Application.created_at.asc())
+            ).first()
+            target_app_id = ready
+        if not target_app_id:
+            return None
+        with tenant_db(target_app_id, central) as db:
+            entry = enqueue_outbox_operation(
+                db,
+                event_type=event_type,
+                target_system=target_system,
+                target_ref=alias,
+                payload={"providerId": provider_id, "alias": alias, "initialError": _sanitize_error(error_msg)},
+                idempotency_key=f"{target_system}:{provider_id}:{alias}",
+            )
+            entry_id = entry.id
+            db.commit()
+            return entry_id
+    except Exception:
+        return None
+
+
 @router.patch("/providers/{provider_id}")
 def update_provider(provider_id: str, body: IdentityProviderWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     row = central.get(IdentityProvider, provider_id)
     if not row:
         raise HTTPException(status_code=404, detail="Identity provider not found")
+    prev_status = row.status
     clean_cfg, secrets = _extract_secrets(body.config)
     merged_cfg = {key: value for key, value in {**(row.config or {}), **clean_cfg}.items() if key.lower() != "pkceenabled"}
     plain_client_secret = secrets.get("client_secret") or (decrypt(row.encrypted_secret) if row.encrypted_secret else None)
@@ -354,7 +398,29 @@ def update_provider(provider_id: str, body: IdentityProviderWrite, central: Sess
         row.last_tested_at = datetime.now(timezone.utc)
         row.last_test_status = "Success" if validation_result.get("success") else "Failed"
         row.last_test_message = str(validation_result.get("message") or "")
-    central.add(PlatformAuditLog(actor_subject=actor.subject, action="idp:update", target=row.alias, result="Changed", metadata_json={"type": row.type, "protocol": row.protocol}))
+    broker_disable: dict[str, Any] | None = None
+    if prev_status == "Active" and body.status != "Active" and row.protocol in {"OIDC", "SAML"} and not get_settings().is_on_premises and get_settings().keycloak_admin_client_secret:
+        try:
+            broker = IdentityBroker()
+            existing_broker = broker._request("GET", f"/{row.alias}", allow_missing=True)
+            if existing_broker is not None:
+                existing_broker["enabled"] = False
+                broker._request("PUT", f"/{row.alias}", existing_broker)
+            broker_disable = {"disabled": True}
+        except Exception as exc:
+            from app.services.outbox import _sanitize_error
+            err_msg = _sanitize_error(str(exc))
+            outbox_id = _enqueue_broker_outbox(
+                central,
+                application_id=row.application_id,
+                event_type="idp.broker-disable",
+                target_system="keycloak_broker_disable",
+                alias=row.alias,
+                provider_id=row.id,
+                error_msg=err_msg,
+            )
+            broker_disable = {"disabled": False, "error": err_msg, "outboxId": outbox_id}
+    central.add(PlatformAuditLog(actor_subject=actor.subject, action="idp:update", target=row.alias, result="Changed", metadata_json={"type": row.type, "protocol": row.protocol, "status": row.status, "brokerDisable": broker_disable}))
     central.commit()
     return _serialize_idp(row)
 
@@ -366,13 +432,26 @@ def delete_provider(provider_id: str, central: Session = Depends(get_central_db)
         raise HTTPException(status_code=404, detail="Identity provider not found")
     alias = row.alias
     protocol = row.protocol
+    app_id = row.application_id
+    pid = row.id
     broker_cleanup: dict[str, Any] | None = None
     if protocol in {"OIDC", "SAML"} and not get_settings().is_on_premises and get_settings().keycloak_admin_client_secret:
         try:
             IdentityBroker().delete(alias)
             broker_cleanup = {"removed": True}
         except Exception as exc:
-            broker_cleanup = {"removed": False, "error": str(exc)}
+            from app.services.outbox import _sanitize_error
+            err_msg = _sanitize_error(str(exc))
+            outbox_id = _enqueue_broker_outbox(
+                central,
+                application_id=app_id,
+                event_type="idp.broker-delete",
+                target_system="keycloak_broker_delete",
+                alias=alias,
+                provider_id=pid,
+                error_msg=err_msg,
+            )
+            broker_cleanup = {"removed": False, "error": err_msg, "outboxId": outbox_id}
     central.delete(row)
     central.add(PlatformAuditLog(actor_subject=actor.subject, action="idp:delete", target=alias, result="Changed", metadata_json={"brokerCleanup": broker_cleanup}))
     central.commit()

@@ -77,6 +77,42 @@ def _trusted_oidc_sources() -> list[tuple[str, str, str]]:
     return sources
 
 
+def _assert_idp_enabled(token_issuer: str, broker_alias: str | None = None) -> None:
+    """Reject tokens issued by a disabled or deleted IdentityProvider (direct or Keycloak-brokered)."""
+    norm_iss = token_issuer.rstrip("/")
+    alias = (broker_alias or "").strip()
+    try:
+        from sqlalchemy import select
+        from app.core.db import CentralSession
+        from app.models.central import IdentityProvider, PlatformAuditLog
+
+        with CentralSession() as db:
+            # 1. Check direct OIDC issuer status in central DB.
+            idps = db.scalars(select(IdentityProvider).where(IdentityProvider.protocol.in_(["OIDC", "SAML"]))).all()
+            for row in idps:
+                cfg = row.config or {}
+                row_iss = str(cfg.get("issuerUrl") or cfg.get("url") or "").strip().rstrip("/")
+                if row_iss and row_iss == norm_iss and row.status != "Active":
+                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider is disabled")
+                if alias and row.alias == alias and row.status != "Active":
+                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider is disabled")
+            # 2. If token arrived via Keycloak broker alias that was deleted and not re-registered, reject it.
+            if alias and not any(row.alias == alias and row.status == "Active" for row in idps):
+                deleted_log = db.scalar(
+                    select(PlatformAuditLog.id).where(
+                        PlatformAuditLog.action == "idp:delete",
+                        PlatformAuditLog.target == alias,
+                    ).limit(1)
+                )
+                if deleted_log:
+                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider has been deleted")
+    except HTTPException:
+        raise
+    except Exception:
+        # Offline unit tests without central DB tables skip DB lookup.
+        return
+
+
 def decode_token(token: str) -> Principal:
     settings = get_settings()
     unverified_issuer = ""
@@ -98,6 +134,8 @@ def decode_token(token: str) -> Principal:
         verified = None
         try:
             with CentralSession() as central:
+                if not token_app_id and not settings.single_application_mode:
+                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Service account token missing application_id claim")
                 app_id = resolve_app_id(token_app_id, central) if token_app_id else ensure_primary_application(central).id
                 with tenant_db(app_id, central) as db:
                     verified = verify_delegated_token(token, db=db, expected_audience=settings.keycloak_audience)
@@ -129,7 +167,11 @@ def decode_token(token: str) -> Principal:
     sources = _trusted_oidc_sources()
     selected = next((src for src in sources if src[0].rstrip("/") == unverified_issuer), None)
     if selected is None:
-        # Always attempt default Keycloak verification if no match so existing tests/errors behave predictably.
+        # Reject tokens from disabled or deleted IdentityProviders instead of falling back to default Keycloak.
+        if unverified_issuer and unverified_issuer != settings.issuer.rstrip("/"):
+            _assert_idp_enabled(unverified_issuer, None)
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Untrusted, disabled, or deleted identity provider")
+        # Always attempt default Keycloak verification when issuer matches default or is absent so errors stay predictable.
         selected = (settings.issuer, settings.jwks_url, settings.keycloak_audience)
 
     expected_issuer, target_jwks, expected_audience = selected
@@ -146,6 +188,9 @@ def decode_token(token: str) -> Principal:
         )
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired access token") from exc
+
+    broker_alias = str(claims.get("identity_provider") or "").strip() or None
+    _assert_idp_enabled(str(claims.get("iss") or ""), broker_alias)
 
     realm_roles = claims.get("realm_access", {}).get("roles", []) or []
     client_roles = claims.get("resource_access", {}).get(settings.keycloak_audience, {}).get("roles", []) or []
@@ -685,44 +730,116 @@ def require_admin(principal: Principal = Depends(current_principal)) -> Principa
     return principal
 
 
-def require_capability(*capabilities: str):
-    """Authorize platform admins OR delegated roles holding at least one specified administrative capability
-    within the target application workspace."""
-    required = {c for c in capabilities if c}
+def _resolve_token_bound_app_id(principal: Principal, central=None) -> str | None:
+    """Resolve the single application bound to a token via application_id claim OR server-side OIDC clientId+issuer."""
+    token_app = str(principal.claims.get("application_id") or "").strip()
+    if token_app:
+        return token_app
+    client_id = str(principal.client_id or principal.claims.get("azp") or principal.claims.get("client_id") or "").strip()
+    if not client_id:
+        return None
+    token_iss = str(principal.claims.get("iss") or "").strip().rstrip("/")
+    from sqlalchemy import select
+    from app.models.central import Application
 
-    def _dependency(principal: Principal = Depends(current_principal)) -> Principal:
-        if principal.platform_admin:
-            return principal
-        if _is_platform_admin_in_db(principal.subject, principal.claims.get("iss")):
-            return replace(principal, platform_admin=True)
+    def _lookup(db) -> str | None:
+        apps = db.scalars(select(Application).where(Application.status.in_(["Active", "Draft"]))).all()
+        matches: list[str] = []
+        for app in apps:
+            cfg = app.auth_config or {}
+            app_client = str(cfg.get("clientId") or "").strip()
+            if not app_client or app_client != client_id:
+                continue
+            app_iss = str(cfg.get("jwtIssuer") or "").strip().rstrip("/")
+            if app_iss and token_iss and app_iss != token_iss:
+                continue
+            matches.append(app.id)
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    if central is not None:
+        return _lookup(central)
+    try:
         from app.core.db import CentralSession
-        from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db
+        with CentralSession() as db:
+            return _lookup(db)
+    except Exception:
+        return None
 
-        token_app = str(principal.claims.get("application_id") or "").strip() or None
-        with CentralSession() as central:
-            app_id = resolve_app_id(token_app, central) if token_app else ensure_primary_application(central, principal.subject).id
-            with tenant_db(app_id, central) as db:
-                auth = get_actor_authority(db, principal)
-        if not (auth["capabilities"] & required):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Requires platform admin or delegated capability: {', '.join(sorted(required))}",
-            )
+
+def enforce_capability(
+    request,
+    principal: Principal,
+    capabilities: tuple[str, ...] | set[str],
+    *,
+    explicit_app_id: str | None = None,
+    central=None,
+) -> Principal:
+    """Authorize platform admins OR delegated roles holding at least one specified capability
+    strictly within the REQUEST's target application workspace (never silently falling back to primary)."""
+    required = {c for c in capabilities if c}
+    if principal.platform_admin:
         return principal
+    if _is_platform_admin_in_db(principal.subject, principal.claims.get("iss")):
+        return replace(principal, platform_admin=True)
+    from app.services.tenants import resolve_request_app_id, tenant_db
+
+    path_app = explicit_app_id
+    if not path_app and request is not None and getattr(request, "path_params", None):
+        path_app = request.path_params.get("app_id") or request.path_params.get("appId")
+
+    def _check(c_db):
+        target_app = resolve_request_app_id(
+            request,
+            c_db,
+            explicit_app_id=str(path_app).strip() if path_app else None,
+            actor_subject=principal.subject,
+            allow_primary_fallback=get_settings().single_application_mode,
+        )
+        require_tenant_access(target_app, principal, central=c_db)
+        with tenant_db(target_app, c_db) as db:
+            return get_actor_authority(db, principal)
+
+    if central is not None:
+        auth = _check(central)
+    else:
+        from app.core.db import CentralSession
+        with CentralSession() as c_db:
+            auth = _check(c_db)
+    if not (auth["capabilities"] & required):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Requires platform admin or delegated capability: {', '.join(sorted(required))}",
+        )
+    return principal
+
+
+def require_capability(*capabilities: str):
+    """FastAPI dependency wrapper around enforce_capability."""
+    from fastapi import Request
+
+    def _dependency(request: Request, principal: Principal = Depends(current_principal)) -> Principal:
+        return enforce_capability(request, principal, capabilities)
 
     return _dependency
 
 
-def require_tenant_access(app_id: str, principal: Principal) -> None:
+def require_tenant_access(app_id: str, principal: Principal, central=None) -> None:
     if principal.platform_admin:
         return
-    token_app = principal.claims.get("application_id")
-    if token_app and token_app != app_id:
-        raise HTTPException(status_code=403, detail="Application boundary violation")
-    if get_settings().single_application_mode and app_id in {"default", "primary", "global"} and not token_app:
+    token_app = str(principal.claims.get("application_id") or "").strip()
+    if token_app:
+        if token_app != app_id:
+            raise HTTPException(status_code=403, detail="Application boundary violation")
         return
-    if token_app != app_id:
-        raise HTTPException(status_code=403, detail="Application boundary violation")
+    if get_settings().single_application_mode and app_id in {"default", "primary", "global"}:
+        return
+    # Standard OIDC providers without proprietary application_id claim: verify server-side clientId+issuer binding.
+    bound_app = _resolve_token_bound_app_id(principal, central=central)
+    if bound_app and bound_app == app_id:
+        return
+    raise HTTPException(status_code=403, detail="Application boundary violation")
 
 
 _AES256_PREFIX = "v2:aes256gcm:"

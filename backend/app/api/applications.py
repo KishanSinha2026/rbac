@@ -253,14 +253,16 @@ def _compute_onboarding(app: Application, central: Session) -> dict[str, Any]:
 
 @router.get("")
 def list_applications(central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
-    """List registered applications. Non-admin users see only their authorized application."""
-    if actor.platform_admin:
+    """List registered applications. Non-admin users see only their authorized application (via claim or OIDC binding)."""
+    from app.core.security import _is_platform_admin_in_db, _resolve_token_bound_app_id
+
+    if actor.platform_admin or _is_platform_admin_in_db(actor.subject, actor.claims.get("iss")):
         rows = central.scalars(select(Application).order_by(Application.is_primary.desc(), Application.name.asc())).all()
     else:
-        token_app = str(actor.claims.get("application_id") or "").strip()
-        if not token_app:
+        bound_app_id = _resolve_token_bound_app_id(actor, central=central)
+        if not bound_app_id:
             return []
-        app = central.get(Application, token_app)
+        app = central.get(Application, bound_app_id)
         rows = [app] if app else []
     return [_serialize_app_summary(row, central) for row in rows]
 

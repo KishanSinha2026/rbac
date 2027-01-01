@@ -10,6 +10,7 @@ from app.core.db import get_central_db
 from app.core.security import Principal, current_principal, extract_verified_oauth_scopes, require_admin, require_tenant_access
 from app.models.central import Application
 from app.models.tenant import AuditEvent, AuthorizationDecision, Group, GroupRoleMapping, Permission, Resource, Role, RolePermission, RoleScopeAssignment, Scope, ScopeInstance, User, UserRole
+from app.services.authz_revision import compute_decision_ttl, read_authoritative_revision
 from app.services.cache import cache
 from app.services.decisions import evaluate, resolve_endpoint_action
 from app.services.identity_correlation import extract_entra_tenant_id, find_correlated_user
@@ -18,7 +19,7 @@ from app.services.scope_resolution import (
     sign_gateway_attestation,
     verify_gateway_secret,
 )
-from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db
+from app.services.tenants import ensure_primary_application, resolve_app_id, resolve_request_app_id, tenant_db
 
 
 router = APIRouter(tags=["Authorization"])
@@ -45,8 +46,8 @@ class EndpointSimulationRequest(BaseModel):
 @router.post("/decisions", response_model=DecisionResponse)
 def decide(body: DecisionRequest, request: Request, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     started = time.monotonic()
-    app_id = resolve_app_id(body.appId, central)
-    require_tenant_access(app_id, actor)
+    app_id = resolve_request_app_id(request, central, explicit_app_id=body.appId, actor_subject=actor.subject)
+    require_tenant_access(app_id, actor, central=central)
     verified_scopes = extract_verified_oauth_scopes(actor.claims)
     is_service_account = actor.claims.get("service_account") is True
     if is_service_account:
@@ -90,12 +91,29 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
             eff_scope = body.scope
 
         eff_req = body.model_copy(update={"scope": eff_scope}) if eff_scope != body.scope else body
+        # Authoritative revision from PostgreSQL FIRST — DB errors fail closed (503), never serve stale cache.
         try:
-            policy_version = cache.current_version(app_id)
-            key = cache.key(app_id, body.principal, body.resource, body.action, eff_scope, policy_version=policy_version, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_oid or ''}|{verified_tid or ''}")
-            cached = cache.get(key, app_id=app_id) if not body.context else None
-        except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail="Authorization unavailable") from exc
+            authz_rev = read_authoritative_revision(db, app_record)
+            cache_ttl = 0 if body.context else compute_decision_ttl(
+                db,
+                body.principal,
+                issuer=verified_issuer,
+                external_id=verified_oid,
+                provider_alias="entra_id" if verified_oid else None,
+                tenant_id=verified_tid,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Authorization service unavailable") from exc
+
+        key = cache.key(app_id, body.principal, body.resource, body.action, eff_scope, policy_version=authz_rev, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_oid or ''}|{verified_tid or ''}")
+        cached = None
+        redis_available = True
+        if cache_ttl > 0:
+            try:
+                cached = cache.get(key, app_id=app_id)
+            except RuntimeError:
+                redis_available = False
+                cached = None
 
         if cached:
             result = DecisionResponse.model_validate(cached)
@@ -143,15 +161,12 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
             category="Authorization",
             duration_ms=duration_ms,
             ip_address=request.client.host if request.client else None,
-            metadata_json=redact_sensitive({"matchedPolicy": result.matchedPolicy, "cacheHit": bool(cached), "enforcementMode": enf_mode}),
+            metadata_json=redact_sensitive({"matchedPolicy": result.matchedPolicy, "cacheHit": bool(cached), "enforcementMode": enf_mode, "authzRevision": authz_rev}),
         ))
         db.commit()
 
-    if not cached and not body.context:
-        try:
-            cache.set_if_version(app_id, policy_version, key, result.model_dump())
-        except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail="Authorization unavailable") from exc
+    if not cached and cache_ttl > 0 and redis_available:
+        cache.set_for_db_revision(app_id, authz_rev, key, result.model_dump(), ttl_seconds=cache_ttl)
     return result.model_copy(update={"enforcementMode": enf_mode})
 
 
@@ -189,14 +204,19 @@ def _validate_untrusted_scope_header(db: Session, orig_path: str, header_scope: 
 def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     """Automatically resolve HTTP method + path to registered resource + action and enforce RBAC."""
     started = time.monotonic()
-    if central is None or not body.appId or body.appId in {"primary", "default", "global"}:
+    if central is None or (not body.appId and (request is None or not request.headers.get("X-Nexyom-App-Id"))):
+        app = ensure_primary_application(central)
+        app_id = app.id
+    elif body.appId in {"primary", "default", "global"} and (request is None or not request.headers.get("X-Nexyom-App-Id")):
         app = ensure_primary_application(central)
         app_id = app.id
     else:
-        app_id = resolve_app_id(body.appId, central)
-        app = central.get(Application, app_id) or ensure_primary_application(central)
+        app_id = resolve_request_app_id(request, central, explicit_app_id=body.appId, actor_subject=actor.subject)
+        app = central.get(Application, app_id)
+        if not app:
+            raise HTTPException(status_code=404, detail="Application not found or inactive")
         app_id = app.id
-    require_tenant_access(app_id, actor)
+    require_tenant_access(app_id, actor, central=central)
     verified_scopes = extract_verified_oauth_scopes(actor.claims)
     principal_id = body.principal or actor.subject
     if actor.claims.get("service_account") is True:
@@ -294,11 +314,26 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
         verified_scopes = extract_verified_oauth_scopes(actor.claims)
         scopes_sig = ",".join(sorted(verified_scopes))
         try:
-            ep_version = cache.current_version(app_id)
-            ep_key = cache.key(app_id, principal_id, resource.name, action.name, eff_scope, policy_version=ep_version, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_oid or ''}|{verified_tid or ''}")
-            ep_cached = cache.get(ep_key, app_id=app_id) if not body.context else None
-        except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail="Authorization unavailable") from exc
+            ep_version = read_authoritative_revision(db, app)
+            ep_ttl = 0 if body.context else compute_decision_ttl(
+                db,
+                principal_id,
+                issuer=verified_issuer,
+                external_id=verified_oid,
+                provider_alias="entra_id" if verified_oid else None,
+                tenant_id=verified_tid,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Authorization service unavailable") from exc
+        ep_key = cache.key(app_id, principal_id, resource.name, action.name, eff_scope, policy_version=ep_version, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_oid or ''}|{verified_tid or ''}")
+        ep_cached = None
+        ep_redis_ok = True
+        if ep_ttl > 0:
+            try:
+                ep_cached = cache.get(ep_key, app_id=app_id)
+            except RuntimeError:
+                ep_redis_ok = False
+                ep_cached = None
         if ep_cached:
             result = DecisionResponse.model_validate(ep_cached)
             policy_id = None
@@ -324,10 +359,10 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
         db.add(AuthorizationDecision(
             actor=actor.subject,
             subject=principal_id,
-            tenant_key=actor.tenant_id,
+            tenant_key=verified_tid,
             resource=resource.name,
             action=action.name,
-            scope=body.scope,
+            scope=eff_scope,
             method=body.method.upper(),
             path=body.path,
             decision=result.decision,
@@ -340,7 +375,7 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
         db.add(AuditEvent(
             actor=actor.subject,
             subject=principal_id,
-            tenant_key=actor.tenant_id,
+            tenant_key=verified_tid,
             policy_id=policy_id,
             action=f"{resource.name}:{action.name}",
             target=f"{body.method.upper()} {body.path}",
@@ -349,14 +384,11 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
             category="Authorization",
             duration_ms=duration_ms,
             ip_address=request.client.host if request.client else None,
-            metadata_json=redact_sensitive({"matchedPolicy": result.matchedPolicy, "cacheHit": bool(ep_cached)}),
+            metadata_json=redact_sensitive({"matchedPolicy": result.matchedPolicy, "cacheHit": bool(ep_cached), "authzRevision": ep_version}),
         ))
         db.commit()
-        if not ep_cached and not body.context:
-            try:
-                cache.set_if_version(app_id, ep_version, ep_key, result.model_dump())
-            except RuntimeError as exc:
-                raise HTTPException(status_code=503, detail="Authorization unavailable") from exc
+        if not ep_cached and ep_ttl > 0 and ep_redis_ok:
+            cache.set_for_db_revision(app_id, ep_version, ep_key, result.model_dump(), ttl_seconds=ep_ttl)
         return result.model_copy(update={"enforcementMode": app.enforcement_mode})
 
 
@@ -371,14 +403,20 @@ def apisix_forward_auth(request: Request, response: Response = None, central: Se
     qs_app_id = request.query_params.get("appId") if getattr(request, "scope", None) and "query_string" in request.scope else None
     req_app_id = request.headers.get("X-Nexyom-App-Id") or qs_app_id
     try:
-        if central is None or not req_app_id or req_app_id in {"primary", "default", "global"}:
+        if central is None or (not req_app_id and not qs_app_id):
+            app = ensure_primary_application(central)
+        elif req_app_id in {"primary", "default", "global"} and not qs_app_id:
             app = ensure_primary_application(central)
         else:
-            app_id = resolve_app_id(req_app_id, central)
-            app = central.get(Application, app_id) or ensure_primary_application(central)
+            app_id = resolve_request_app_id(request, central, explicit_app_id=req_app_id or qs_app_id, actor_subject=actor.subject)
+            app = central.get(Application, app_id)
+            if not app:
+                raise HTTPException(status_code=404, detail="Application not found or inactive")
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Authorization service unavailable") from exc
-    require_tenant_access(app.id, actor)
+    require_tenant_access(app.id, actor, central=central)
     if app.enforcement_mode == "Disabled":
         reason = "Enforcement is disabled; request observed only."
         with tenant_db(app.id, central) as db:
@@ -466,9 +504,24 @@ def apisix_forward_auth(request: Request, response: Response = None, central: Se
             verified_tid = (str(actor.claims.get("tid") or "").strip() or extract_entra_tenant_id(verified_issuer)) if is_entra else actor.tenant_id
             verified_scopes = extract_verified_oauth_scopes(actor.claims)
             scopes_sig = ",".join(sorted(verified_scopes))
-            gw_version = cache.current_version(app.id)
+            gw_version = read_authoritative_revision(db, app)
+            gw_ttl = compute_decision_ttl(
+                db,
+                actor.subject,
+                issuer=verified_issuer,
+                external_id=verified_oid,
+                provider_alias="entra_id" if verified_oid else None,
+                tenant_id=verified_tid,
+            )
             cache_key = cache.key(app.id, actor.subject, resource.name, action.name, scope, policy_version=gw_version, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_oid or ''}|{verified_tid or ''}")
-            cached = cache.get(cache_key, app_id=app.id)
+            cached = None
+            gw_redis_ok = True
+            if gw_ttl > 0:
+                try:
+                    cached = cache.get(cache_key, app_id=app.id)
+                except RuntimeError:
+                    gw_redis_ok = False
+                    cached = None
             if cached:
                 result = DecisionResponse.model_validate(cached)
                 policy_id = None
@@ -487,10 +540,12 @@ def apisix_forward_auth(request: Request, response: Response = None, central: Se
                     if not u_row or u_row.status != "Active" or getattr(u_row, "access_revoked", False) or getattr(u_row, "deleted_in_source", False):
                         cached = None
                         result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_tenant_id=verified_tid)
-                        cache.set_if_version(app.id, gw_version, cache_key, result.model_dump())
+                        if gw_ttl > 0 and gw_redis_ok:
+                            cache.set_for_db_revision(app.id, gw_version, cache_key, result.model_dump(), ttl_seconds=gw_ttl)
             else:
                 result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_tenant_id=verified_tid)
-                cache.set_if_version(app.id, gw_version, cache_key, result.model_dump())
+                if gw_ttl > 0 and gw_redis_ok:
+                    cache.set_for_db_revision(app.id, gw_version, cache_key, result.model_dump(), ttl_seconds=gw_ttl)
             db.add(AuthorizationDecision(
                 actor=actor.subject,
                 subject=actor.subject,

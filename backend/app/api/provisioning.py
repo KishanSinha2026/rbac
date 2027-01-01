@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -232,19 +232,50 @@ def provision_on_login(body: LoginProvisionRequest | None = None, central: Sessi
 
 
 @router.post("/users/{user_id}/revoke-access")
-def revoke_user_access(user_id: str, body: RevokeAccessRequest, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("users:revoke"))):
-    """Emergency access revocation overrides immutable system-managed assignments without deleting audit history."""
-    app = ensure_primary_application(central, actor.subject)
-    with tenant_db(app.id, central) as db:
+def revoke_user_access(
+    user_id: str,
+    body: RevokeAccessRequest,
+    request: Request = None,
+    appId: str | None = None,
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(require_capability("users:revoke")),
+):
+    """Emergency access revocation overrides immutable system-managed assignments without deleting audit history.
+
+    Commits local revocation, audit record, and durable outbox operations atomically in ONE transaction
+    so Keycloak, Redis, or webhook failures can never prevent or lose local access revocation.
+    """
+    from app.services.outbox import enqueue_outbox_operation, enqueue_webhook_outbox_events, process_pending_outbox
+
+    if central is None:
+        app = ensure_primary_application(central, actor.subject)
+        app_id = app.id
+    else:
+        from app.services.tenants import resolve_request_app_id
+        from app.core.security import require_tenant_access
+        app_id = resolve_request_app_id(
+            request,
+            central,
+            explicit_app_id=appId,
+            actor_subject=actor.subject,
+            allow_primary_fallback=get_settings().single_application_mode,
+        )
+        require_tenant_access(app_id, actor, central=central)
+
+    settings = get_settings()
+    do_kc = bool(not settings.is_on_premises and settings.keycloak_admin_client_secret)
+    with tenant_db(app_id, central) as db:
         user = db.get(User, user_id)
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
         assert_actor_can_manage_user(db, actor, user.id, required_capability="users:revoke", operation="revoke")
+        now = datetime.now(timezone.utc)
         user.access_revoked = True
         user.status = "Paused"
         user.revoked_reason = body.reason
-        user.revoked_at = datetime.now(timezone.utc)
+        user.revoked_at = now
         user_subject = user.subject
+        rev_ts = int(now.timestamp())
         db.add(AuditEvent(
             actor=actor.subject,
             subject=user_subject,
@@ -255,25 +286,58 @@ def revoke_user_access(user_id: str, body: RevokeAccessRequest, central: Session
             category="Security",
             metadata_json={"reason": body.reason, "userId": user.id},
         ))
-        # Commit revocation FIRST so the user is immediately revoked even if Keycloak or webhooks fail.
+        kc_entry = None
+        if do_kc:
+            kc_entry = enqueue_outbox_operation(
+                db,
+                event_type="user.logout",
+                target_system="keycloak_logout",
+                target_ref=user_subject,
+                payload={"userId": user.id, "subject": user_subject, "reason": body.reason},
+                idempotency_key=f"kc-logout:{user.id}:{rev_ts}",
+            )
+        wh_entries = enqueue_webhook_outbox_events(
+            db,
+            "user.revoked",
+            {"userId": user.id, "subject": user_subject, "reason": body.reason, "revokedBy": actor.subject},
+            idempotency_scope=f"{user.id}:{rev_ts}",
+        )
+        # ONE atomic commit: revocation + audit + durable outbox rows survive any crash or downstream failure.
         db.commit()
-        cache.invalidate_app(app.id)
+        try:
+            cache.invalidate_app(app_id)
+        except Exception:
+            pass
 
         kc_logout = None
-        if not get_settings().is_on_premises and get_settings().keycloak_admin_client_secret:
-            import time
+        if kc_entry is not None:
+            kc_entry_id = kc_entry.id
+            from app.services.outbox import _claim_entries, _finalize_entry, _sanitize_error
             last_err = ""
+            ok = False
             for attempt in range(1, 4):
                 try:
-                    kc_logout = KeycloakAdminClient().logout_user_sessions(user_subject)
-                    last_err = ""
+                    res = KeycloakAdminClient().logout_user_sessions(user_subject)
+                    kc_logout = res
+                    ok = bool(res.get("revoked", res.get("ok", True))) if isinstance(res, dict) else True
+                    last_err = "" if ok else _sanitize_error(str(res.get("message") or "Keycloak logout failed"))
                     break
                 except Exception as exc:
-                    last_err = str(exc)
+                    last_err = _sanitize_error(str(exc))
                     if attempt < 3:
+                        import time
                         time.sleep(0.05 * attempt)
-            if last_err:
-                kc_logout = {"ok": False, "attempts": 3, "error": last_err}
+            try:
+                claimed = _claim_entries(db, limit=1, include_failed=False, entry_id=kc_entry_id)
+                if claimed:
+                    row = db.get(type(kc_entry), kc_entry_id)
+                    if row is not None:
+                        _finalize_entry(db, row, ok, last_err, actor.subject, datetime.now(timezone.utc))
+                        db.commit()
+            except Exception:
+                db.rollback()
+            if not ok:
+                kc_logout = {"ok": False, "attempts": 3, "error": last_err, "outboxId": kc_entry_id}
                 db.add(AuditEvent(
                     actor=actor.subject,
                     subject=user_subject,
@@ -282,34 +346,49 @@ def revoke_user_access(user_id: str, body: RevokeAccessRequest, central: Session
                     result="Denied",
                     source="Admin API",
                     category="Security",
-                    metadata_json={"userId": user.id, "attempts": 3, "error": last_err},
+                    metadata_json={"userId": user.id, "attempts": 3, "error": last_err, "outboxId": kc_entry_id},
                 ))
-                # Enqueue durable PostgreSQL outbox retry when upstream IdP logout fails.
-                try:
-                    from app.services.outbox import enqueue_outbox_operation
-                    enqueue_outbox_operation(
-                        db,
-                        event_type="user.logout",
-                        target_system="keycloak_logout",
-                        target_ref=user_subject,
-                        payload={"userId": user.id, "subject": user_subject, "reason": body.reason},
-                        idempotency_key=f"kc-logout:{user.id}:{int(user.revoked_at.timestamp()) if user.revoked_at else 0}",
-                    )
-                except Exception:
-                    pass
-        dispatch_lifecycle_event(db, "user.revoked", {"userId": user.id, "subject": user_subject, "reason": body.reason, "revokedBy": actor.subject})
-        db.commit()
-        return {"revoked": True, "userId": user.id, "status": user.status, "upstreamLogout": kc_logout}
+                db.commit()
+
+        if wh_entries:
+            try:
+                process_pending_outbox(db, limit=len(wh_entries), actor_subject=actor.subject)
+            except Exception:
+                db.rollback()
+        return {"revoked": True, "userId": user.id, "status": user.status, "upstreamLogout": kc_logout, "outboxEnqueued": (1 if kc_entry else 0) + len(wh_entries)}
 
 
 @router.post("/users/{user_id}/restore-access")
-def restore_user_access(user_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("users:revoke"))):
-    app = ensure_primary_application(central, actor.subject)
-    with tenant_db(app.id, central) as db:
+def restore_user_access(
+    user_id: str,
+    request: Request = None,
+    appId: str | None = None,
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(require_capability("users:revoke")),
+):
+    from app.services.outbox import enqueue_webhook_outbox_events, process_pending_outbox
+
+    if central is None:
+        app = ensure_primary_application(central, actor.subject)
+        app_id = app.id
+    else:
+        from app.services.tenants import resolve_request_app_id
+        from app.core.security import require_tenant_access
+        app_id = resolve_request_app_id(
+            request,
+            central,
+            explicit_app_id=appId,
+            actor_subject=actor.subject,
+            allow_primary_fallback=get_settings().single_application_mode,
+        )
+        require_tenant_access(app_id, actor, central=central)
+
+    with tenant_db(app_id, central) as db:
         user = db.get(User, user_id)
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
         assert_actor_can_manage_user(db, actor, user.id, required_capability="users:revoke", operation="restore")
+        now = datetime.now(timezone.utc)
         user.access_revoked = False
         user.status = "Active"
         user.revoked_reason = None
@@ -323,6 +402,20 @@ def restore_user_access(user_id: str, central: Session = Depends(get_central_db)
             category="Security",
             metadata_json={"userId": user.id},
         ))
+        wh_entries = enqueue_webhook_outbox_events(
+            db,
+            "user.restored",
+            {"userId": user.id, "subject": user.subject, "restoredBy": actor.subject},
+            idempotency_scope=f"{user.id}:{int(now.timestamp())}",
+        )
         db.commit()
-        cache.invalidate_app(app.id)
+        try:
+            cache.invalidate_app(app_id)
+        except Exception:
+            pass
+        if wh_entries:
+            try:
+                process_pending_outbox(db, limit=len(wh_entries), actor_subject=actor.subject)
+            except Exception:
+                db.rollback()
         return {"restored": True, "userId": user.id, "status": user.status}

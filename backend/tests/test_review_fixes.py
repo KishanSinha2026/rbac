@@ -354,7 +354,7 @@ def test_scim_bool_string_reenable_no_email_merge_and_group_filter_remove_replac
     monkeypatch.setattr(scim, "ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1"))
     monkeypatch.setattr(scim, "tenant_db", fake_tenant_db)
     monkeypatch.setattr(scim.cache, "invalidate_app", lambda app_id: None)
-    actor = Principal(subject="scim:idp", email=None, client_id="idp", platform_admin=True, claims={})
+    actor = Principal(subject="scim:idp", email=None, client_id="idp", platform_admin=True, claims={"application_id": "app-1"})
 
     # Existing user with same email MUST NOT be merged by email.
     existing = User(subject="orig-sub", name="Orig", email="shared@test", status="Active", type="Human")
@@ -447,7 +447,7 @@ def test_service_account_token_accepted_by_decode_token(tenant_db_session, monke
         audience=get_settings().keycloak_audience,
         scopes=["decisions:check"],
         token_type="service-account-token",
-        extra_claims={"service_account": True},
+        extra_claims={"service_account": True, "application_id": "app-1"},
     )
 
     @contextmanager
@@ -460,6 +460,7 @@ def test_service_account_token_accepted_by_decode_token(tenant_db_session, monke
 
     monkeypatch.setattr("app.core.db.CentralSession", fake_central)
     monkeypatch.setattr("app.services.tenants.ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1"))
+    monkeypatch.setattr("app.services.tenants.resolve_app_id", lambda app_id, central: app_id)
     monkeypatch.setattr("app.services.tenants.tenant_db", fake_tenant_db)
 
     principal = decode_token(token)
@@ -651,9 +652,16 @@ def test_http_routes_enforce_org_a_admin_vs_org_b_member(tenant_db_session, cent
         def __exit__(self, *args):
             pass
 
-    fastapi_app.dependency_overrides[current_principal] = lambda: actor
+    bound_actor = Principal(
+        subject=actor.subject,
+        email=actor.email,
+        client_id=actor.client_id,
+        platform_admin=actor.platform_admin,
+        claims={**(actor.claims or {}), "application_id": fake_app.id},
+    )
+    fastapi_app.dependency_overrides[current_principal] = lambda: bound_actor
     fastapi_app.dependency_overrides[get_central_db] = lambda: central_db_session
-    client = TestClient(fastapi_app)
+    client = TestClient(fastapi_app, headers={"X-Nexyom-App-Id": fake_app.id})
     try:
         # 1. Assignments: allowed in org A, forbidden in org B and globally.
         r_ok = client.post("/api/v1/assignments/users", json={"userId": ctx["target_a"].id, "roleId": ctx["admin_role"].id, "scopeInstanceId": ctx["inst_a"].id})
