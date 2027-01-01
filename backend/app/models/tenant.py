@@ -447,6 +447,8 @@ class LifecycleOutbox(IdMixin, TimestampMixin, TenantBase):
 class AuditArchive(IdMixin, TimestampMixin, TenantBase):
     """Tracks controlled archival of append-only audit records past the 12-month retention period."""
     __tablename__ = "audit_archives"
+    __table_args__ = (UniqueConstraint("window_key", name="uq_audit_archives_window_key"),)
+    window_key: Mapped[str | None] = mapped_column(String(180), index=True)
     window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     record_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

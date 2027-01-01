@@ -521,13 +521,20 @@ def require_permission(resource: str, action: str, scope_from_server=lambda requ
         import hashlib, hmac
         gw_secret = os.environ.get('GATEWAY_SHARED_SECRET', '').strip()
         if gw_secret:
+            import time as _time
             sig = request.headers.get('X-RBAC-Gateway-Signature', '')
             ts = request.headers.get('X-RBAC-Timestamp', '')
             subj = request.headers.get('X-RBAC-Principal', '')
             app_hdr = request.headers.get('X-RBAC-App-Id', '')
             res_scope = request.headers.get('X-RBAC-Resolved-Scope', '')
             dec = request.headers.get('X-RBAC-Decision', '')
-            msg = f"{request.method.upper()}|{request.url.path}|{subj}|{app_hdr}|{res_scope}|{dec}|{ts}".encode()
+            try:
+                ts_int = int(ts)
+            except ValueError as exc:
+                raise HTTPException(403, 'Direct backend bypass rejected: invalid gateway attestation timestamp') from exc
+            if abs(int(_time.time()) - ts_int) > 60:
+                raise HTTPException(403, 'Direct backend bypass rejected: expired gateway attestation')
+            msg = f"{request.method.upper()}|{request.url.path}|{subj}|{app_hdr}|{res_scope}|{dec}|{ts_int}".encode()
             expected = hmac.new(gw_secret.encode(), msg, hashlib.sha256).hexdigest()
             if not sig or dec != 'ALLOW' or app_hdr != os.environ['RBAC_APP_ID'] or not hmac.compare_digest(sig, expected):
                 raise HTTPException(403, 'Direct backend bypass rejected: invalid gateway attestation')

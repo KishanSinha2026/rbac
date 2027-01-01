@@ -131,6 +131,53 @@ class PlatformAuditLog(IdMixin, CentralBase):
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
 
+class PlatformAuditArchive(IdMixin, TimestampMixin, CentralBase):
+    """Tracks deterministic checksum-verified archival of central platform audit logs."""
+    __tablename__ = "platform_audit_archives"
+    __table_args__ = (UniqueConstraint("window_key", name="uq_platform_audit_archives_window_key"),)
+    window_key: Mapped[str | None] = mapped_column(String(180), index=True)
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    record_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    sha256_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_location: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    archived_by: Mapped[str] = mapped_column(String(180), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="Archived", nullable=False)
+
+
+class RevokedIdentityProvider(IdMixin, CentralBase):
+    """Durable security revocation state for deleted identity providers (independent of audit log archival)."""
+    __tablename__ = "revoked_identity_providers"
+    provider_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    alias: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    issuer: Mapped[str | None] = mapped_column(String(500), index=True)
+    protocol: Mapped[str] = mapped_column(String(32), default="OIDC", nullable=False)
+    application_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    deleted_by: Mapped[str] = mapped_column(String(180), nullable=False)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    reason: Mapped[str] = mapped_column(String(240), default="deleted", nullable=False)
+
+
+class PlatformLifecycleOutbox(IdMixin, TimestampMixin, CentralBase):
+    """Durable platform-level retry queue for shared IdP broker cleanup independent of application DBs."""
+    __tablename__ = "platform_lifecycle_outbox"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_platform_lifecycle_outbox_idempotency"),
+        Index("ix_platform_lifecycle_outbox_status_next", "status", "next_retry_at"),
+    )
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    target_system: Mapped[str] = mapped_column(String(60), nullable=False)
+    target_ref: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="Pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(BigInteger, default=5, nullable=False)
+    next_retry_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class AuthSecurityPolicy(IdMixin, TimestampMixin, CentralBase):
     __tablename__ = "auth_security_policies"
     key: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, default="default")

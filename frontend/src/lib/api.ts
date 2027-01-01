@@ -383,6 +383,29 @@ export const api = {
     if (!response.ok) throw new Error('Access review export failed')
     return { blob: await response.blob(), filename: 'nexyom-access-review.csv' }
   },
+  auditRetentionStatus: (appId?: string) =>
+    request<{ retentionDays: number; minimumDays: number; lastRunAt?: string | null; lastSuccessAt?: string | null; lastStatus?: string | null; lastArchivedCount: number; lastError?: string | null }>(
+      `/audit/retention/status?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}`,
+    ),
+  listAuditArchives: (appId?: string) =>
+    request<Array<{ id: string; windowKey?: string | null; windowStart: string; windowEnd: string; recordCount: number; sha256Checksum: string; fileExists: boolean; integrityOk?: boolean | null; archivedBy: string; status: string; createdAt: string }>>(
+      `/audit/archives?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}`,
+    ),
+  downloadAuditArchive: async (archiveId: string, appId?: string) => {
+    const qs = new URLSearchParams({ appId: appId || useUI.getState().appId || 'primary' })
+    const response = await fetch(`${base}/audit/archives/${encodeURIComponent(archiveId)}/download?${qs.toString()}`, {
+      headers: auth.token ? { Authorization: `Bearer ${auth.token}` } : {},
+    })
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({ detail: 'Archive download failed' })) as { detail?: string }
+      throw new Error(err.detail || 'Archive download failed')
+    }
+    const cd = response.headers.get('Content-Disposition') || ''
+    const m = cd.match(/filename="([^"]+)"/)
+    return { blob: await response.blob(), filename: m ? m[1] : `audit-${archiveId.slice(0, 8)}.jsonl.gz` }
+  },
+  runAuditRetention: (appId?: string, retentionDays = 365) =>
+    request<{ archived: number; skippedWindows?: number; verified: boolean }>(`/audit/retention/run?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}&retentionDays=${retentionDays}`, { method: 'POST' }),
   listLifecycleOutbox: (appId?: string, status?: string) => {
     const qs = new URLSearchParams({ appId: appId || useUI.getState().appId || 'primary' })
     if (status) qs.set('status', status)

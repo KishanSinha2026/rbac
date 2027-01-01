@@ -52,7 +52,7 @@ def test_dynamic_permission_accepts_custom_action_and_rejects_unsupported():
 
 def test_resolve_tenant_migration_head_and_error_guards(monkeypatch):
     head = tenants.resolve_tenant_migration_head()
-    assert head == "tenant_0015"
+    assert head == "tenant_0016"
 
     monkeypatch.setattr(tenants.ScriptDirectory, "from_config", lambda _cfg: SimpleNamespace(get_heads=lambda: []))
     with pytest.raises(RuntimeError, match="No tenant Alembic migration head"):

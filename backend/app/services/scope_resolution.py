@@ -230,6 +230,57 @@ def _verify_scope_hierarchy(db: Session, resolved_scope: str, parent_scopes: lis
     return all(ps in ancestors for ps in parent_scopes if ps)
 
 
+def _validate_and_pin_resolver_url(raw_url: str, *, allow_private: bool = False) -> tuple[str, str | None]:
+    """Validate a scope resolver URL against SSRF & DNS rebinding.
+
+    Returns (url_to_connect, original_host_header). For plain HTTP with a hostname, rewrites the
+    URL to the first validated IP address so httpx cannot re-resolve DNS to an internal/metadata IP.
+    """
+    cleaned = validate_http_url(raw_url, label="Scope resolver")
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").lower().strip("[]")
+    settings = get_settings()
+    is_prod = str(settings.environment).strip().lower() == "production"
+    eff_allow_private = bool(allow_private and not is_prod)
+
+    if not eff_allow_private and host in {"localhost", "ip6-localhost", "host.docker.internal"}:
+        raise ValueError("Scope resolver URL must not target loopback or internal hostnames")
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if _is_disallowed_ip(ip_obj, allow_private=eff_allow_private):
+            raise ValueError("Scope resolver URL host IP is not allowed")
+        return cleaned, None
+    except ValueError as exc:
+        if "not allowed" in str(exc):
+            raise
+
+    resolved_ips: list[str] = []
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        for info in infos:
+            addr = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr)
+            except ValueError:
+                continue
+            if _is_disallowed_ip(resolved_ip, allow_private=eff_allow_private):
+                raise ValueError(f"Scope resolver hostname resolves to disallowed IP address: {addr}")
+            resolved_ips.append(addr)
+    except socket.gaierror:
+        return cleaned, None
+
+    if parsed.scheme == "http" and resolved_ips:
+        pinned_ip = resolved_ips[0]
+        ip_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        if parsed.port:
+            ip_netloc = f"{ip_netloc}:{parsed.port}"
+        pinned_url = f"{parsed.scheme}://{ip_netloc}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")
+        host_header = f"{host}:{parsed.port}" if parsed.port else host
+        return pinned_url, host_header
+    return cleaned, None
+
+
 def _call_trusted_resolver(
     resolver_url: str,
     *,
@@ -239,11 +290,13 @@ def _call_trusted_resolver(
     timeout_seconds: float = 4.0,
 ) -> dict[str, Any]:
     try:
-        safe_url = validate_resolver_url(resolver_url, allow_private=allow_private)
+        safe_url, host_header = _validate_and_pin_resolver_url(resolver_url, allow_private=allow_private)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=f"Invalid scope resolver configuration: {exc}") from exc
 
     headers = {"Content-Type": "application/json", "X-Nexyom-App-Id": str(payload.get("appId") or "")}
+    if host_header:
+        headers["Host"] = host_header
     if secret:
         headers["Authorization"] = f"Bearer {secret}"
         headers["X-Nexyom-Resolver-Key"] = secret
@@ -388,9 +441,12 @@ def resolve_authoritative_scope(
 
 
 def verify_gateway_secret(presented_secret: str) -> None:
-    """Verify gateway-to-RBAC shared secret when GATEWAY_SHARED_SECRET is configured."""
-    expected = (get_settings().gateway_shared_secret or "").strip()
+    """Verify gateway-to-RBAC shared secret; mandatory in production (fails closed)."""
+    settings = get_settings()
+    expected = (settings.gateway_shared_secret or "").strip()
     if not expected:
+        if str(settings.environment).strip().lower() == "production":
+            raise HTTPException(status_code=503, detail="GATEWAY_SHARED_SECRET must be configured in production")
         return
     if not presented_secret or not hmac.compare_digest(presented_secret.strip(), expected):
         raise HTTPException(status_code=403, detail="Invalid or missing gateway authentication credential")
@@ -404,12 +460,59 @@ def sign_gateway_attestation(
     app_id: str,
     resolved_scope: str,
     decision: str,
+    timestamp: int | None = None,
 ) -> tuple[str, str]:
     """Generate HMAC-SHA256 attestation signature & timestamp so backends can reject direct un-attested bypasses."""
     secret = (get_settings().gateway_shared_secret or "").strip()
-    ts = str(int(time.time()))
+    ts = str(int(time.time()) if timestamp is None else int(timestamp))
     if not secret:
         return "", ts
     msg = f"{method.upper()}|{path}|{subject}|{app_id}|{resolved_scope}|{decision}|{ts}".encode("utf-8")
     sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return sig, ts
+
+
+def verify_gateway_attestation(
+    *,
+    signature: str,
+    timestamp: str,
+    method: str,
+    path: str,
+    subject: str,
+    app_id: str,
+    resolved_scope: str,
+    decision: str,
+    max_age_seconds: int = 60,
+    seen_nonces: set[str] | None = None,
+    redis_client=None,
+) -> bool:
+    """Verify HMAC-SHA256 gateway attestation signature, timestamp freshness, and single- or multi-worker replay protection."""
+    secret = (get_settings().gateway_shared_secret or "").strip()
+    if not secret or not signature or not timestamp:
+        return False
+    try:
+        ts_int = int(str(timestamp).strip())
+    except ValueError:
+        return False
+    now_int = int(time.time())
+    if abs(now_int - ts_int) > max_age_seconds:
+        return False
+    msg = f"{method.upper()}|{path}|{subject}|{app_id}|{resolved_scope}|{decision}|{ts_int}".encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature.strip(), expected):
+        return False
+    replay_key = f"gw_attest_seen:{expected}:{ts_int}"
+    if redis_client is not None:
+        # Atomic cross-worker replay check in Redis (SET NX EX).
+        try:
+            stored = redis_client.set(replay_key, "1", nx=True, ex=max(1, max_age_seconds * 2))
+            if not stored:
+                return False
+        except Exception:
+            # Fail closed on Redis replay-store outage.
+            return False
+    if seen_nonces is not None:
+        if replay_key in seen_nonces:
+            return False
+        seen_nonces.add(replay_key)
+    return True

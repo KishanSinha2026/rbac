@@ -23,8 +23,12 @@ class FakeCentral:
         self.applications = [SimpleNamespace(id=APP_ID)]
         self.databases = [SimpleNamespace(application_id=APP_ID, database_name=database_name)]
         self.executed = []
+        self.added = []
         self.committed = False
         self.rolled_back = False
+
+    def add(self, obj):
+        self.added.append(obj)
 
     def execute(self, statement):
         self.executed.append(str(statement))
@@ -112,6 +116,9 @@ def test_platform_reset_drops_legacy_database_then_clears_tables(monkeypatch):
     invalidated = []
     monkeypatch.setattr(platform_reset.cache, "invalidate_app", invalidated.append)
     monkeypatch.setattr(platform_reset, "create_engine", lambda *args, **kwargs: engine)
+    monkeypatch.setattr("app.services.audit_archive.archive_tenant_audit_events", lambda *args, **kwargs: {"archived": 0})
+    from contextlib import nullcontext
+    monkeypatch.setattr("app.services.tenants.tenant_session_factory", lambda url: (lambda: nullcontext(SimpleNamespace())))
 
     result = platform_reset.reset_platform_data(central, "admin-subject")
     assert result == {"applicationsRemoved": 1, "tenantDatabasesRemoved": 1}

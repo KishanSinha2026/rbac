@@ -1061,7 +1061,7 @@ def test_audit_retention_archive_and_complete_export_over_100_records(central_db
         yield tenant_db
 
     monkeypatch.setattr(operations, "tenant_db", fake_tenant_db)
-    monkeypatch.setattr(operations, "resolve_app_id", lambda aid, c: app_rec.id)
+    monkeypatch.setattr(operations, "resolve_app_id", lambda aid, c, **kw: app_rec.id)
 
     admin = Principal(subject="admin", email="admin@test", client_id="ui", platform_admin=True, claims={})
     export_resp = operations.export_audit_logs(appId=app_rec.id, central=central_db, actor=admin)

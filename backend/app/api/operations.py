@@ -102,16 +102,15 @@ def audit_logs(
                 }
                 for row in rows
             ]
-            # Include PlatformAuditLog (IdP, credentials, settings, gateway config) on the unified audit screen.
-            p_stmt = select(PlatformAuditLog)
-            if search:
-                like = f"%{search}%"
-                p_stmt = p_stmt.where(or_(PlatformAuditLog.actor_subject.ilike(like), PlatformAuditLog.action.ilike(like), PlatformAuditLog.target.ilike(like)))
-            if result:
-                p_stmt = p_stmt.where(PlatformAuditLog.result == result)
-            if category and category != "Platform":
-                p_rows = []
-            else:
+            # Include PlatformAuditLog ONLY for platform administrators (isolated from application/delegated admins).
+            p_rows = []
+            if actor.platform_admin and (not category or category == "Platform"):
+                p_stmt = select(PlatformAuditLog)
+                if search:
+                    like = f"%{search}%"
+                    p_stmt = p_stmt.where(or_(PlatformAuditLog.actor_subject.ilike(like), PlatformAuditLog.action.ilike(like), PlatformAuditLog.target.ilike(like)))
+                if result:
+                    p_stmt = p_stmt.where(PlatformAuditLog.result == result)
                 if from_date:
                     try:
                         p_stmt = p_stmt.where(PlatformAuditLog.time >= datetime.fromisoformat(from_date))
@@ -277,6 +276,14 @@ def update_platform_settings(body: SettingsWrite, central: Session = Depends(get
     return row.value
 
 
+def _csv_safe(value: object) -> str:
+    """Neutralize CSV/spreadsheet formula injection (OWASP: prefix leading = + - @ tab CR)."""
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
 @router.get("/audit/export")
 def export_audit_logs(
     appId: str | None = None,
@@ -289,11 +296,11 @@ def export_audit_logs(
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
-    """Complete secret-redacted CSV export of ALL matching audit events (no 100-record truncation)."""
+    """Complete secret-redacted, formula-safe CSV export of ALL matching audit events (no 100-record truncation)."""
     import csv
     import io
 
-    resolved = resolve_app_id(appId, central)
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
     application = central.get(Application, resolved)
     app_name = application.name if application else get_settings().default_app_name
     rows_out: list[list[str]] = []
@@ -321,17 +328,17 @@ def export_audit_logs(
                 pass
         for ev in db.scalars(stmt.order_by(AuditEvent.time.desc())).all():
             rows_out.append([
-                ev.time.isoformat() if ev.time else "",
-                app_name,
-                ev.actor,
-                getattr(ev, "subject", None) or "",
-                getattr(ev, "tenant_key", None) or "",
-                getattr(ev, "category", "General"),
-                ev.action,
-                ev.target,
-                ev.result,
-                ev.source,
-                str(getattr(ev, "duration_ms", "") or ""),
+                _csv_safe(ev.time.isoformat() if ev.time else ""),
+                _csv_safe(app_name),
+                _csv_safe(ev.actor),
+                _csv_safe(getattr(ev, "subject", None) or ""),
+                _csv_safe(getattr(ev, "tenant_key", None) or ""),
+                _csv_safe(getattr(ev, "category", "General")),
+                _csv_safe(ev.action),
+                _csv_safe(ev.target),
+                _csv_safe(ev.result),
+                _csv_safe(ev.source),
+                _csv_safe(getattr(ev, "duration_ms", "") or ""),
             ])
 
     buf = io.StringIO()
@@ -354,13 +361,13 @@ def export_access_review(
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
-    """Export complete user/group role and scope assignments for compliance access review."""
+    """Export complete formula-safe user/group role and scope assignments for compliance access review."""
     import csv
     import io
     from app.models.tenant import Group, GroupRoleMapping, GroupRoleScopeAssignment, RoleScopeAssignment, ScopeInstance, UserRole
     from app.services.decisions import _assignment_active
 
-    resolved = resolve_app_id(appId, central)
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
     application = central.get(Application, resolved)
     app_name = application.name if application else get_settings().default_app_name
     now = datetime.now(timezone.utc)
@@ -374,16 +381,16 @@ def export_access_review(
 
         for ur in db.scalars(select(UserRole)).all():
             u, r = users.get(ur.user_id), roles.get(ur.role_id)
-            rows_out.append([app_name, "User", u.name if u else ur.user_id, (u.email or "") if u else "", r.name if r else ur.role_id, "Global", "Active" if _assignment_active(ur, now) else (ur.status or "Inactive"), ur.assigned_by, ur.expires_at.isoformat() if ur.expires_at else ""])
+            rows_out.append([_csv_safe(app_name), "User", _csv_safe(u.name if u else ur.user_id), _csv_safe((u.email or "") if u else ""), _csv_safe(r.name if r else ur.role_id), "Global", "Active" if _assignment_active(ur, now) else _csv_safe(ur.status or "Inactive"), _csv_safe(ur.assigned_by), _csv_safe(ur.expires_at.isoformat() if ur.expires_at else "")])
         for rsa in db.scalars(select(RoleScopeAssignment)).all():
             u, r = users.get(rsa.user_id), roles.get(rsa.role_id)
-            rows_out.append([app_name, "User", u.name if u else rsa.user_id, (u.email or "") if u else "", r.name if r else rsa.role_id, insts.get(rsa.scope_instance_id, rsa.scope_instance_id), "Active" if _assignment_active(rsa, now) else (rsa.status or "Inactive"), rsa.assigned_by, rsa.expires_at.isoformat() if rsa.expires_at else ""])
+            rows_out.append([_csv_safe(app_name), "User", _csv_safe(u.name if u else rsa.user_id), _csv_safe((u.email or "") if u else ""), _csv_safe(r.name if r else rsa.role_id), _csv_safe(insts.get(rsa.scope_instance_id, rsa.scope_instance_id)), "Active" if _assignment_active(rsa, now) else _csv_safe(rsa.status or "Inactive"), _csv_safe(rsa.assigned_by), _csv_safe(rsa.expires_at.isoformat() if rsa.expires_at else "")])
         for gm in db.scalars(select(GroupRoleMapping)).all():
             g, r = groups.get(gm.group_id), roles.get(gm.role_id)
-            rows_out.append([app_name, "Group", g.name if g else gm.group_id, "", r.name if r else gm.role_id, "Global", "Active" if _assignment_active(gm, now) else (gm.status or "Inactive"), gm.assigned_by, gm.expires_at.isoformat() if gm.expires_at else ""])
+            rows_out.append([_csv_safe(app_name), "Group", _csv_safe(g.name if g else gm.group_id), "", _csv_safe(r.name if r else gm.role_id), "Global", "Active" if _assignment_active(gm, now) else _csv_safe(gm.status or "Inactive"), _csv_safe(gm.assigned_by), _csv_safe(gm.expires_at.isoformat() if gm.expires_at else "")])
         for gsm in db.scalars(select(GroupRoleScopeAssignment)).all():
             g, r = groups.get(gsm.group_id), roles.get(gsm.role_id)
-            rows_out.append([app_name, "Group", g.name if g else gsm.group_id, "", r.name if r else gsm.role_id, insts.get(gsm.scope_instance_id, gsm.scope_instance_id), "Active" if _assignment_active(gsm, now) else (gsm.status or "Inactive"), gsm.assigned_by, gsm.expires_at.isoformat() if gsm.expires_at else ""])
+            rows_out.append([_csv_safe(app_name), "Group", _csv_safe(g.name if g else gsm.group_id), "", _csv_safe(r.name if r else gsm.role_id), _csv_safe(insts.get(gsm.scope_instance_id, gsm.scope_instance_id)), "Active" if _assignment_active(gsm, now) else _csv_safe(gsm.status or "Inactive"), _csv_safe(gsm.assigned_by), _csv_safe(gsm.expires_at.isoformat() if gsm.expires_at else "")])
 
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -399,96 +406,63 @@ def export_access_review(
     )
 
 
-@router.post("/audit/retention/run")
-def run_audit_retention_archive(
+@router.get("/audit/retention/status")
+def get_audit_retention_status(
     appId: str | None = None,
-    retentionDays: int = Query(365, ge=365),
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
-    """Write a real gzip-compressed JSONL archive file for audit events older than the 12-month retention window.
+    from app.services.audit_archive import MIN_RETENTION_DAYS, effective_retention_days
 
-    Verifies SHA-256 over the persisted archive bytes without deleting or weakening PostgreSQL append-only protection.
-    """
-    import gzip
-    import hashlib
-    import json
-    import os
-    from pathlib import Path
-    from app.models.tenant import AuditArchive
+    app_row = central.get(Application, resolve_app_id(appId, central)) if (appId and appId != "global") else None
+    status_row = central.scalar(select(PlatformSetting).where(PlatformSetting.key == "audit_retention_status"))
+    status_val = dict(status_row.value) if (status_row and isinstance(status_row.value, dict)) else {}
+    return {
+        "retentionDays": effective_retention_days(central, app_row),
+        "minimumDays": MIN_RETENTION_DAYS,
+        "lastRunAt": status_val.get("lastRunAt"),
+        "lastSuccessAt": status_val.get("lastSuccessAt"),
+        "lastStatus": status_val.get("lastStatus"),
+        "lastArchivedCount": status_val.get("lastArchivedCount", 0),
+        "lastError": status_val.get("lastError"),
+    }
 
-    if retentionDays < 365:
-        raise HTTPException(status_code=422, detail="Audit retention must be at least 365 days (12 months)")
-    resolved = resolve_app_id(appId, central)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=retentionDays)
-    archive_root = Path(os.getenv("AUDIT_ARCHIVE_DIR", "./data/audit_archives")).resolve()
-    app_dir = (archive_root / resolved).resolve()
-    if archive_root not in app_dir.parents and app_dir != archive_root:
-        raise HTTPException(status_code=400, detail="Invalid archive path")
-    app_dir.mkdir(parents=True, exist_ok=True)
 
-    with tenant_db(resolved, central) as db:
-        old_rows = db.scalars(select(AuditEvent).where(AuditEvent.time < cutoff).order_by(AuditEvent.time.asc())).all()
-        if not old_rows:
-            return {"archived": 0, "cutoff": cutoff.isoformat(), "checksum": None, "note": "No audit records older than retention window"}
-        lines = [
-            json.dumps(
-                {
-                    "id": r.id,
-                    "time": r.time.isoformat() if r.time else "",
-                    "actor": r.actor,
-                    "subject": getattr(r, "subject", None),
-                    "tenantKey": getattr(r, "tenant_key", None),
-                    "category": getattr(r, "category", "General"),
-                    "action": r.action,
-                    "target": r.target,
-                    "result": r.result,
-                    "source": r.source,
-                    "metadata": redact_sensitive(r.metadata_json or {}),
-                },
-                sort_keys=True,
-            )
-            for r in old_rows
-        ]
-        compressed = gzip.compress(("\n".join(lines) + "\n").encode("utf-8"))
-        digest = hashlib.sha256(compressed).hexdigest()
-        filename = f"audit-{cutoff.strftime('%Y%m%d')}-{digest[:12]}.jsonl.gz"
-        file_path = app_dir / filename
-        file_path.write_bytes(compressed)
-        # Re-read and verify persisted checksum
-        if hashlib.sha256(file_path.read_bytes()).hexdigest() != digest:
-            file_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=500, detail="Archive integrity verification failed")
+@router.post("/audit/retention/run")
+def run_audit_retention_archive(
+    appId: str | None = None,
+    retentionDays: int = Query(365, ge=1),
+    includeCentral: bool = False,
+    central: Session = Depends(get_central_db),
+    actor: Principal = Depends(require_admin),
+):
+    """Run deterministic, atomic gzip JSONL archival for audit records older than configured >= 12-month retention."""
+    from app.services.audit_archive import (
+        MIN_RETENTION_DAYS,
+        archive_central_audit_logs,
+        archive_tenant_audit_events,
+        effective_retention_days,
+        record_retention_status,
+    )
 
-        archive = AuditArchive(
-            window_start=old_rows[0].time,
-            window_end=old_rows[-1].time,
-            record_count=len(old_rows),
-            sha256_checksum=digest,
-            storage_location=str(file_path),
-            archived_by=actor.subject,
-            status="Archived",
-        )
-        db.add(archive)
-        db.add(AuditEvent(
-            actor=actor.subject,
-            action="audit:retention-archive",
-            target=filename,
-            result="Allowed",
-            source="Retention Archiver",
-            category="Compliance",
-            metadata_json={"recordCount": len(old_rows), "sha256": digest, "bytes": len(compressed), "retentionDays": retentionDays},
-        ))
-        db.commit()
-        return {
-            "archiveId": archive.id,
-            "archived": len(old_rows),
-            "bytes": len(compressed),
-            "cutoff": cutoff.isoformat(),
-            "checksum": digest,
-            "storageLocation": str(file_path),
-            "verified": True,
-        }
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    app_row = central.get(Application, resolved)
+    min_days = max(MIN_RETENTION_DAYS, effective_retention_days(central, app_row))
+    if retentionDays < min_days:
+        raise HTTPException(status_code=422, detail=f"Audit retention cannot be shorter than {min_days} days (minimum 12 months)")
+
+    try:
+        with tenant_db(resolved, central) as db:
+            result = archive_tenant_audit_events(db, resolved, retention_days=retentionDays, actor_subject=actor.subject)
+        if includeCentral and actor.platform_admin:
+            result["central"] = archive_central_audit_logs(central, retention_days=retentionDays, actor_subject=actor.subject)
+        record_retention_status(central, status="Success", archived=int(result.get("archived", 0)))
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        record_retention_status(central, status="Failed", archived=0, error=str(exc))
+        raise HTTPException(status_code=500, detail="Audit retention archival failed; original records preserved") from exc
 
 
 @router.get("/audit/archives")
@@ -497,26 +471,37 @@ def list_audit_archives(
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
+    import hashlib
     from pathlib import Path
     from app.models.tenant import AuditArchive
 
-    resolved = resolve_app_id(appId, central)
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
     with tenant_db(resolved, central) as db:
         rows = db.scalars(select(AuditArchive).order_by(AuditArchive.created_at.desc())).all()
-        return [
-            {
+        out = []
+        for r in rows:
+            fpath = Path(r.storage_location) if r.storage_location else None
+            exists = bool(fpath and fpath.is_file())
+            integrity_ok = None
+            if exists and fpath is not None:
+                try:
+                    integrity_ok = hashlib.sha256(fpath.read_bytes()).hexdigest() == r.sha256_checksum
+                except OSError:
+                    integrity_ok = False
+            out.append({
                 "id": r.id,
+                "windowKey": getattr(r, "window_key", None),
                 "windowStart": r.window_start,
                 "windowEnd": r.window_end,
                 "recordCount": r.record_count,
                 "sha256Checksum": r.sha256_checksum,
-                "fileExists": bool(r.storage_location and Path(r.storage_location).is_file()),
+                "fileExists": exists,
+                "integrityOk": integrity_ok,
                 "archivedBy": r.archived_by,
                 "status": r.status,
                 "createdAt": r.created_at,
-            }
-            for r in rows
-        ]
+            })
+        return out
 
 
 @router.get("/audit/archives/{archive_id}/download")
@@ -526,26 +511,32 @@ def download_audit_archive(
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
-    import hashlib
     from pathlib import Path
     from app.models.tenant import AuditArchive
+    from app.services.audit_archive import verify_archive_file
 
-    resolved = resolve_app_id(appId, central)
+    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
     with tenant_db(resolved, central) as db:
         row = db.get(AuditArchive, archive_id)
         if not row or not row.storage_location:
             raise HTTPException(status_code=404, detail="Archive not found")
-        fpath = Path(row.storage_location)
-        if not fpath.is_file():
-            raise HTTPException(status_code=404, detail="Archive file missing from storage")
-        raw = fpath.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != row.sha256_checksum:
-            raise HTTPException(status_code=500, detail="Archive checksum mismatch — possible tampering detected")
+        raw = verify_archive_file(row.storage_location, row.sha256_checksum)
+        fname = Path(row.storage_location).name
+        db.add(AuditEvent(
+            actor=actor.subject,
+            action="audit:archive-download",
+            target=fname,
+            result="Allowed",
+            source="Compliance API",
+            category="Compliance",
+            metadata_json={"archiveId": row.id, "sha256": row.sha256_checksum, "bytes": len(raw)},
+        ))
+        db.commit()
         return Response(
             content=raw,
             media_type="application/gzip",
             headers={
-                "Content-Disposition": f'attachment; filename="{fpath.name}"',
+                "Content-Disposition": f'attachment; filename="{fname}"',
                 "X-Archive-SHA256": row.sha256_checksum,
             },
         )

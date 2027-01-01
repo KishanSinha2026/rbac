@@ -314,35 +314,42 @@ def _enqueue_broker_outbox(
     provider_id: str,
     error_msg: str,
 ) -> str | None:
-    """Enqueue durable Keycloak broker cleanup in the bound app DB (or first Ready app DB for shared IdPs)."""
-    try:
-        from app.models.central import Application, ApplicationDatabase
-        from app.services.outbox import _sanitize_error, enqueue_outbox_operation
-        from app.services.tenants import tenant_db
+    """Enqueue durable Keycloak broker cleanup.
 
-        target_app_id = application_id
-        if not target_app_id:
-            ready = central.scalars(
-                select(ApplicationDatabase.application_id)
-                .join(Application, Application.id == ApplicationDatabase.application_id)
-                .where(ApplicationDatabase.status == "Ready", Application.status.in_(["Active", "Draft"]))
-                .order_by(Application.created_at.asc())
-            ).first()
-            target_app_id = ready
-        if not target_app_id:
-            return None
-        with tenant_db(target_app_id, central) as db:
-            entry = enqueue_outbox_operation(
-                db,
-                event_type=event_type,
-                target_system=target_system,
-                target_ref=alias,
-                payload={"providerId": provider_id, "alias": alias, "initialError": _sanitize_error(error_msg)},
-                idempotency_key=f"{target_system}:{provider_id}:{alias}",
-            )
-            entry_id = entry.id
-            db.commit()
-            return entry_id
+    Shared IdPs (application_id is None) are ALWAYS queued in central platform_lifecycle_outbox
+    so cleanup survives deactivation or deletion of every application.
+    """
+    from app.services.outbox import _sanitize_error, enqueue_outbox_operation, enqueue_platform_outbox_operation
+    clean_err = _sanitize_error(error_msg)
+    idem = f"{target_system}:{provider_id}:{alias}"
+    if application_id:
+        try:
+            from app.services.tenants import tenant_db
+            with tenant_db(application_id, central) as db:
+                entry = enqueue_outbox_operation(
+                    db,
+                    event_type=event_type,
+                    target_system=target_system,
+                    target_ref=alias,
+                    payload={"providerId": provider_id, "alias": alias, "initialError": clean_err},
+                    idempotency_key=idem,
+                )
+                entry_id = entry.id
+                db.commit()
+                return entry_id
+        except Exception:
+            # Fall through to durable platform-level queue if the bound app DB is unavailable.
+            pass
+    try:
+        p_entry = enqueue_platform_outbox_operation(
+            central,
+            event_type=event_type,
+            target_system=target_system,
+            target_ref=alias,
+            payload={"providerId": provider_id, "alias": alias, "initialError": clean_err, "applicationId": application_id},
+            idempotency_key=idem,
+        )
+        return p_entry.id
     except Exception:
         return None
 
@@ -452,8 +459,19 @@ def delete_provider(provider_id: str, central: Session = Depends(get_central_db)
                 error_msg=err_msg,
             )
             broker_cleanup = {"removed": False, "error": err_msg, "outboxId": outbox_id}
+    from app.models.central import RevokedIdentityProvider
+    row_issuer = str((row.config or {}).get("issuerUrl") or (row.config or {}).get("url") or "").strip().rstrip("/") or None
+    central.add(RevokedIdentityProvider(
+        provider_id=pid,
+        alias=alias,
+        issuer=row_issuer,
+        protocol=protocol,
+        application_id=app_id,
+        deleted_by=actor.subject,
+        reason="deleted",
+    ))
     central.delete(row)
-    central.add(PlatformAuditLog(actor_subject=actor.subject, action="idp:delete", target=alias, result="Changed", metadata_json={"brokerCleanup": broker_cleanup}))
+    central.add(PlatformAuditLog(actor_subject=actor.subject, action="idp:delete", target=alias, result="Changed", metadata_json={"providerId": pid, "issuer": row_issuer, "brokerCleanup": broker_cleanup}))
     central.commit()
     return {"success": True, "brokerCleanup": broker_cleanup}
 

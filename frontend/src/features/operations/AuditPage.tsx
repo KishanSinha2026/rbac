@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Download, FileClock, Search, ShieldCheck } from 'lucide-react'
+import { Archive, Download, FileClock, Search, ShieldCheck } from 'lucide-react'
 import { api } from '../../lib/api'
 import { useUI } from '../../app/store'
 import { Badge, Button, EmptyState, ErrorState, Loading, PageHeading, statusTone } from '../../components/ui'
 
 export function AuditPage() {
   const { appId, showToast } = useUI()
+  const activeAppId = appId || 'primary'
   const [search, setSearch] = useState('')
   const [result, setResult] = useState('')
   const [category, setCategory] = useState('')
@@ -14,10 +15,10 @@ export function AuditPage() {
   const pageSize = 25
 
   const query = useQuery({
-    queryKey: ['audit-page', appId, page, search, result, category],
+    queryKey: ['audit-page', activeAppId, page, search, result, category],
     queryFn: () =>
       api.auditPage({
-        appId: appId || 'primary',
+        appId: activeAppId,
         page,
         pageSize,
         search: search || undefined,
@@ -26,9 +27,21 @@ export function AuditPage() {
       }),
   })
 
+  const retentionQuery = useQuery({
+    queryKey: ['audit-retention-status', activeAppId],
+    queryFn: () => api.auditRetentionStatus(activeAppId),
+  })
+
+  const archivesQuery = useQuery({
+    queryKey: ['audit-archives', activeAppId],
+    queryFn: () => api.listAuditArchives(activeAppId),
+  })
+
   const items = query.data?.items || []
   const total = query.data?.total ?? items.length
   const pages = Math.max(1, Math.ceil(total / pageSize))
+  const retention = retentionQuery.data
+  const archives = archivesQuery.data || []
 
   async function downloadBlob(fn: () => Promise<{ blob: Blob; filename: string }>) {
     try {
@@ -160,6 +173,86 @@ export function AuditPage() {
             <span>{page} / {pages}</span>
             <Button size="sm" disabled={page >= pages} onClick={() => setPage(p => Math.min(pages, p + 1))}>Next</Button>
           </div>
+        </div>
+      </div>
+
+      <div className="mt-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-sm font-semibold"><Archive size={15} /> Retention & Verified Archives</h2>
+            <p className="text-xs muted">
+              Policy: {retention ? `${retention.retentionDays} days (minimum ${retention.minimumDays} days)` : 'Loading…'}
+              {retention?.lastSuccessAt ? ` · Last success: ${new Date(retention.lastSuccessAt).toLocaleString()}` : ' · No completed retention run recorded yet'}
+              {retention?.lastError ? ` · Last failure: ${retention.lastError}` : ''}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {retention?.lastStatus && (
+              <Badge tone={retention.lastStatus === 'Success' ? 'success' : 'danger'}>
+                {retention.lastStatus}
+              </Badge>
+            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                void api.runAuditRetention(activeAppId, retention?.retentionDays || 365)
+                  .then(res => {
+                    showToast(`Archived ${res.archived} record(s) (${res.skippedWindows ?? 0} already archived)`)
+                    void retentionQuery.refetch()
+                    void archivesQuery.refetch()
+                  })
+                  .catch(err => showToast(err instanceof Error ? err.message : 'Retention run failed'))
+              }}
+            >
+              Run archival
+            </Button>
+          </div>
+        </div>
+        <div className="surface overflow-x-auto rounded-lg">
+          <table className="w-full min-w-[700px] text-left text-xs">
+            <thead className="border-b border-slate-100 bg-slate-50 text-[11px] uppercase tracking-wider muted dark:border-slate-700 dark:bg-[#14233a]">
+              <tr>
+                <th className="px-4 py-3">Window</th>
+                <th className="px-4 py-3">Records</th>
+                <th className="px-4 py-3">SHA-256</th>
+                <th className="px-4 py-3">Integrity</th>
+                <th className="px-4 py-3">Created by</th>
+                <th className="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-700">
+              {archives.length === 0 ? (
+                <tr><td colSpan={6} className="px-4 py-8 text-center muted">No audit archives created yet.</td></tr>
+              ) : archives.map(a => (
+                <tr key={a.id}>
+                  <td className="px-4 py-3 font-mono text-[11px]">{a.windowKey || `${new Date(a.windowStart).toISOString().slice(0, 10)}`}</td>
+                  <td className="px-4 py-3">{a.recordCount}</td>
+                  <td className="px-4 py-3 font-mono text-[11px]">{a.sha256Checksum.slice(0, 16)}…</td>
+                  <td className="px-4 py-3">
+                    {a.integrityOk === true ? (
+                      <Badge tone="success">Verified</Badge>
+                    ) : a.integrityOk === false ? (
+                      <Badge tone="danger">Checksum mismatch</Badge>
+                    ) : (
+                      <Badge tone="warning">File missing</Badge>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 muted">{a.archivedBy}</td>
+                  <td className="px-4 py-3 text-right">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={!a.fileExists}
+                      onClick={() => downloadBlob(() => api.downloadAuditArchive(a.id, activeAppId))}
+                    >
+                      <Download size={12} /> Download
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
     </>

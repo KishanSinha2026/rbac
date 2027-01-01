@@ -78,33 +78,42 @@ def _trusted_oidc_sources() -> list[tuple[str, str, str]]:
 
 
 def _assert_idp_enabled(token_issuer: str, broker_alias: str | None = None) -> None:
-    """Reject tokens issued by a disabled or deleted IdentityProvider (direct or Keycloak-brokered)."""
+    """Reject tokens issued by a disabled or deleted IdentityProvider using durable revocation state.
+
+    Never depends on PlatformAuditLog history so deleted IdPs stay permanently blocked even after audit archival.
+    """
     norm_iss = token_issuer.rstrip("/")
     alias = (broker_alias or "").strip()
     try:
         from sqlalchemy import select
         from app.core.db import CentralSession
-        from app.models.central import IdentityProvider, PlatformAuditLog
+        from app.models.central import IdentityProvider, RevokedIdentityProvider
 
         with CentralSession() as db:
-            # 1. Check direct OIDC issuer status in central DB.
             idps = db.scalars(select(IdentityProvider).where(IdentityProvider.protocol.in_(["OIDC", "SAML"]))).all()
+            active_aliases: set[str] = set()
+            active_issuers: set[str] = set()
             for row in idps:
                 cfg = row.config or {}
                 row_iss = str(cfg.get("issuerUrl") or cfg.get("url") or "").strip().rstrip("/")
-                if row_iss and row_iss == norm_iss and row.status != "Active":
-                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider is disabled")
-                if alias and row.alias == alias and row.status != "Active":
-                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider is disabled")
-            # 2. If token arrived via Keycloak broker alias that was deleted and not re-registered, reject it.
-            if alias and not any(row.alias == alias and row.status == "Active" for row in idps):
-                deleted_log = db.scalar(
-                    select(PlatformAuditLog.id).where(
-                        PlatformAuditLog.action == "idp:delete",
-                        PlatformAuditLog.target == alias,
-                    ).limit(1)
-                )
-                if deleted_log:
+                if row.status == "Active":
+                    active_aliases.add(row.alias)
+                    if row_iss:
+                        active_issuers.add(row_iss)
+                else:
+                    if row_iss and row_iss == norm_iss:
+                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider is disabled")
+                    if alias and row.alias == alias:
+                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider is disabled")
+
+            # Durable revocation check (survives audit archival & retention).
+            if alias and alias not in active_aliases:
+                rev = db.scalar(select(RevokedIdentityProvider.id).where(RevokedIdentityProvider.alias == alias).limit(1))
+                if rev:
+                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider has been deleted")
+            if norm_iss and norm_iss not in active_issuers:
+                rev_iss = db.scalar(select(RevokedIdentityProvider.id).where(RevokedIdentityProvider.issuer == norm_iss).limit(1))
+                if rev_iss:
                     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider has been deleted")
     except HTTPException:
         raise

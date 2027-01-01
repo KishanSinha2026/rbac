@@ -32,6 +32,9 @@ services:
     environment:
       SINGLE_APPLICATION_MODE: ${SINGLE_APPLICATION_MODE:-false}
       ALLOW_DYNAMIC_TENANT_PROVISIONING: ${ALLOW_DYNAMIC_TENANT_PROVISIONING:-true}
+      AUDIT_ARCHIVE_DIR: /data/audit_archives
+    volumes:
+      - audit_archives:/data/audit_archives
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -64,3 +67,4 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  audit_archives:

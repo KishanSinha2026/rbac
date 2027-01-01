@@ -21,9 +21,20 @@ docker compose up --build -d
 | Admin Console | `http://localhost:3000` |
 | API / Swagger Docs | `http://localhost:8000` / `/docs` |
 | Health Check | `http://localhost:8000/health/live` |
-| PostgreSQL (`central_0006` / `tenant_0010`) | `127.0.0.1:5433` |
+| PostgreSQL (`central_0013` / `tenant_0016`) | `127.0.0.1:5433` |
 | Redis | `127.0.0.1:6380` |
 | Keycloak *(external container, realm `nexyom`)* | `http://localhost:8080` |
+
+Default mode is **multi-application** (`SINGLE_APPLICATION_MODE=false`, `ALLOW_DYNAMIC_TENANT_PROVISIONING=true`) with separate PostgreSQL databases per application and a persistent `audit_archives:/data/audit_archives` Docker volume.
+
+## Production Database Privileges & Branch Protection
+
+After running Alembic migrations as the database owner, apply [backend/scripts/audit_runtime_role.sql](backend/scripts/audit_runtime_role.sql) and configure the API runtime connection to use `nexyom_app_runtime` (least privilege: `SELECT, INSERT` only on `audit_events` and `platform_audit_logs`; no `UPDATE`, `DELETE`, `TRUNCATE`, `TRIGGER`, `ALTER TABLE`, or `CREATE/DROP DATABASE`).
+
+Recommended GitHub branch protection for `main` (not configured automatically from local runs):
+- Require pull request reviews (minimum 1–2 approvals, dismiss stale approvals).
+- Require status checks `backend-tests` and `frontend-checks` from `.github/workflows/ci.yml`.
+- Block force pushes and direct pushes to `main`.
 
 ## Keycloak Setup
 
@@ -81,11 +92,7 @@ npm run dev
 
 ```bash
 cd backend
-pytest -q                                              # 96 passed, 1 skipped
-```
-
-Live PostgreSQL + Redis integration test (opt-in):
-
-```powershell
-$env:NEXYOM_INTEGRATION="1"; pytest tests/test_integration_stack.py -q
+$env:NEXYOM_INTEGRATION="1"   # enables PostgreSQL + Redis integration suites
+pytest tests -m "not performance" -q
+pytest tests -m performance -q   # separate scalability suite
 ```

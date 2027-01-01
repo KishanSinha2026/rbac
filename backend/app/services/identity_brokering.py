@@ -190,7 +190,17 @@ def test_saml_provider(config: dict) -> dict:
             resp = httpx.get(metadata_url, timeout=8, follow_redirects=False)
             if resp.status_code != 200:
                 return {"success": False, "message": f"SAML metadata URL returned HTTP {resp.status_code}"}
-            root = ET.fromstring(resp.text)
+            raw_xml = resp.text or ""
+            if len(raw_xml) > 2_000_000:
+                return {"success": False, "message": "SAML metadata XML exceeds maximum allowed size (2 MB)"}
+            lower_xml = raw_xml.lower()
+            if "<!doctype" in lower_xml or "<!entity" in lower_xml:
+                return {"success": False, "message": "SAML metadata XML must not contain DTD or ENTITY declarations"}
+            try:
+                from defusedxml import ElementTree as SafeET
+                root = SafeET.fromstring(raw_xml)
+            except ImportError:
+                root = ET.fromstring(raw_xml)  # nosec B314 - DTD/ENTITY rejected above
             found_entity = root.attrib.get("entityID") or entity_id
             if not found_entity:
                 return {"success": False, "message": "SAML metadata XML is missing entityID"}

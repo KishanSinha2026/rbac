@@ -204,14 +204,17 @@ def _validate_untrusted_scope_header(db: Session, orig_path: str, header_scope: 
 def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     """Automatically resolve HTTP method + path to registered resource + action and enforce RBAC."""
     started = time.monotonic()
-    if central is None or (not body.appId and (request is None or not request.headers.get("X-Nexyom-App-Id"))):
-        app = ensure_primary_application(central)
-        app_id = app.id
-    elif body.appId in {"primary", "default", "global"} and (request is None or not request.headers.get("X-Nexyom-App-Id")):
+    if central is None:
         app = ensure_primary_application(central)
         app_id = app.id
     else:
-        app_id = resolve_request_app_id(request, central, explicit_app_id=body.appId, actor_subject=actor.subject)
+        app_id = resolve_request_app_id(
+            request,
+            central,
+            explicit_app_id=body.appId,
+            actor_subject=actor.subject,
+            allow_primary_fallback=get_settings().single_application_mode,
+        )
         app = central.get(Application, app_id)
         if not app:
             raise HTTPException(status_code=404, detail="Application not found or inactive")
@@ -403,12 +406,16 @@ def apisix_forward_auth(request: Request, response: Response = None, central: Se
     qs_app_id = request.query_params.get("appId") if getattr(request, "scope", None) and "query_string" in request.scope else None
     req_app_id = request.headers.get("X-Nexyom-App-Id") or qs_app_id
     try:
-        if central is None or (not req_app_id and not qs_app_id):
-            app = ensure_primary_application(central)
-        elif req_app_id in {"primary", "default", "global"} and not qs_app_id:
+        if central is None:
             app = ensure_primary_application(central)
         else:
-            app_id = resolve_request_app_id(request, central, explicit_app_id=req_app_id or qs_app_id, actor_subject=actor.subject)
+            app_id = resolve_request_app_id(
+                request,
+                central,
+                explicit_app_id=req_app_id or qs_app_id,
+                actor_subject=actor.subject,
+                allow_primary_fallback=get_settings().single_application_mode,
+            )
             app = central.get(Application, app_id)
             if not app:
                 raise HTTPException(status_code=404, detail="Application not found or inactive")

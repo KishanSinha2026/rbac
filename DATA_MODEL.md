@@ -1,13 +1,16 @@
 # PostgreSQL & Redis Data Model
 
-This document describes the authoritative schema defined by the backend SQLAlchemy ORM models ([central.py](backend/app/models/central.py), [tenant.py](backend/app/models/tenant.py)) and applied by Alembic migrations (`central_0001` → `central_0006` and `tenant_0001` → `tenant_0008`).
+This document describes the authoritative schema defined by the backend SQLAlchemy ORM models ([central.py](backend/app/models/central.py), [tenant.py](backend/app/models/tenant.py)) and applied by Alembic migrations (`central_0001` → `central_0013` and `tenant_0001` → `tenant_0016`).
 
 ## Database layout
 
-- **Single-Application Unified Database (`SINGLE_APPLICATION_MODE=true`, default):** Both the **11 central platform tables** and the **37 RBAC & governance tables** live in the single PostgreSQL database (`nexyom_platform` in Docker container `rbac-postgres-1`). Dynamic per-application `CREATE DATABASE` provisioning is disabled by default (`ALLOW_DYNAMIC_TENANT_PROVISIONING=false`). Unused legacy multi-app tables `application_identity_providers` and `integration_configs` were dropped in `central_0006`.
-- **Alembic migration tracking:** Central and RBAC migrations keep independent histories. When sharing the unified database, central tracks revisions in `alembic_version` and RBAC tracks revisions in `alembic_version_tenant` (configured in [alembic/tenant/env.py](backend/alembic/tenant/env.py)).
-- **Legacy upgrade support:** Existing per-application `nexyom_app_<uuid>` databases remain readable and migratable via `application_databases` using `alembic_version` inside each legacy DB.
-- **Redis cache (`rbac-redis-1`):** Policy-aware, versioned authorization decision caching (`authz_version:<app_id>`, `decision:<app_id>:v<ver>:...`, `authz_cache_stats:<app_id>`). Redis errors fail closed (`503`) rather than allowing access.
+- **Multi-Application Mode (`SINGLE_APPLICATION_MODE=false`, default):** Central platform tables live in `nexyom_platform` (`central_0013`), and each registered application receives an isolated PostgreSQL database (`nexyom_app_<uuid>`, `tenant_0016`) when `ALLOW_DYNAMIC_TENANT_PROVISIONING=true`.
+- **Single-Application Compatibility (`SINGLE_APPLICATION_MODE=true`):** Both central platform tables and tenant RBAC tables share the unified PostgreSQL database (`alembic_version` for central, `alembic_version_tenant` for tenant) without invoking `CREATE DATABASE`.
+- **Append-only Audit Protection & Revision Triggers:** Both `platform_audit_logs` and `audit_events` enforce PostgreSQL `BEFORE UPDATE OR DELETE` row-level triggers and `BEFORE TRUNCATE` statement-level triggers (`nexyom_prevent_audit_mutation()`). Apply [backend/scripts/audit_runtime_role.sql](backend/scripts/audit_runtime_role.sql) so the runtime role (`nexyom_app_runtime`) holds only `SELECT, INSERT` on audit tables. Authorization cache consistency uses transactional PostgreSQL triggers updating `applications.authz_revision` (`central_0012`) and `authz_revisions.revision` (`tenant_0015`).
+- **Additional Compliance & Lifecycle Tables (`central_0009`–`central_0013`, `tenant_0014`–`tenant_0016`):**
+  - Central: `platform_audit_archives` (unique `window_key`), `revoked_identity_providers` (durable deleted-IdP blocking independent of audit archival), `platform_lifecycle_outbox` (shared IdP cleanup queue surviving app removal), `user_invitations` (hashed single-use tokens + issuer/tenant/subject binding), `platform_users.issuer` (`UNIQUE(issuer, subject)`).
+  - Tenant: `audit_archives` (unique `window_key`), `lifecycle_outbox` (`FOR UPDATE SKIP LOCKED` + lease recovery), `authz_revisions`, `user_identities.tenant_id` (`UNIQUE(provider_alias, tenant_id, external_id)`).
+- **Redis cache (`rbac-redis-1`):** Authoritative-revision-keyed authorization decision cache with atomic Lua CAS (`set_if_version`), bounded TTL capped to earliest assignment expiration, and safe PostgreSQL fallback when Redis is unavailable (DB outage always fails closed with `503`).
 
 ## Shared column sets
 

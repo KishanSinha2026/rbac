@@ -357,3 +357,127 @@ def outbox_status_counts(db: Session) -> dict[str, int]:
         counts[str(st)] = int(cnt)
     counts["total"] = sum(counts.values())
     return counts
+
+
+def enqueue_platform_outbox_operation(
+    central: Session,
+    *,
+    event_type: str,
+    target_system: str,
+    target_ref: str,
+    payload: dict,
+    idempotency_key: str | None = None,
+    max_attempts: int = 5,
+):
+    """Persist shared/platform lifecycle retries in central platform_lifecycle_outbox."""
+    from app.models.central import PlatformLifecycleOutbox
+
+    key = idempotency_key or _idempotency_key(event_type, target_system, target_ref, payload)
+    existing = central.scalar(select(PlatformLifecycleOutbox).where(PlatformLifecycleOutbox.idempotency_key == key))
+    if existing:
+        return existing
+    entry = PlatformLifecycleOutbox(
+        event_type=event_type,
+        target_system=target_system,
+        target_ref=target_ref,
+        payload_json=redact_sensitive(payload or {}),
+        idempotency_key=key,
+        status="Pending",
+        attempts=0,
+        max_attempts=max_attempts,
+        next_retry_at=datetime.now(timezone.utc),
+    )
+    central.add(entry)
+    central.flush()
+    return entry
+
+
+def process_platform_outbox(
+    central: Session,
+    *,
+    limit: int = 25,
+    actor_subject: str = "system:platform-outbox",
+    lease_seconds: int = 300,
+) -> dict:
+    """Process shared IdP broker cleanup retries independently of any application database."""
+    from app.models.central import PlatformAuditLog, PlatformLifecycleOutbox
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=max(1, lease_seconds))
+    # Recover abandoned Processing entries.
+    rec_stmt = select(PlatformLifecycleOutbox).where(
+        PlatformLifecycleOutbox.status == "Processing",
+        PlatformLifecycleOutbox.updated_at < cutoff,
+    ).limit(50)
+    if _supports_skip_locked(central):
+        rec_stmt = rec_stmt.with_for_update(skip_locked=True)
+    recovered = 0
+    for row in central.scalars(rec_stmt).all():
+        row.status = "Failed" if row.attempts >= row.max_attempts else "Pending"
+        row.next_retry_at = now
+        row.updated_at = now
+        recovered += 1
+    if recovered:
+        central.commit()
+
+    claim_stmt = (
+        select(PlatformLifecycleOutbox)
+        .where(PlatformLifecycleOutbox.status == "Pending", PlatformLifecycleOutbox.next_retry_at <= now)
+        .order_by(PlatformLifecycleOutbox.next_retry_at.asc())
+        .limit(limit)
+    )
+    if _supports_skip_locked(central):
+        claim_stmt = claim_stmt.with_for_update(skip_locked=True)
+    claimed_ids: list[str] = []
+    for row in central.scalars(claim_stmt).all():
+        row.status = "Processing"
+        row.attempts += 1
+        row.updated_at = now
+        claimed_ids.append(row.id)
+    if claimed_ids:
+        central.commit()
+
+    completed = failed = pending = 0
+    for eid in claimed_ids:
+        entry = central.get(PlatformLifecycleOutbox, eid)
+        if not entry or entry.status != "Processing":
+            continue
+        ok = False
+        err = ""
+        try:
+            if entry.target_system == "keycloak_broker_delete":
+                IdentityBroker().delete(entry.target_ref)
+                ok = True
+            elif entry.target_system == "keycloak_broker_disable":
+                broker = IdentityBroker()
+                existing = broker._request("GET", f"/{entry.target_ref}", allow_missing=True)
+                if existing is not None:
+                    existing["enabled"] = False
+                    broker._request("PUT", f"/{entry.target_ref}", existing)
+                ok = True
+            else:
+                err = f"Unsupported platform outbox target: {entry.target_system}"
+        except Exception as exc:
+            err = _sanitize_error(str(exc))
+
+        t_now = datetime.now(timezone.utc)
+        entry.updated_at = t_now
+        if ok:
+            entry.status = "Completed"
+            entry.completed_at = t_now
+            entry.last_error = None
+            central.add(PlatformAuditLog(actor_subject=actor_subject, action=f"platform-outbox:completed:{entry.event_type}", target=f"{entry.target_system}:{entry.target_ref}", result="Allowed", metadata_json={"outboxId": entry.id, "attempts": entry.attempts}))
+            completed += 1
+        else:
+            entry.last_error = err
+            if entry.attempts >= entry.max_attempts:
+                entry.status = "Failed"
+                central.add(PlatformAuditLog(actor_subject=actor_subject, action=f"platform-outbox:failed:{entry.event_type}", target=f"{entry.target_system}:{entry.target_ref}", result="Denied", metadata_json={"outboxId": entry.id, "attempts": entry.attempts, "error": err}))
+                failed += 1
+            else:
+                entry.status = "Pending"
+                entry.next_retry_at = t_now + timedelta(seconds=min(3600, 15 * (2 ** max(0, entry.attempts - 1))))
+                pending += 1
+        central.commit()
+    return {"processed": completed + failed + pending, "completed": completed, "failed": failed, "pending": pending, "recovered": recovered}
+
