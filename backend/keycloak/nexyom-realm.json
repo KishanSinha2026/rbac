@@ -1,0 +1,8 @@
+{
+  "realm": "nexyom",
+  "displayName": "Nexyom Access",
+  "enabled": true,
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "bruteForceProtected": true
+}

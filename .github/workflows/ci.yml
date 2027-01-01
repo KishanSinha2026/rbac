@@ -1,0 +1,89 @@
+name: Nexyom RBAC CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: nexyom
+          POSTGRES_PASSWORD: ci_test_password_only
+          POSTGRES_DB: nexyom_platform
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexyom -d nexyom_platform"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      ENVIRONMENT: development
+      SINGLE_APPLICATION_MODE: "false"
+      ALLOW_DYNAMIC_TENANT_PROVISIONING: "true"
+      CENTRAL_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
+      POSTGRES_ADMIN_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/postgres
+      TENANT_DATABASE_HOST: 127.0.0.1
+      TENANT_DATABASE_PORT: "5432"
+      TENANT_DATABASE_USER: nexyom
+      TENANT_DATABASE_PASSWORD: ci_test_password_only
+      REDIS_URL: redis://127.0.0.1:6379/0
+      FERNET_KEY: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+      NEXYOM_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: pip install -e ".[test]"
+      - name: Run central Alembic migrations
+        run: alembic -c alembic.ini upgrade head
+      - name: Run unit, security regression, and PostgreSQL integration tests
+        run: pytest tests -q --tb=short
+      - name: Run basic secret scan on source files
+        working-directory: .
+        run: |
+          ! grep -rnE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16}" backend/app frontend/src
+
+  frontend-checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+      - name: Frontend unit tests
+        run: npm test --if-present
+      - name: Production build
+        run: npm run build

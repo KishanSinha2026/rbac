@@ -1,0 +1,19 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { font-family: Inter, sans-serif; color: #17253b; background: #f8fafc; font-synthesis: none; }
+.dark { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; }
+.dark body { background: #0b1628; color: #e6edf6; }
+@layer components {
+  .surface { @apply bg-white border border-slate-200 dark:bg-[#101d31] dark:border-slate-700/70; }
+  .muted { @apply text-slate-500 dark:text-slate-400; }
+  .field { @apply w-full h-9 rounded-md border border-slate-200 bg-white px-3 text-sm outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 dark:border-slate-700 dark:bg-[#14233a] dark:text-slate-100; }
+  .textarea { @apply field h-auto min-h-24 py-2; }
+  .section-title { @apply text-[11px] font-bold uppercase tracking-[.13em] text-slate-400; }
+  .table-head { @apply text-left text-[11px] font-semibold uppercase tracking-[.08em] text-slate-500 dark:text-slate-400; }
+}

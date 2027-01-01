@@ -1,0 +1,761 @@
+import base64
+from dataclasses import dataclass, replace
+from functools import lru_cache
+import hashlib
+import os
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import jwt
+from jwt import PyJWKClient
+from app.core.config import get_settings
+
+
+bearer = HTTPBearer(auto_error=False)
+ALLOWED_JWT_ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384"]
+
+
+@dataclass(frozen=True)
+class Principal:
+    subject: str
+    email: str | None
+    client_id: str | None
+    platform_admin: bool
+    claims: dict
+    tenant_id: str | None = None
+
+
+@lru_cache(maxsize=16)
+def jwks_client_for(url: str) -> PyJWKClient:
+    return PyJWKClient(url, cache_jwk_set=True, lifespan=300)
+
+
+def jwks_client() -> PyJWKClient:
+    return jwks_client_for(get_settings().jwks_url)
+
+
+def _trusted_oidc_sources() -> list[tuple[str, str, str]]:
+    """Return list of (issuer, jwks_url, audience) for local Keycloak and configured enterprise OIDC IdPs."""
+    settings = get_settings()
+    sources: list[tuple[str, str, str]] = []
+    if settings.keycloak_url and settings.keycloak_realm:
+        sources.append((settings.issuer, settings.jwks_url, settings.keycloak_audience))
+    if settings.entra_issuer and settings.entra_client_id:
+        sources.append((settings.entra_issuer, f"{settings.entra_issuer}/discovery/v2.0/keys", settings.entra_client_id))
+    if settings.okta_issuer and settings.okta_client_id:
+        sources.append((settings.okta_issuer, f"{settings.okta_issuer}/v1/keys", settings.okta_client_id))
+    if settings.oidc_issuer_url and settings.oidc_jwks_uri and settings.oidc_client_id:
+        sources.append((settings.oidc_issuer_url.rstrip("/"), settings.oidc_jwks_uri, settings.oidc_client_id))
+    if settings.google_client_id and settings.google_issuer_url:
+        sources.append((settings.google_issuer_url.rstrip("/"), "https://www.googleapis.com/oauth2/v3/certs", settings.google_client_id))
+
+    # Include dynamically registered active OIDC IdentityProviders from the central DB.
+    try:
+        from sqlalchemy import select
+        from app.core.db import CentralSession
+        from app.models.central import IdentityProvider
+
+        with CentralSession() as db:
+            rows = db.scalars(
+                select(IdentityProvider).where(
+                    IdentityProvider.protocol == "OIDC",
+                    IdentityProvider.status == "Active",
+                )
+            ).all()
+            for row in rows:
+                cfg = row.config or {}
+                issuer = str(cfg.get("issuerUrl") or cfg.get("url") or "").strip().rstrip("/")
+                jwks_uri = str(cfg.get("jwksUri") or "").strip()
+                client_id = str(cfg.get("clientId") or "").strip()
+                if issuer and jwks_uri and client_id:
+                    entry = (issuer, jwks_uri, client_id)
+                    if entry not in sources:
+                        sources.append(entry)
+    except Exception:
+        pass
+    return sources
+
+
+def decode_token(token: str) -> Principal:
+    settings = get_settings()
+    unverified_issuer = ""
+    try:
+        unverified_claims = jwt.decode(token, options={"verify_signature": False})
+        unverified_issuer = str(unverified_claims.get("iss") or "").rstrip("/")
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed access token") from exc
+
+    # Accept short-lived Nexyom-issued service-account tokens (verified via HMAC, expiry, audience, app boundary, and revocation).
+    if unverified_issuer == "nexyom-access":
+        from app.services.delegated_tokens import verify_delegated_token
+        from app.core.db import CentralSession
+        from app.models.tenant import ServiceAccount
+        from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db
+        from sqlalchemy import select
+
+        token_app_id = str(unverified_claims.get("application_id") or "").strip() or None
+        verified = None
+        try:
+            with CentralSession() as central:
+                app_id = resolve_app_id(token_app_id, central) if token_app_id else ensure_primary_application(central).id
+                with tenant_db(app_id, central) as db:
+                    verified = verify_delegated_token(token, db=db, expected_audience=settings.keycloak_audience)
+                    if not verified.get("active"):
+                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=verified.get("reason") or "Invalid service account token")
+                    if verified.get("token_use") != "service-account-token" or verified.get("service_account") is not True:
+                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token is not a valid service account token")
+                    sa = db.scalar(select(ServiceAccount).where(ServiceAccount.client_id == str(verified.get("sub") or "")))
+                    if not sa or sa.status != "Active":
+                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Service account is inactive or removed")
+                    if verified.get("application_id") and str(verified.get("application_id")) != app_id:
+                        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service account token application mismatch")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid service account token") from exc
+        claims = {k: v for k, v in verified.items() if k != "active"}
+        tenant_id = claims.get("tenant_id")
+        # Service accounts can NEVER automatically become platform administrators.
+        return Principal(
+            subject=str(claims["sub"]),
+            email=None,
+            client_id=str(claims["sub"]),
+            platform_admin=False,
+            claims=claims,
+            tenant_id=str(tenant_id) if tenant_id else None,
+        )
+
+    sources = _trusted_oidc_sources()
+    selected = next((src for src in sources if src[0].rstrip("/") == unverified_issuer), None)
+    if selected is None:
+        # Always attempt default Keycloak verification if no match so existing tests/errors behave predictably.
+        selected = (settings.issuer, settings.jwks_url, settings.keycloak_audience)
+
+    expected_issuer, target_jwks, expected_audience = selected
+    try:
+        key = jwks_client_for(target_jwks).get_signing_key_from_jwt(token).key
+        claims = jwt.decode(
+            token,
+            key,
+            algorithms=ALLOWED_JWT_ALGORITHMS,
+            audience=expected_audience,
+            issuer=expected_issuer,
+            options={"require": ["exp", "iat", "iss", "sub", "aud"]},
+            leeway=30,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired access token") from exc
+
+    realm_roles = claims.get("realm_access", {}).get("roles", []) or []
+    client_roles = claims.get("resource_access", {}).get(settings.keycloak_audience, {}).get("roles", []) or []
+    generic_roles = claims.get("roles", []) or []
+    if isinstance(generic_roles, str):
+        generic_roles = [generic_roles]
+    token_groups = claims.get("groups", []) or []
+    if isinstance(token_groups, str):
+        token_groups = [token_groups]
+    token_issuer = str(claims.get("iss") or "").rstrip("/")
+
+    if settings.bootstrap_admin_issuer and settings.bootstrap_admin_group_id:
+        # Strict mode: super admin MUST match both configured issuer AND immutable group ID.
+        is_admin = (
+            token_issuer == settings.bootstrap_admin_issuer.rstrip("/")
+            and settings.bootstrap_admin_group_id in {str(g) for g in token_groups}
+        )
+    elif str(settings.environment).strip().lower() == "production":
+        # Production fail-closed: NEVER fall back to spoofable role names.
+        # Platform admins must be matched via bootstrap_admin_issuer+group_id or DB PlatformRoleAssignment.
+        is_admin = False
+    elif token_issuer == settings.issuer.rstrip("/"):
+        # Local/dev bootstrap compatibility ONLY for the configured local Keycloak issuer.
+        is_admin = (
+            settings.bootstrap_admin_role in realm_roles
+            or settings.bootstrap_admin_role in client_roles
+        )
+    else:
+        # External identity providers can NEVER claim platform admin via spoofed role names.
+        is_admin = False
+    tenant_id = (
+        claims.get("tenant_id")
+        or claims.get("org_id")
+        or claims.get("tid")
+        or claims.get("organization")
+    )
+    return Principal(
+        subject=claims["sub"],
+        email=claims.get("email"),
+        client_id=claims.get("azp") or claims.get("client_id"),
+        platform_admin=is_admin,
+        claims=claims,
+        tenant_id=str(tenant_id) if tenant_id else None,
+    )
+
+
+def current_principal(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> Principal:
+    if credentials is None:
+        raise HTTPException(status_code=401, detail="Bearer token required")
+    return decode_token(credentials.credentials)
+
+
+def _is_assignment_active(row, now) -> bool:
+    status_val = str(getattr(row, "status", "Active") or "Active")
+    if status_val != "Active":
+        return False
+    if getattr(row, "revoked_at", None) is not None:
+        return False
+    exp = getattr(row, "expires_at", None)
+    if exp is not None:
+        from datetime import timezone
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp <= now:
+            return False
+    return True
+
+
+def _resolve_actor_user_in_tenant(db, principal: Principal):
+    from sqlalchemy import select
+    from app.models.tenant import User, UserIdentity
+
+    issuer = str(principal.claims.get("iss") or "").rstrip("/")
+    user = None
+    if issuer:
+        user = db.scalar(
+            select(User)
+            .join(UserIdentity, UserIdentity.user_id == User.id)
+            .where(UserIdentity.issuer == issuer, UserIdentity.subject == principal.subject)
+        )
+    if not user:
+        candidate = db.scalar(select(User).where(User.subject == principal.subject))
+        if candidate and issuer:
+            diff = db.scalar(
+                select(UserIdentity.id).where(
+                    UserIdentity.user_id == candidate.id,
+                    UserIdentity.issuer.is_not(None),
+                    UserIdentity.issuer != issuer,
+                )
+            )
+            user = None if diff else candidate
+        else:
+            user = candidate
+    if not user or user.status != "Active" or getattr(user, "deleted_in_source", False) or getattr(user, "access_revoked", False):
+        return None
+    return user
+
+
+def get_actor_authority(db, principal: Principal) -> dict:
+    """Return the caller's effective administrative authority independent of scope hierarchy depth."""
+    from datetime import datetime, timezone
+    from sqlalchemy import select
+    from app.models.tenant import (
+        Group,
+        GroupRoleMapping,
+        GroupRoleScopeAssignment,
+        Permission,
+        Policy,
+        Role,
+        RolePermission,
+        RolePolicy,
+        RoleScopeAssignment,
+        Scope,
+        ScopeInstance,
+        UserGroup,
+        UserRole,
+    )
+
+    if principal.platform_admin:
+        return {
+            "isPlatformAdmin": True,
+            "permissions": set(),
+            "capabilities": set(),
+            "roleIds": set(),
+            "hasGlobalScope": True,
+            "allowedScopeInstanceIds": None,
+        }
+
+    user = _resolve_actor_user_in_tenant(db, principal)
+    if not user:
+        return {
+            "isPlatformAdmin": False,
+            "permissions": set(),
+            "capabilities": set(),
+            "roleIds": set(),
+            "hasGlobalScope": False,
+            "allowedScopeInstanceIds": set(),
+        }
+
+    now = datetime.now(timezone.utc)
+    # Exclude inactive, paused, and deleted-in-source groups from delegated authority.
+    group_ids = set(
+        db.scalars(
+            select(UserGroup.group_id)
+            .join(Group, Group.id == UserGroup.group_id)
+            .where(
+                UserGroup.user_id == user.id,
+                Group.status == "Active",
+                Group.deleted_in_source.is_(False),
+            )
+        )
+    )
+    role_ids: set[str] = set()
+    global_role_ids: set[str] = set()
+    scoped_role_instances: list[tuple[str, str]] = []
+    for row in db.scalars(select(UserRole).where(UserRole.user_id == user.id)).all():
+        if _is_assignment_active(row, now):
+            role_ids.add(row.role_id)
+            global_role_ids.add(row.role_id)
+    for row in db.scalars(select(RoleScopeAssignment).where(RoleScopeAssignment.user_id == user.id)).all():
+        if _is_assignment_active(row, now):
+            role_ids.add(row.role_id)
+            scoped_role_instances.append((row.role_id, row.scope_instance_id))
+    if group_ids:
+        for row in db.scalars(select(GroupRoleMapping).where(GroupRoleMapping.group_id.in_(group_ids))).all():
+            if _is_assignment_active(row, now):
+                role_ids.add(row.role_id)
+                global_role_ids.add(row.role_id)
+        for row in db.scalars(select(GroupRoleScopeAssignment).where(GroupRoleScopeAssignment.group_id.in_(group_ids))).all():
+            if _is_assignment_active(row, now):
+                role_ids.add(row.role_id)
+                scoped_role_instances.append((row.role_id, row.scope_instance_id))
+
+    if not role_ids:
+        return {
+            "isPlatformAdmin": False,
+            "permissions": set(),
+            "capabilities": set(),
+            "roleIds": set(),
+            "hasGlobalScope": False,
+            "allowedScopeInstanceIds": set(),
+        }
+
+    active_role_ids = set(db.scalars(select(Role.id).where(Role.id.in_(role_ids), Role.status == "Active")).all())
+    if not active_role_ids:
+        return {
+            "isPlatformAdmin": False,
+            "permissions": set(),
+            "capabilities": set(),
+            "roleIds": set(),
+            "hasGlobalScope": False,
+            "allowedScopeInstanceIds": set(),
+        }
+
+    # Compute global/scoped authority strictly from ACTIVE roles so inactive global grants never leak scope.
+    has_global_scope = bool(global_role_ids & active_role_ids)
+    root_scope_instance_ids = {sid for rid, sid in scoped_role_instances if rid in active_role_ids}
+
+    # Expand scope instances downward through inheriting child instances (cycle-safe).
+    all_instances = db.scalars(select(ScopeInstance)).all()
+    scopes_by_id = {s.id: s for s in db.scalars(select(Scope)).all()}
+    children_by_parent: dict[str, list[ScopeInstance]] = {}
+    for inst in all_instances:
+        if inst.parent_id:
+            children_by_parent.setdefault(inst.parent_id, []).append(inst)
+
+    def _expand_subtree(root_id: str) -> set[str]:
+        expanded = {root_id}
+        stack = [root_id]
+        while stack:
+            cur_id = stack.pop()
+            for child in children_by_parent.get(cur_id, []):
+                if child.id in expanded or not child.inherit_from_parent:
+                    continue
+                child_scope = scopes_by_id.get(child.scope_id)
+                if child_scope and not child_scope.inherit_permissions:
+                    continue
+                expanded.add(child.id)
+                stack.append(child.id)
+        return expanded
+
+    role_perm_ids_map: dict[str, set[str]] = {}
+    all_perm_ids: set[str] = set()
+    for rp in db.scalars(select(RolePermission).where(RolePermission.role_id.in_(active_role_ids))).all():
+        role_perm_ids_map.setdefault(rp.role_id, set()).add(rp.permission_id)
+        all_perm_ids.add(rp.permission_id)
+    perm_name_by_id = (
+        {p.id: p.name for p in db.scalars(select(Permission).where(Permission.id.in_(all_perm_ids), Permission.status == "Active")).all()}
+        if all_perm_ids else {}
+    )
+
+    role_pol_ids_map: dict[str, set[str]] = {}
+    all_pol_ids: set[str] = set()
+    for rp in db.scalars(select(RolePolicy).where(RolePolicy.role_id.in_(active_role_ids))).all():
+        role_pol_ids_map.setdefault(rp.role_id, set()).add(rp.policy_id)
+        all_pol_ids.add(rp.policy_id)
+    pol_by_id = (
+        {pol.id: pol for pol in db.scalars(select(Policy).where(Policy.id.in_(all_pol_ids), Policy.status == "Active")).all()}
+        if all_pol_ids else {}
+    )
+
+    def _role_bundle(rid: str) -> tuple[set[str], set[str], set[str]]:
+        r_perms = {perm_name_by_id[pid] for pid in role_perm_ids_map.get(rid, set()) if pid in perm_name_by_id}
+        allow_caps: set[str] = set()
+        deny_caps: set[str] = set()
+        for pol_id in role_pol_ids_map.get(rid, set()):
+            pol = pol_by_id.get(pol_id)
+            if not pol:
+                continue
+            for cap in (pol.oauth_scopes or []):
+                if pol.effect == "Deny":
+                    deny_caps.add(str(cap))
+                elif pol.effect == "Allow":
+                    allow_caps.add(str(cap))
+        return r_perms, allow_caps, deny_caps
+
+    # Compute per-grant authority contexts so rights from different scopes are NEVER combined across orgs.
+    grants: list[dict] = []
+    for rid in (global_role_ids & active_role_ids):
+        r_perms, allow_caps, deny_caps = _role_bundle(rid)
+        grants.append({
+            "roleId": rid,
+            "isGlobal": True,
+            "rootScopeInstanceId": None,
+            "scopeInstanceIds": None,
+            "permissions": r_perms,
+            "allowCapabilities": allow_caps,
+            "denyCapabilities": deny_caps,
+        })
+    expanded_cache: dict[str, set[str]] = {}
+    for rid, sid in scoped_role_instances:
+        if rid not in active_role_ids:
+            continue
+        if sid not in expanded_cache:
+            expanded_cache[sid] = _expand_subtree(sid)
+        r_perms, allow_caps, deny_caps = _role_bundle(rid)
+        grants.append({
+            "roleId": rid,
+            "isGlobal": False,
+            "rootScopeInstanceId": sid,
+            "scopeInstanceIds": expanded_cache[sid],
+            "permissions": r_perms,
+            "allowCapabilities": allow_caps,
+            "denyCapabilities": deny_caps,
+        })
+
+    # Compute global/scoped authority strictly from ACTIVE roles so inactive global grants never leak scope.
+    has_global_scope = bool(global_role_ids & active_role_ids)
+    allowed_scope_ids: set[str] | None = None
+    if not has_global_scope:
+        allowed_scope_ids = set()
+        for g in grants:
+            if g["scopeInstanceIds"]:
+                allowed_scope_ids.update(g["scopeInstanceIds"])
+
+    perms = set().union(*(g["permissions"] for g in grants)) if grants else set()
+    capabilities = set().union(*(g["allowCapabilities"] for g in grants)) if grants else set()
+    denied_caps = set().union(*(g["denyCapabilities"] for g in grants)) if grants else set()
+    # Explicit Deny overrides Allow.
+    capabilities -= denied_caps
+    return {
+        "isPlatformAdmin": False,
+        "permissions": perms,
+        "capabilities": capabilities,
+        "roleIds": active_role_ids,
+        "hasGlobalScope": has_global_scope,
+        "allowedScopeInstanceIds": allowed_scope_ids,
+        "grants": grants,
+    }
+
+
+def get_actor_authority_for_scope(db, principal: Principal, target_scope_instance_id: str | None) -> dict:
+    """Compute effective permissions & capabilities strictly from active grants covering target_scope_instance_id.
+
+    Global grants cover every target (including global/None). A scoped grant covers only its own
+    instance and inheriting descendants. Rights granted in org A are never merged into org B or global.
+    """
+    auth = get_actor_authority(db, principal)
+    if auth["isPlatformAdmin"]:
+        return {
+            "isPlatformAdmin": True,
+            "coversTarget": True,
+            "permissions": set(),
+            "capabilities": set(),
+            "roleIds": set(),
+        }
+    grants = auth.get("grants") or []
+    matching: list[dict] = []
+    for g in grants:
+        if g["isGlobal"]:
+            matching.append(g)
+        elif target_scope_instance_id is not None and g["scopeInstanceIds"] and target_scope_instance_id in g["scopeInstanceIds"]:
+            matching.append(g)
+    if not matching:
+        return {
+            "isPlatformAdmin": False,
+            "coversTarget": False,
+            "permissions": set(),
+            "capabilities": set(),
+            "roleIds": set(),
+            "grants": [],
+        }
+    perms = set().union(*(g["permissions"] for g in matching))
+    allow_caps = set().union(*(g["allowCapabilities"] for g in matching))
+    deny_caps = set().union(*(g["denyCapabilities"] for g in matching))
+    return {
+        "isPlatformAdmin": False,
+        "coversTarget": True,
+        "permissions": perms,
+        "capabilities": allow_caps - deny_caps,
+        "roleIds": {g["roleId"] for g in matching},
+        "grants": matching,
+        "deniedCapabilities": deny_caps,
+    }
+
+
+def assert_actor_authority(
+    db,
+    principal: Principal,
+    *,
+    required_capabilities: set[str] | tuple[str, ...] | list[str] | str | None = None,
+    required_permissions: set[str] | tuple[str, ...] | list[str] | None = None,
+    target_scope_instance_id: str | None = None,
+    target_role=None,
+    operation: str = "modify",
+    require_all_capabilities: bool = False,
+) -> dict:
+    """Single shared boundary check evaluating capability, permissions, role, and target scope
+    TOGETHER against the same authorized assignment (grant) — preventing cross-org and cross-role
+    privilege combination."""
+    if principal.platform_admin:
+        return {"isPlatformAdmin": True, "coversTarget": True, "permissions": set(), "capabilities": set(), "roleIds": set(), "grants": []}
+
+    auth = get_actor_authority_for_scope(db, principal, target_scope_instance_id)
+    if not auth["coversTarget"]:
+        if target_scope_instance_id is None:
+            raise HTTPException(status_code=403, detail=f"Delegated administrator cannot {operation} global assignments or definitions")
+        raise HTTPException(status_code=403, detail=f"Cannot {operation} outside your authorized scope boundary")
+
+    req_caps = (
+        {required_capabilities}
+        if isinstance(required_capabilities, str)
+        else ({c for c in required_capabilities if c} if required_capabilities else set())
+    )
+    req_perms = {str(p) for p in required_permissions if p} if required_permissions else set()
+
+    role_perms: set[str] = set()
+    role_caps: set[str] = set()
+    if target_role is not None:
+        from sqlalchemy import select
+        from app.models.tenant import Permission, Policy, RolePermission, RolePolicy
+
+        if str(getattr(target_role, "type", "") or "").strip().lower() in {"system", "built-in"}:
+            raise HTTPException(status_code=403, detail="System roles cannot be modified or assigned by delegated administrators")
+        perm_ids = set(db.scalars(select(RolePermission.permission_id).where(RolePermission.role_id == target_role.id)).all())
+        role_perms = set(db.scalars(select(Permission.name).where(Permission.id.in_(perm_ids), Permission.status == "Active")).all()) if perm_ids else set()
+        linked_pol_ids = set(db.scalars(select(RolePolicy.policy_id).where(RolePolicy.role_id == target_role.id)).all())
+        if linked_pol_ids:
+            for pol in db.scalars(select(Policy).where(Policy.id.in_(linked_pol_ids), Policy.status == "Active", Policy.effect == "Allow")).all():
+                role_caps.update(str(c) for c in (pol.oauth_scopes or []))
+
+    needed_perms = req_perms | role_perms
+    denied_caps = auth.get("deniedCapabilities") or set()
+    grants = auth.get("grants") or []
+
+    # Deny-overrides on requested capabilities in this scope
+    if req_caps and require_all_capabilities and (req_caps & denied_caps):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Denied delegated capability {', '.join(sorted(req_caps & denied_caps))} within the target scope",
+        )
+
+    def _grant_satisfies(g: dict) -> bool:
+        eff_caps = g["allowCapabilities"] - denied_caps
+        if req_caps:
+            ok_caps = req_caps.issubset(eff_caps) if require_all_capabilities else bool(eff_caps & req_caps)
+            if not ok_caps:
+                return False
+        if needed_perms and not needed_perms.issubset(g["permissions"]):
+            return False
+        if role_caps and not role_caps.issubset(eff_caps):
+            return False
+        return True
+
+    if not any(_grant_satisfies(g) for g in grants):
+        if req_caps and not (auth["capabilities"] & req_caps if not require_all_capabilities else req_caps.issubset(auth["capabilities"])):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Requires delegated capability {', '.join(sorted(req_caps))} within the target scope",
+            )
+        if needed_perms:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Cannot {operation} with permissions exceeding a single authorized assignment in the target scope",
+            )
+        if role_caps:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Cannot {operation} a role with administrative capabilities exceeding your own in the target scope",
+            )
+        raise HTTPException(status_code=403, detail=f"Not authorized to {operation} within the target scope")
+    return auth
+
+
+def assert_actor_can_manage_user(
+    db,
+    principal: Principal,
+    target_user_id: str,
+    *,
+    required_capability: str = "users:revoke",
+    operation: str = "revoke",
+) -> None:
+    """Verify actor holds required_capability covering EVERY scope where target_user has active assignments."""
+    if principal.platform_admin:
+        return
+    from datetime import datetime, timezone
+    from sqlalchemy import select
+    from app.models.tenant import Group, GroupRoleMapping, GroupRoleScopeAssignment, RoleScopeAssignment, UserGroup, UserRole
+
+    now = datetime.now(timezone.utc)
+    has_global_grant = any(_is_assignment_active(r, now) for r in db.scalars(select(UserRole).where(UserRole.user_id == target_user_id)).all())
+    scoped_ids: set[str] = {
+        r.scope_instance_id
+        for r in db.scalars(select(RoleScopeAssignment).where(RoleScopeAssignment.user_id == target_user_id)).all()
+        if _is_assignment_active(r, now) and r.scope_instance_id
+    }
+    gids = set(
+        db.scalars(
+            select(UserGroup.group_id)
+            .join(Group, Group.id == UserGroup.group_id)
+            .where(UserGroup.user_id == target_user_id, Group.status == "Active", Group.deleted_in_source.is_(False))
+        )
+    )
+    if gids:
+        if any(_is_assignment_active(r, now) for r in db.scalars(select(GroupRoleMapping).where(GroupRoleMapping.group_id.in_(gids))).all()):
+            has_global_grant = True
+        scoped_ids.update(
+            r.scope_instance_id
+            for r in db.scalars(select(GroupRoleScopeAssignment).where(GroupRoleScopeAssignment.group_id.in_(gids))).all()
+            if _is_assignment_active(r, now) and r.scope_instance_id
+        )
+    if has_global_grant or not scoped_ids:
+        assert_actor_authority(db, principal, required_capabilities=required_capability, target_scope_instance_id=None, operation=operation)
+        return
+    for sid in scoped_ids:
+        assert_actor_authority(db, principal, required_capabilities=required_capability, target_scope_instance_id=sid, operation=operation)
+
+
+def extract_verified_oauth_scopes(claims: dict | None) -> set[str]:
+    """Extract OAuth scopes strictly from verified JWT claims (scope / scp)."""
+    if not claims:
+        return set()
+    scopes: set[str] = set()
+    for key in ("scope", "scp"):
+        raw = claims.get(key)
+        if not raw:
+            continue
+        if isinstance(raw, str):
+            scopes.update(s.strip() for s in raw.replace(",", " ").split() if s.strip())
+        elif isinstance(raw, (list, tuple, set)):
+            scopes.update(str(s).strip() for s in raw if str(s).strip())
+    return scopes
+
+
+def _is_platform_admin_in_db(subject: str) -> bool:
+    from sqlalchemy import select
+    from app.core.db import CentralSession
+    from app.models.central import PlatformRole, PlatformRoleAssignment, PlatformUser
+
+    with CentralSession() as db:
+        permitted = db.scalar(
+            select(PlatformRoleAssignment.id)
+            .join(PlatformUser, PlatformRoleAssignment.user_id == PlatformUser.id)
+            .join(PlatformRole, PlatformRoleAssignment.role_id == PlatformRole.id)
+            .where(
+                PlatformUser.subject == subject,
+                PlatformUser.active.is_(True),
+                PlatformRole.name == get_settings().bootstrap_admin_role,
+                PlatformRole.status == "Active",
+            )
+        )
+    return bool(permitted)
+
+
+def require_admin(principal: Principal = Depends(current_principal)) -> Principal:
+    if not principal.platform_admin:
+        if not _is_platform_admin_in_db(principal.subject):
+            raise HTTPException(status_code=403, detail="Platform administrator role required")
+        return replace(principal, platform_admin=True)
+    return principal
+
+
+def require_capability(*capabilities: str):
+    """Authorize platform admins OR delegated roles holding at least one specified administrative capability
+    within the target application workspace."""
+    required = {c for c in capabilities if c}
+
+    def _dependency(principal: Principal = Depends(current_principal)) -> Principal:
+        if principal.platform_admin:
+            return principal
+        if _is_platform_admin_in_db(principal.subject):
+            return replace(principal, platform_admin=True)
+        from app.core.db import CentralSession
+        from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db
+
+        token_app = str(principal.claims.get("application_id") or "").strip() or None
+        with CentralSession() as central:
+            app_id = resolve_app_id(token_app, central) if token_app else ensure_primary_application(central, principal.subject).id
+            with tenant_db(app_id, central) as db:
+                auth = get_actor_authority(db, principal)
+        if not (auth["capabilities"] & required):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Requires platform admin or delegated capability: {', '.join(sorted(required))}",
+            )
+        return principal
+
+    return _dependency
+
+
+def require_tenant_access(app_id: str, principal: Principal) -> None:
+    if principal.platform_admin:
+        return
+    token_app = principal.claims.get("application_id")
+    if token_app and token_app != app_id:
+        raise HTTPException(status_code=403, detail="Application boundary violation")
+    if get_settings().single_application_mode and app_id in {"default", "primary", "global"} and not token_app:
+        return
+    if token_app != app_id:
+        raise HTTPException(status_code=403, detail="Application boundary violation")
+
+
+_AES256_PREFIX = "v2:aes256gcm:"
+
+
+def cipher() -> Fernet:
+    settings = get_settings()
+    if not settings.fernet_key or (
+        settings.environment == "production" and settings.fernet_key == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    ):
+        raise RuntimeError("A unique FERNET_KEY is required")
+    return Fernet(settings.fernet_key.encode())
+
+
+def _aes256_key() -> bytes:
+    settings = get_settings()
+    if not settings.fernet_key or (
+        settings.environment == "production" and settings.fernet_key == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    ):
+        raise RuntimeError("A unique FERNET_KEY is required")
+    return hashlib.sha256(f"nexyom-aes256gcm-v2:{settings.fernet_key}".encode("utf-8")).digest()
+
+
+def encrypt(value: str) -> str:
+    """Encrypt secrets with AES-256-GCM authenticated encryption (reversible for outbound auth)."""
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(_aes256_key()).encrypt(nonce, value.encode("utf-8"), None)
+    return _AES256_PREFIX + base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+
+
+def decrypt(value: str) -> str:
+    """Decrypt AES-256-GCM ciphertexts, staying backward-compatible with legacy Fernet values."""
+    if value.startswith(_AES256_PREFIX):
+        try:
+            raw = base64.urlsafe_b64decode(value[len(_AES256_PREFIX):].encode("ascii"))
+            nonce, ciphertext = raw[:12], raw[12:]
+            return AESGCM(_aes256_key()).decrypt(nonce, ciphertext, None).decode("utf-8")
+        except Exception as exc:
+            raise RuntimeError("Encrypted configuration could not be decrypted") from exc
+    try:
+        return cipher().decrypt(value.encode()).decode()
+    except InvalidToken as exc:
+        raise RuntimeError("Encrypted configuration could not be decrypted") from exc

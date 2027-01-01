@@ -1,0 +1,45 @@
+routes:
+  # Public routes (bypass RBAC forward-auth)
+  - id: nexyom-public
+    priority: 10
+    uris:
+      - /api/health
+      - /api/auth/login
+      - /api/auth/signup
+    upstream:
+      type: roundrobin
+      nodes:
+        "host.docker.internal:9000": 1
+
+  # Protected API routes (enforced by Nexyom Access RBAC)
+  - id: nexyom-protected
+    priority: 0
+    uri: /api/*
+    plugins:
+      proxy-rewrite:
+        headers:
+          remove:
+            - "X-RBAC-Scope"
+            - "X-RBAC-Decision"
+            - "X-RBAC-Principal"
+            - "X-User-Id"
+      forward-auth:
+        uri: "http://host.docker.internal:8000/api/v1/gateway/apisix/authorize"
+        request_method: "GET"
+        request_headers:
+          - "Authorization"
+          - "X-Forwarded-Method"
+          - "X-Forwarded-Uri"
+          - "X-Nexyom-App-Id"
+        upstream_headers:
+          - "X-User-Id"
+          - "X-RBAC-Decision"
+          - "X-RBAC-Principal"
+        allow_degradation: false
+        status_on_error: 503
+        timeout: 4000
+    upstream:
+      type: roundrobin
+      nodes:
+        "host.docker.internal:9000": 1
+#END

@@ -1,0 +1,386 @@
+import type {
+  ApplicationCredentials,
+  ApplicationAuthentication,
+  ApplicationAuthorization,
+  IntegrationValidation,
+  IntegrationKit,
+  AuditEvent,
+  AuthzDiscoveryItem,
+  AuthzDiscoveryRun,
+  DiscoverySyncRun,
+  Endpoint,
+  EntityKind,
+  IdentityModeInfo,
+  IdentityProviderRecord,
+  LifecycleWebhookRecord,
+  MetricPoint,
+  MetricsSummary,
+  PrimaryApplication,
+  ProvisioningRule,
+  RecordItem,
+  RevokedTokenRecord,
+  RolePolicyLinkRecord,
+  RoleDetailData,
+  UserDetailData,
+  GroupDetailData,
+  EffectivePermissionRow,
+  ScopeInstanceItem,
+  ScopeTypeItem,
+  SecurityPolicyData,
+  ServiceAccountRecord,
+  SetupStatus,
+  SimulatorInput,
+  SimulatorResult,
+  SyncHistoryItem,
+} from './types'
+import { auth } from './auth'
+import { useUI } from '../app/store'
+
+const base = auth.live ? (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1') : '/api'
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const activeAppId = useUI.getState().appId
+  const response = await fetch(`${base}${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(activeAppId && activeAppId !== 'global' ? { 'X-Nexyom-App-Id': activeAppId } : {}),
+      ...(auth.token ? { Authorization: `Bearer ${auth.token}` } : {}),
+      ...init?.headers,
+    },
+  })
+  if (response.status === 401 && auth.live) {
+    sessionStorage.removeItem('nexyom-access-token')
+    location.reload()
+    throw new Error('Session expired')
+  }
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({ message: 'Request failed' })) as { message?: string; detail?: string | Array<{ msg: string }> }
+    throw new Error(typeof error.detail === 'string' ? error.detail : Array.isArray(error.detail) ? error.detail.map(item => item.msg).join('; ') : error.message || 'Request failed')
+  }
+  return response.json() as Promise<T>
+}
+
+const json = (value: unknown) => JSON.stringify(value)
+
+export const api = {
+  // Multi-Application Control Plane
+  listApplications: () => request<Array<{
+    id: string; name: string; slug: string; description: string; type: string; status: string
+    isPrimary: boolean; enforcementMode: 'Disabled'|'Shadow'|'Enforced'
+    authConfigured: boolean; authorizationConfigured: boolean; linkedIdentityProviderCount: number
+    database: { name: string | null; status: string; migrationRevision: string | null; isolated: boolean }
+    counts: Record<string, number>
+    onboardingState: { currentStep: number; completedSteps: number[]; skippedSteps: number[] }
+    lastValidatedAt?: string | null; lastValidationStatus?: string | null; lastValidationMessage?: string | null
+  }>>('/applications'),
+  createApplication: (payload: Record<string, unknown>) => request<{
+    id: string; name: string; slug: string; status: string; database: { name: string | null; status: string; isolated: boolean }
+  }>('/applications', { method: 'POST', body: json(payload) }),
+  deactivateApplication: (id: string) => request<Record<string, unknown>>(`/applications/${encodeURIComponent(id)}/deactivate`, { method: 'POST' }),
+  activateApplication: (id: string) => request<Record<string, unknown>>(`/applications/${encodeURIComponent(id)}/activate`, { method: 'POST' }),
+  migrateApplication: (id: string) => request<Record<string, unknown>>(`/applications/${encodeURIComponent(id)}/migrate`, { method: 'POST' }),
+  migrateAllApplications: () => request<{ results: Array<Record<string, unknown>> }>('/applications/migrate-all', { method: 'POST' }),
+  getOnboarding: (appId: string) => request<{
+    applicationId: string; applicationName: string; currentStep: number; completedSteps: number[]; skippedSteps: number[]
+    enforcementMode: string; readyToEnforce: boolean
+    checks: { id: string; label: string; passed: boolean }[]
+    steps: { step: number; key: string; title: string; description: string; complete: boolean; skipped: boolean; detail: string }[]
+  }>(`/applications/${encodeURIComponent(appId)}/onboarding`),
+  saveOnboarding: (appId: string, payload: { currentStep: number; completedSteps: number[]; skippedSteps: number[]; notes?: string }) =>
+    request<Record<string, unknown>>(`/applications/${encodeURIComponent(appId)}/onboarding`, { method: 'PUT', body: json(payload) }),
+
+  // Single-Application Configuration & 13-Step Setup Workflow
+  getApplication: () => request<PrimaryApplication>('/application'),
+  authenticationProviders: () => request<{ id: string; name: string; protocol: string; issuerUrl: string }[]>('/application/authentication/providers'),
+  getApplicationAuthentication: () => request<ApplicationAuthentication>('/application/authentication'),
+  saveApplicationAuthentication: (payload: Record<string, unknown>) => request<ApplicationAuthentication>('/application/authentication', { method: 'PUT', body: json(payload) }),
+  getApplicationAuthorization: () => request<ApplicationAuthorization>('/application/authorization'),
+  saveApplicationAuthorization: (payload: Record<string, unknown>) => request<ApplicationAuthorization>('/application/authorization', { method: 'PUT', body: json(payload) }),
+  getIntegrationKit: () => request<IntegrationKit>('/application/integration-kit'),
+  generateIntegrationKit: () => request<IntegrationKit>('/application/integration-kit/generate', { method: 'POST' }),
+  downloadIntegrationKitZip: async (mode: 'all'|'gateway'|'direct' = 'all', includeUi = false) => {
+    const response = await fetch(`${base}/application/integration-kit/download?mode=${encodeURIComponent(mode)}&ui=${includeUi ? 'true' : 'false'}`, {
+      headers: auth.token ? { Authorization: `Bearer ${auth.token}` } : {},
+    })
+    if (response.status === 401 && auth.live) {
+      sessionStorage.removeItem('nexyom-access-token')
+      location.reload()
+      throw new Error('Session expired')
+    }
+    if (!response.ok) {
+      throw new Error(`Download failed (HTTP ${response.status})`)
+    }
+    const disposition = response.headers.get('content-disposition') || ''
+    const match = disposition.match(/filename="?([^";]+)"?/i)
+    return { blob: await response.blob(), filename: match?.[1] || `nexyom-rbac-${mode}-${includeUi ? 'with-ui' : 'backend-only'}.zip` }
+  },
+  getIntegrationValidation: () => request<IntegrationValidation>('/application/validation'),
+  runIntegrationValidation: (id: string) => request<{ status: string; reason: string }>('/application/validation/run/' + encodeURIComponent(id), { method: 'POST' }),
+  probeApplicationRuntime: (payload: { checkId: 'authorized'|'unauthorized'|'cross_scope'|'revocation'; bearerToken: string; path: string; deniedPath?: string }) => request<{ status: string; reason: string }>('/application/validation/runtime', { method: 'POST', body: json(payload) }),
+  saveApplication: (payload: Record<string, unknown>) => request<PrimaryApplication>('/application', { method: 'PUT', body: json(payload) }),
+  validateApplication: () => request<{ success: boolean; message: string; statusCode: number | null; status: string; validatedAt: string }>('/application/validate', { method: 'POST' }),
+  getApplicationCredentials: () => request<ApplicationCredentials>('/application/credentials'),
+  saveApplicationCredentials: (payload: Record<string, unknown>) => request<ApplicationCredentials>('/application/credentials', { method: 'PUT', body: json(payload) }),
+  testApplicationVault: () => request<{ success: boolean; message: string; availableKeys: string[] }>('/application/vault/test', { method: 'POST' }),
+  rotateApplicationAccessKey: () => request<{ accessKey: string; prefix: string; createdAt: string }>('/application/access-key/rotate', { method: 'POST' }),
+  revokeApplicationAccessKey: () => request<{ revoked: boolean }>('/application/access-key', { method: 'DELETE' }),
+  getSetupStatus: () => request<SetupStatus>('/setup/status'),
+  getEnforcement: () => request<{ mode: 'Disabled'|'Shadow'|'Enforced'; appId: string; appName: string; apisixEnabled: boolean; apisixUrl: string; readiness: { ready: boolean; checks: { id: string; label: string; passed: boolean }[]; summary: Record<string, number> } }>('/enforcement'),
+  setEnforcement: (mode: 'Disabled'|'Shadow'|'Enforced', confirm = false) => request<{ mode: string; previousMode: string }>('/enforcement', { method: 'PUT', body: json({ mode, confirm }) }),
+
+  // Identity & Authentication (RBAC=local | on-premises)
+  identityMode: () => request<IdentityModeInfo>('/identity/mode'),
+  listIdentityProviders: () => request<IdentityProviderRecord[]>('/identity/providers'),
+  createIdentityProvider: (payload: Record<string, unknown>) => request<IdentityProviderRecord>('/identity/providers', { method: 'POST', body: json(payload) }),
+  updateIdentityProvider: (id: string, payload: Record<string, unknown>) => request<IdentityProviderRecord>(`/identity/providers/${encodeURIComponent(id)}`, { method: 'PATCH', body: json(payload) }),
+  deleteIdentityProvider: (id: string) => request<{ success: boolean }>(`/identity/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testIdentityProvider: (id: string) => request<{ success: boolean; message: string; testedAt?: string }>(`/identity/providers/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  listLdapProviderGroups: (id: string) => request<{ dn: string; name: string }[]>(`/identity/providers/${encodeURIComponent(id)}/groups`),
+  getSecurityPolicies: () => request<SecurityPolicyData>('/identity/security-policies'),
+  saveSecurityPolicies: (payload: Record<string, unknown>) => request<Record<string, unknown>>('/identity/security-policies', { method: 'PUT', body: json(payload) }),
+
+  // Directory Sync
+  syncDirectory: (_appId = 'primary', opts?: { source?: string; incremental?: boolean; reconcileDeleted?: boolean }) =>
+    request<{ status: string; source?: string; groups?: number; users?: number; disabled?: number; imported: number }>('/directory/sync', { method: 'POST', body: json(opts || { source: 'auto', incremental: false, reconcileDeleted: true }) }),
+  syncRoles: () => request<{ status: string; created: number; skipped: number; total: number }>('/directory/sync-roles', { method: 'POST' }),
+  directorySyncHistory: () => request<SyncHistoryItem[]>('/directory/sync-history'),
+  availableKeycloakGroups: (_appId = 'primary') => request<{ id: string; name: string; selected: boolean }[]>('/directory/available-groups'),
+  importKeycloakGroups: (_appId: string, groupIds: string[], roleId?: string) => request<{ status: string; groups: number; users: number }>('/directory/import-groups', { method: 'POST', body: json({ groupIds, roleId: roleId || null }) }),
+  importCsvDirectory: (payload: { csvText: string; dryRun?: boolean; reconcileDeleted?: boolean; defaultRoleId?: string | null }) =>
+    request<{ dryRun?: boolean; status?: string; validRows?: number; errorCount?: number; errors?: { line: number; message: string }[]; usersToCreate?: number; usersToUpdate?: number; groupsToCreate?: string[]; createdUsers?: number; updatedUsers?: number; createdGroups?: number; disabled?: number }>('/directory/import-csv', { method: 'POST', body: json(payload) }),
+  csvTemplateUrl: '/api/v1/directory/csv-template',
+
+  // Hybrid Resource Discovery & Optional APISIX
+  apisixConfig: () => request<{ enabled: boolean; baseUrl: string; hasApiKey: boolean; verifyTls: boolean; lastTestedAt?: string | null; lastTestStatus?: string | null; lastTestMessage?: string | null; optional: boolean }>('/discovery/apisix/config'),
+  saveApisixConfig: (payload: { enabled: boolean; baseUrl: string; apiKey?: string; verifyTls: boolean }) => request<Record<string, unknown>>('/discovery/apisix/config', { method: 'PUT', body: json(payload) }),
+  testApisix: () => request<{ success: boolean; message: string; routeCount?: number }>('/discovery/apisix/test', { method: 'POST' }),
+  syncApisix: () => request<Record<string, unknown>>('/discovery/apisix/sync', { method: 'POST' }),
+  bulkImportEndpoints: (payload: { endpoints: { method: string; path: string; operation?: string; serviceName?: string }[]; source?: string }) => request<Record<string, unknown>>('/discovery/bulk-import', { method: 'POST', body: json(payload) }),
+  discoveryHistory: () => request<DiscoverySyncRun[]>('/discovery/history'),
+  reconcileEndpoints: (action: 'prune_deprecated' | 'restore_deprecated', endpointIds: string[] = []) => request<{ action: string; affected: number }>('/discovery/reconcile', { method: 'POST', body: json({ action, endpointIds }) }),
+
+  // Authorization Discovery (Keycloak & Connectors)
+  authzDiscoveryRuns: () => request<AuthzDiscoveryRun[]>('/authorization-discovery/runs'),
+  authzDiscoveryRunDetail: (runId: string) => request<{ run: AuthzDiscoveryRun; items: AuthzDiscoveryItem[] }>(`/authorization-discovery/runs/${encodeURIComponent(runId)}`),
+  scanKeycloakAuthz: (clientId?: string) => request<AuthzDiscoveryRun>('/authorization-discovery/keycloak/scan', { method: 'POST', body: json({ clientId: clientId || null }) }),
+  stageAuthzBundle: (connectorName: string, bundle: Record<string, unknown>) => request<AuthzDiscoveryRun>('/authorization-discovery/connector/stage', { method: 'POST', body: json({ connectorName, bundle }) }),
+  updateAuthzItemReview: (itemId: string, reviewAction: 'Approve' | 'Skip' | 'Pending') => request<{ id: string; reviewAction: string }>(`/authorization-discovery/items/${encodeURIComponent(itemId)}`, { method: 'PATCH', body: json({ reviewAction }) }),
+  applyAuthzRun: (runId: string, overwriteConflicts = false) => request<{ runId: string; imported: number; skipped: number; blockedUnsupported: number }>(`/authorization-discovery/runs/${encodeURIComponent(runId)}/apply`, { method: 'POST', body: json({ overwriteConflicts }) }),
+
+  // Dynamic RBAC, Scope Hierarchy & Scoped Assignments
+  listScopeTypes: () => request<ScopeTypeItem[]>('/scope-types'),
+  createScopeType: (payload: Record<string, unknown>) => request<{ id: string; name: string }>('/scope-types', { method: 'POST', body: json(payload) }),
+  deleteScopeType: (id: string) => request<{ success: boolean }>(`/scope-types/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listScopeInstances: (scopeId: string) => request<ScopeInstanceItem[]>(`/scopes/${encodeURIComponent(scopeId)}/instances`),
+  listAllScopeInstances: () => request<ScopeInstanceItem[]>('/scope-instances'),
+  createScopeInstance: (scopeId: string, payload: Record<string, unknown>) => request<{ id: string; value: string }>(`/scopes/${encodeURIComponent(scopeId)}/instances`, { method: 'POST', body: json(payload) }),
+  deleteScopeInstance: (id: string) => request<{ success: boolean }>(`/scope-instances/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listScopePolicies: (scopeId: string) => request<Array<{ id: string; name: string; description: string; effect: string; type?: string; isSystem?: boolean; priority: number; status: string; scopeInstanceLabel: string; resourceName: string; actionName: string; roleName?: string|null; groupName?: string|null; subjectId?: string|null }>>(`/scopes/${encodeURIComponent(scopeId)}/policies`),
+  createScopePolicy: (scopeId: string, payload: Record<string, unknown>) => request<{ id: string; name: string; effect: string }>(`/scopes/${encodeURIComponent(scopeId)}/policies`, { method: 'POST', body: json(payload) }),
+  deleteScopePolicy: (scopeId: string, policyId: string) => request<{ deleted: boolean }>(`/scopes/${encodeURIComponent(scopeId)}/policies/${encodeURIComponent(policyId)}`, { method: 'DELETE' }),
+  listProvisioningRules: () => request<ProvisioningRule[]>('/identity/provisioning-rules'),
+  createProvisioningRule: (payload: Record<string, unknown>) => request<ProvisioningRule>('/identity/provisioning-rules', { method: 'POST', body: json(payload) }),
+  updateProvisioningRule: (id: string, payload: Record<string, unknown>) => request<ProvisioningRule>(`/identity/provisioning-rules/${encodeURIComponent(id)}`, { method: 'PATCH', body: json(payload) }),
+  deleteProvisioningRule: (id: string) => request<{ success: boolean }>(`/identity/provisioning-rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  revokeUserAccess: (userId: string, reason = 'Revoked by administrator') => request<{ revoked: boolean; status: string }>(`/users/${encodeURIComponent(userId)}/revoke-access`, { method: 'POST', body: json({ reason }) }),
+  restoreUserAccess: (userId: string) => request<{ restored: boolean; status: string }>(`/users/${encodeURIComponent(userId)}/restore-access`, { method: 'POST' }),
+  resourceScopeActions: () => request<{ scopes: { id: string; name: string; inheritPermissions: boolean }[]; resourceActions: { resourceActionId: string; resourceId: string; resource: string; actionId: string; action: string; allowedScopeIds: string[] }[] }>('/resource-scope-actions'),
+  saveResourceScopeActions: (resourceActionId: string, scopeIds: string[]) => request<{ updated: boolean }>('/resource-scope-actions', { method: 'PUT', body: json({ resourceActionId, scopeIds }) }),
+  roleScopeToggles: () => request<{ scopes: { id: string; name: string; type: string; isSystem: boolean }[]; roles: { id: string; name: string; description: string; type: string; status: string; isSystem: boolean; permissionCount: number; enabledScopeIds: string[] }[] }>('/roles/scope-toggles'),
+  saveRoleScopes: (roleId: string, scopeIds: string[]) => request<{ updated: boolean; roleId: string; enabledScopeIds: string[] }>(`/roles/${encodeURIComponent(roleId)}/scopes`, { method: 'PUT', body: json({ scopeIds }) }),
+  toggleScopeRole: (scopeId: string, roleId: string, enabled: boolean) => request<{ roleId: string; scopeId: string; enabled: boolean; enabledScopeIds: string[] }>(`/scopes/${encodeURIComponent(scopeId)}/roles/${encodeURIComponent(roleId)}/toggle`, { method: 'POST', body: json({ enabled }) }),
+  roleSettingsMatrix: () => request<{
+    application: { id: string; name: string }
+    delegatedCatalog: { key: string; label: string; category: string; description: string }[]
+    scopes: { id: string; name: string; type: string; scopeTypeId?: string | null; inheritPermissions: boolean; isSystem: boolean; level: number }[]
+    roles: {
+      id: string; name: string; description: string; type: string; status: string
+      applicationId: string; applicationName: string
+      isSystem: boolean; isDefault: boolean
+      scopeAccessMode: 'global'|'scoped'|'none'|'legacy'
+      effectiveScopeMode: 'global'|'scoped'|'none'
+      enabledScopeIds: string[]
+      allowedScopes: { id: string; name: string; level: number }[]
+      assignmentSettings: Record<string, unknown>
+      permissions: string[]; permissionCount: number; readCount: number; writeCount: number
+      assignedUserCount: number; assignedGroupCount: number
+      delegatedCapabilities: string[]
+      createdAt?: string | null; updatedAt?: string | null
+    }[]
+  }>('/roles/settings-matrix'),
+  roleDetail: (roleId: string) => request<RoleDetailData>(`/roles/${encodeURIComponent(roleId)}/detail`),
+  previewRoleImpact: (roleId: string, payload: { scopeAccessMode?: string; scopeIds?: string[]; permissions?: string[] }) =>
+    request<{
+      roleId: string; roleName: string
+      currentScopeAccessMode: string; proposedScopeAccessMode: string
+      permissionsAdded: string[]; permissionsRemoved: string[]
+      scopesAdded: string[]; scopesRemoved: string[]
+      affectedUserCount: number; affectedGroupCount: number; affectedScopeInstanceCount: number
+      mutated: boolean
+    }>(`/roles/${encodeURIComponent(roleId)}/impact-preview`, { method: 'POST', body: json(payload) }),
+  saveRoleSettings: (roleId: string, payload: { description?: string; status?: string; scopeAccessMode?: string; scopeIds?: string[]; permissions?: string[]; assignmentSettings?: Record<string, unknown> }) =>
+    request<{ updated: boolean; roleId: string }>(`/roles/${encodeURIComponent(roleId)}/settings`, { method: 'PUT', body: json(payload) }),
+  userDetail: (userId: string, scope = '') => request<UserDetailData>(`/users/${encodeURIComponent(userId)}/detail${scope ? `?scope=${encodeURIComponent(scope)}` : ''}`),
+  groupDetail: (groupId: string, scope = '') => request<GroupDetailData>(`/groups/${encodeURIComponent(groupId)}/detail${scope ? `?scope=${encodeURIComponent(scope)}` : ''}`),
+  effectiveAccess: (principalType: 'user'|'group', principalId: string, scope = '') =>
+    request<{ principalType: string; principalId: string; principalName: string; scope: string; permissions: EffectivePermissionRow[] }>(`/effective-access?principalType=${principalType}&principalId=${encodeURIComponent(principalId)}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`),
+  toggleDelegatedPolicy: (roleId: string, capability: string, enabled: boolean) =>
+    request<{ roleId: string; capability: string; enabled: boolean; policyId: string }>(`/roles/${encodeURIComponent(roleId)}/delegated-policies`, { method: 'POST', body: json({ capability, enabled }) }),
+  listAssignments: (opts: { search?: string; status?: string; kind?: string; page?: number; pageSize?: number } = {}) => {
+    const params = new URLSearchParams()
+    if (opts.search) params.set('search', opts.search)
+    if (opts.status) params.set('status', opts.status)
+    if (opts.kind) params.set('kind', opts.kind)
+    if (opts.page) params.set('page', String(opts.page))
+    if (opts.pageSize) params.set('page_size', String(opts.pageSize))
+    const qs = params.toString()
+    return request<{
+      userAssignments: Array<Record<string, string | boolean | null>>
+      groupAssignments: Array<Record<string, string | boolean | null>>
+      total?: number; totalUsers?: number; totalGroups?: number; page?: number; pageSize?: number
+    }>(`/assignments${qs ? `?${qs}` : ''}`)
+  },
+  assignUserRole: (payload: { userId: string; roleId: string; scopeInstanceId?: string | null; expiresAt?: string | null }) => request<{ id: string; assigned: boolean }>('/assignments/users', { method: 'POST', body: json(payload) }),
+  assignGroupRole: (payload: { groupId: string; roleId: string; scopeInstanceId?: string | null; expiresAt?: string | null }) => request<{ id: string; mapped: boolean }>('/assignments/groups', { method: 'POST', body: json(payload) }),
+  revokeAssignment: (kind: string, id: string) => request<{ revoked: boolean; id: string }>(`/assignments/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
+  deleteAssignment: (kind: string, id: string) => request<{ success: boolean }>(`/assignments/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listGroupMemberships: () => request<{ id: string; userId: string; userName: string; groupId: string; groupName: string; createdAt?: string }[]>('/group-memberships'),
+  addGroupMember: (userId: string, groupId: string) => request<{ id: string; added: boolean }>('/group-memberships', { method: 'POST', body: json({ userId, groupId }) }),
+  removeGroupMember: (membershipId: string) => request<{ success: boolean }>(`/group-memberships/${encodeURIComponent(membershipId)}`, { method: 'DELETE' }),
+
+  // Catalog CRUD (single-app default)
+  list: (kind: EntityKind, appId?: string) => request<RecordItem[]>(`/records/${kind}${appId && appId !== 'global' ? `?appId=${encodeURIComponent(appId)}` : ''}`),
+  listPage: async (kind: EntityKind, opts: { page?: number; pageSize?: number; search?: string; status?: string; sort?: string; appId?: string } = {}) => {
+    const params = new URLSearchParams()
+    if (opts.appId && opts.appId !== 'global') params.set('appId', opts.appId)
+    if (opts.page) params.set('page', String(opts.page))
+    if (opts.pageSize) params.set('page_size', String(opts.pageSize))
+    if (opts.search) params.set('search', opts.search)
+    if (opts.status) params.set('status', opts.status)
+    if (opts.sort) params.set('sort', opts.sort)
+    const qs = params.toString()
+    const response = await fetch(`${base}/records/${kind}${qs ? `?${qs}` : ''}`, {
+      headers: {
+        'Content-Type': 'application/json',
+        ...(auth.token ? { Authorization: `Bearer ${auth.token}` } : {}),
+      },
+    })
+    if (response.status === 401 && auth.live) {
+      sessionStorage.removeItem('nexyom-access-token')
+      location.reload()
+      throw new Error('Session expired')
+    }
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({ message: 'Request failed' })) as { detail?: string; message?: string }
+      throw new Error(error.detail || error.message || 'Request failed')
+    }
+    const items = await response.json() as RecordItem[]
+    const totalHeader = response.headers.get('X-Total-Count')
+    return { items, total: totalHeader ? Number(totalHeader) : items.length }
+  },
+  create: (kind: EntityKind, item: Partial<RecordItem>) => request<RecordItem>(`/records/${kind}`, { method: 'POST', body: json(item) }),
+  update: (kind: EntityKind, id: string, item: Partial<RecordItem>, appId?: string) => request<RecordItem>(`/records/${kind}/${id}${auth.live && appId && appId !== 'global' ? `?appId=${encodeURIComponent(appId)}` : ''}`, { method: 'PATCH', body: json(item) }),
+  remove: (kind: EntityKind, id: string, appId?: string) => request<{ success: boolean }>(`/records/${kind}/${id}${auth.live && appId && appId !== 'global' ? `?appId=${encodeURIComponent(appId)}` : ''}`, { method: 'DELETE' }),
+  checkApplicationConnection: (appId: string) => request<{ success: boolean; message: string; statusCode: number | null }>(`/records/applications/${encodeURIComponent(appId)}/connection-check`, { method: 'POST' }),
+
+  // Endpoints
+  endpoints: (appId = 'primary') => request<Endpoint[]>(`/endpoints?appId=${encodeURIComponent(appId)}`),
+  createEndpoint: (endpoint: Partial<Endpoint> & { appId?: string }) => request<Endpoint>('/endpoints', { method: 'POST', body: json({ appId: 'primary', ...endpoint }) }),
+  updateEndpoint: (id: string, endpoint: Partial<Endpoint>, appId = 'primary') => request<Endpoint>(`/endpoints/${id}?appId=${encodeURIComponent(appId)}`, { method: 'PATCH', body: json(endpoint) }),
+  bulkMapEndpoints: (input: { appId: string; ids: string[]; resource: string; action: string }) => request<{ mapped: number; ids: string[]; resource: string; action: string }>('/endpoints/bulk-map', { method: 'POST', body: json(input) }),
+  bulkMapEndpointsMulti: (input: { appId: string; mappings: { id: string; resource: string; action: string }[] }) => request<{ mapped: number; ids: string[] }>('/endpoints/bulk-map-multi', { method: 'POST', body: json(input) }),
+  importOpenAPI: (appId: string, document: object) => request<{ imported: number }>('/endpoints/import', { method: 'POST', body: json({ appId: appId || 'primary', document }) }),
+  importOpenAPIUrl: (appId: string, url: string, verifyTls = true) => request<{ imported: number; discovered?: number; created?: number; updated?: number; url?: string }>('/endpoints/import-url', { method: 'POST', body: json({ appId: appId || 'primary', url, verifyTls }) }),
+
+  // Operations, Audit, Metrics, Simulation & Settings
+  audit: (params?: string | { search?: string; result?: string; category?: string; from_date?: string; to_date?: string }) => {
+    if (typeof params === 'string' || !params) {
+      return request<AuditEvent[]>(`/audit?appId=primary`)
+    }
+    const qs = new URLSearchParams({ appId: 'primary' })
+    Object.entries(params).forEach(([k, v]) => { if (v) qs.set(k, v) })
+    return request<AuditEvent[]>(`/audit?${qs.toString()}`)
+  },
+  metrics: (_appId = 'primary') => request<MetricPoint[]>('/metrics?appId=primary'),
+  metricsSummary: () => request<MetricsSummary>('/metrics/summary'),
+  syncHistory: () => request<SyncHistoryItem[]>('/sync-history'),
+  simulate: (input: SimulatorInput & { appId?: string }) => request<SimulatorResult>('/simulate', { method: 'POST', body: json(auth.live ? { appId: input.appId || 'primary', principal: input.principal, resource: input.resource, action: input.action, scope: input.scope, context: input.context ? JSON.parse(input.context) : {} } : input) }),
+  simulateEndpoint: (input: { principal: string; method: string; path: string; scope: string; context: string }) => request<SimulatorResult>('/simulate/endpoint', { method: 'POST', body: json({ appId: 'primary', principal: input.principal, method: input.method, path: input.path, scope: input.scope, context: input.context ? JSON.parse(input.context) : {} }) }),
+  settings: () => request<Record<string, unknown>>('/settings'),
+  saveSettings: (settings: object) => request<Record<string, unknown>>('/settings', { method: 'PUT', body: json(settings) }),
+  brokerIdentityProvider: (id: string) =>
+    request<{ brokered: boolean; action: string; alias: string; protocol: string; callbackUrl: string }>(`/identity/providers/${encodeURIComponent(id)}/broker`, { method: 'POST' }),
+
+  // Enterprise Governance (Service Accounts, Token Exchange, Role-Policy M2M, Webhooks)
+  listServiceAccounts: () => request<ServiceAccountRecord[]>('/service-accounts'),
+  createServiceAccount: (payload: Record<string, unknown>) => request<ServiceAccountRecord>('/service-accounts', { method: 'POST', body: json(payload) }),
+  rotateServiceAccountSecret: (id: string) => request<{ clientId: string; clientSecret: string; secretPrefix: string }>(`/service-accounts/${encodeURIComponent(id)}/rotate-secret`, { method: 'POST' }),
+  deleteServiceAccount: (id: string) => request<{ deleted: boolean }>(`/service-accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  exchangeToken: (payload: { subjectToken?: string; audience: string; scope: string; ttlSeconds: number }) =>
+    request<{ access_token: string; token_type: string; expires_in: number; scope: string; audience: string; jti: string }>('/oauth/token-exchange', { method: 'POST', body: json({ grantType: 'urn:ietf:params:oauth:grant-type:token-exchange', ...payload }) }),
+  introspectToken: (token: string, audience?: string) =>
+    request<Record<string, unknown>>('/oauth/introspect', { method: 'POST', body: json({ token, audience: audience || null }) }),
+  revokeToken: (jti: string, subject = '', reason = 'Revoked by administrator') =>
+    request<{ revoked: boolean; jti: string }>('/oauth/revoke', { method: 'POST', body: json({ jti, subject, reason }) }),
+  listRevokedTokens: () => request<RevokedTokenRecord[]>('/oauth/revoked'),
+  listRolePolicies: (roleId: string) => request<RolePolicyLinkRecord[]>(`/roles/${encodeURIComponent(roleId)}/policies`),
+  attachRolePolicy: (roleId: string, policyId: string) => request<{ attached: boolean }>(`/roles/${encodeURIComponent(roleId)}/policies`, { method: 'POST', body: json({ policyId }) }),
+  detachRolePolicy: (roleId: string, policyId: string) => request<{ detached: boolean }>(`/roles/${encodeURIComponent(roleId)}/policies/${encodeURIComponent(policyId)}`, { method: 'DELETE' }),
+  listWebhooks: () => request<LifecycleWebhookRecord[]>('/lifecycle/webhooks'),
+  createWebhook: (payload: { name: string; url: string; events: string[]; signingSecret: string; enabled: boolean }) =>
+    request<LifecycleWebhookRecord>('/lifecycle/webhooks', { method: 'POST', body: json(payload) }),
+  testWebhook: (id: string) => request<{ success: boolean; message: string; webhook: LifecycleWebhookRecord }>(`/lifecycle/webhooks/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+  deleteWebhook: (id: string) => request<{ deleted: boolean }>(`/lifecycle/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  auditPage: async (params: { appId?: string; page?: number; pageSize?: number; search?: string; result?: string; category?: string; from_date?: string; to_date?: string }) => {
+    const qs = new URLSearchParams()
+    qs.set('appId', params.appId || useUI.getState().appId || 'primary')
+    if (params.page) qs.set('page', String(params.page))
+    if (params.pageSize) qs.set('page_size', String(params.pageSize))
+    if (params.search) qs.set('search', params.search)
+    if (params.result) qs.set('result', params.result)
+    if (params.category) qs.set('category', params.category)
+    if (params.from_date) qs.set('from_date', params.from_date)
+    if (params.to_date) qs.set('to_date', params.to_date)
+    const response = await fetch(`${base}/audit?${qs.toString()}`, {
+      headers: {
+        'Content-Type': 'application/json',
+        ...(auth.token ? { Authorization: `Bearer ${auth.token}` } : {}),
+      },
+    })
+    if (response.status === 401 && auth.live) {
+      sessionStorage.removeItem('nexyom-access-token')
+      location.reload()
+      throw new Error('Session expired')
+    }
+    if (!response.ok) {
+      throw new Error('Failed to load audit events')
+    }
+    const items = await response.json() as AuditEvent[]
+    const totalHeader = response.headers.get('X-Total-Count')
+    return { items, total: totalHeader ? Number(totalHeader) : items.length }
+  },
+  exportAuditCsv: async (params: { appId?: string; search?: string; result?: string; category?: string }) => {
+    const qs = new URLSearchParams({ appId: params.appId || useUI.getState().appId || 'primary' })
+    if (params.search) qs.set('search', params.search)
+    if (params.result) qs.set('result', params.result)
+    if (params.category) qs.set('category', params.category)
+    const response = await fetch(`${base}/audit/export?${qs.toString()}`, {
+      headers: auth.token ? { Authorization: `Bearer ${auth.token}` } : {},
+    })
+    if (!response.ok) throw new Error('Audit CSV export failed')
+    return { blob: await response.blob(), filename: 'nexyom-audit-export.csv' }
+  },
+  exportAccessReviewCsv: async (appId?: string) => {
+    const qs = new URLSearchParams({ appId: appId || useUI.getState().appId || 'primary' })
+    const response = await fetch(`${base}/audit/access-review/export?${qs.toString()}`, {
+      headers: auth.token ? { Authorization: `Bearer ${auth.token}` } : {},
+    })
+    if (!response.ok) throw new Error('Access review export failed')
+    return { blob: await response.blob(), filename: 'nexyom-access-review.csv' }
+  },
+  listLifecycleOutbox: (appId?: string) => request<Array<Record<string, unknown>>>(`/lifecycle/outbox?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}`),
+  processLifecycleOutbox: (appId?: string, includeFailed = false) =>
+    request<{ processed: number; completed: number; failed: number; pending: number }>(`/lifecycle/outbox/process?appId=${encodeURIComponent(appId || useUI.getState().appId || 'primary')}&includeFailed=${includeFailed}`, { method: 'POST' }),
+  resetPlatform: () => request<{ applicationsRemoved: number; tenantDatabasesRemoved: number }>('/platform/reset', { method: 'POST', body: json({ confirmation: 'FORMAT ALL DATA' }) }),
+}

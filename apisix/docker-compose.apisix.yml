@@ -1,0 +1,12 @@
+services:
+  apisix:
+    image: apache/apisix:3.11.0-debian
+    container_name: nexyom-apisix
+    restart: unless-stopped
+    ports:
+      - "9080:9080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ./apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
