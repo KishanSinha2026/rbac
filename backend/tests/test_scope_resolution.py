@@ -542,6 +542,38 @@ def test_resolver_dns_rebinding_pins_ip_and_blocks_private(monkeypatch):
     assert captured["host"] == "resolver.example.com:8443"
     assert captured["sni"] == "resolver.example.com"
 
+    # DNS failure MUST fail closed (never fall back to unpinned hostname).
+    def _fail_dns(*args, **kwargs):
+        raise socket.gaierror("NXDOMAIN")
+
+    monkeypatch.setattr(scope_resolution.socket, "getaddrinfo", _fail_dns)
+    with pytest.raises(ValueError, match="could not be resolved"):
+        scope_resolution._validate_and_pin_resolver_url("https://unresolvable.example.com/resolve", allow_private=False)
+    with pytest.raises(HTTPException) as dns_exc:
+        scope_resolution._call_trusted_resolver("https://unresolvable.example.com/resolve", allow_private=False, secret="sec", payload={"appId": "app-1"})
+    assert dns_exc.value.status_code == 403
+
+    # Empty DNS result MUST fail closed.
+    monkeypatch.setattr(scope_resolution.socket, "getaddrinfo", lambda *a, **kw: [])
+    with pytest.raises(ValueError, match="no valid IP"):
+        scope_resolution._validate_and_pin_resolver_url("https://empty.example.com/resolve", allow_private=False)
+
+    # TLS certificate verification failure MUST fail closed (503) over pinned HTTPS.
+    import ssl
+    monkeypatch.setattr(
+        scope_resolution.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+
+    def tls_fail(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] hostname mismatch")
+
+    monkeypatch.setattr(scope_resolution.httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(tls_fail), **kwargs))
+    with pytest.raises(HTTPException) as tls_exc:
+        scope_resolution._call_trusted_resolver("https://resolver.example.com/resolve", allow_private=False, secret="sec", payload={"appId": "app-1"})
+    assert tls_exc.value.status_code == 503
+
     # DNS resolving to metadata IP MUST be rejected.
     monkeypatch.setattr(
         scope_resolution.socket,

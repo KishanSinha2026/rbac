@@ -260,27 +260,28 @@ def _validate_and_pin_resolver_url(raw_url: str, *, allow_private: bool = False)
     resolved_ips: list[str] = []
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        for info in infos:
-            addr = info[4][0]
-            try:
-                resolved_ip = ipaddress.ip_address(addr)
-            except ValueError:
-                continue
-            if _is_disallowed_ip(resolved_ip, allow_private=eff_allow_private):
-                raise ValueError(f"Scope resolver hostname resolves to disallowed IP address: {addr}")
-            resolved_ips.append(addr)
-    except socket.gaierror:
-        return cleaned, None
+    except socket.gaierror as exc:
+        raise ValueError(f"Scope resolver hostname could not be resolved: {host}") from exc
+    for info in infos:
+        addr = info[4][0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _is_disallowed_ip(resolved_ip, allow_private=eff_allow_private):
+            raise ValueError(f"Scope resolver hostname resolves to disallowed IP address: {addr}")
+        resolved_ips.append(addr)
 
-    if parsed.scheme in {"http", "https"} and resolved_ips:
-        pinned_ip = resolved_ips[0]
-        ip_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-        if parsed.port:
-            ip_netloc = f"{ip_netloc}:{parsed.port}"
-        pinned_url = f"{parsed.scheme}://{ip_netloc}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")
-        host_header = f"{host}:{parsed.port}" if parsed.port else host
-        return pinned_url, host_header
-    return cleaned, None
+    if not resolved_ips:
+        raise ValueError(f"Scope resolver hostname resolved to no valid IP addresses: {host}")
+
+    pinned_ip = resolved_ips[0]
+    ip_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    if parsed.port:
+        ip_netloc = f"{ip_netloc}:{parsed.port}"
+    pinned_url = f"{parsed.scheme}://{ip_netloc}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")
+    host_header = f"{host}:{parsed.port}" if parsed.port else host
+    return pinned_url, host_header
 
 
 def _call_trusted_resolver(

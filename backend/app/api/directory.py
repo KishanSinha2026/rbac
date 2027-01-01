@@ -2,7 +2,7 @@ import csv
 import io
 import time
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
@@ -122,9 +122,12 @@ def _find_or_create_external_group(
     source_name: str,
     now: datetime,
     tenant_id: str | None = None,
+    provider_id: str | None = None,
+    prune_stale_if_deleted: bool = False,
 ) -> Group:
-    """Find a group strictly scoped by (external_id, external_source, tenant_id)."""
+    """Find a group strictly scoped by (external_id, external_source, tenant_id, provider_id)."""
     eff_tenant = tenant_id.strip() if tenant_id else None
+    eff_provider = provider_id.strip() if provider_id else None
     scoped_ext_id = f"{eff_tenant}:{external_id}" if (eff_tenant and not external_id.startswith(f"{eff_tenant}:")) else external_id
     candidates = db.scalars(
         select(Group).where(
@@ -134,7 +137,11 @@ def _find_or_create_external_group(
     ).all()
     group = None
     for cand in candidates:
-        cand_tenant = str((cand.config or {}).get("tenantId") or "").strip() or None
+        cand_cfg = cand.config or {}
+        cand_tenant = str(cand_cfg.get("tenantId") or "").strip() or None
+        cand_provider = str(cand_cfg.get("providerId") or "").strip() or None
+        if eff_provider and cand_provider and cand_provider != eff_provider:
+            continue
         if cand_tenant == eff_tenant or (cand.external_id == scoped_ext_id and eff_tenant):
             group = cand
             break
@@ -142,6 +149,11 @@ def _find_or_create_external_group(
             group = cand
             break
     if not group:
+        cfg: dict[str, Any] = {}
+        if eff_tenant:
+            cfg["tenantId"] = eff_tenant
+        if eff_provider:
+            cfg["providerId"] = eff_provider
         group = Group(
             external_id=scoped_ext_id if eff_tenant else external_id,
             name=name,
@@ -151,22 +163,38 @@ def _find_or_create_external_group(
             external_source=source_name,
             last_synced_at=now,
             deleted_in_source=False,
-            config={"tenantId": eff_tenant} if eff_tenant else {},
+            config=cfg,
         )
         db.add(group)
         db.flush()
     else:
+        was_deleted = bool(group.deleted_in_source)
+        if prune_stale_if_deleted and was_deleted:
+            for stale_ug in db.scalars(select(UserGroup).where(UserGroup.group_id == group.id)).all():
+                db.delete(stale_ug)
         group.name = name
+        cfg = dict(group.config or {})
+        if eff_tenant and not cfg.get("tenantId"):
+            cfg["tenantId"] = eff_tenant
+        if eff_provider and not cfg.get("providerId"):
+            cfg["providerId"] = eff_provider
+        group.config = cfg
         # Do not override an explicit local admin pause (Paused while still present in source).
-        if not (group.status == "Paused" and not group.deleted_in_source):
+        if not (group.status == "Paused" and not was_deleted):
             group.status = "Active"
         group.last_synced_at = now
         group.deleted_in_source = False
     return group
 
 
-def _sync_groups_only(db: Session, sources: list[dict], source_name: str, tenant_id: str | None = None) -> int:
-    """Create or update Group rows without touching User rows or memberships."""
+def _sync_groups_only(
+    db: Session,
+    sources: list[dict],
+    source_name: str,
+    tenant_id: str | None = None,
+    provider_id: str | None = None,
+) -> int:
+    """Create or update Group rows without touching User rows or reactivating stale memberships."""
     now = datetime.now(timezone.utc)
     count = 0
     for source in sources:
@@ -181,6 +209,8 @@ def _sync_groups_only(db: Session, sources: list[dict], source_name: str, tenant
             source_name=source_name,
             now=now,
             tenant_id=tenant_id,
+            provider_id=provider_id,
+            prune_stale_if_deleted=True,
         )
         count += 1
     db.flush()
@@ -279,13 +309,36 @@ def sync_selected_groups(
     return len(sources), user_count
 
 
-def _reconcile_deleted_users(db: Session, source_name: str, seen_subjects: set[str], complete: bool = True, allow_empty: bool = False) -> int:
-    """Deactivate missing users after a complete sync; skip empty sets unless explicitly opted in."""
+def _reconcile_deleted_users(
+    db: Session,
+    source_name: str,
+    seen_subjects: set[str],
+    complete: bool = True,
+    allow_empty: bool = False,
+    tenant_id: str | None = None,
+) -> int:
+    """Deactivate missing users strictly within the same source (and tenant when supplied)."""
     if not complete or (not seen_subjects and not allow_empty):
         return 0
+    from app.models.tenant import UserIdentity
+    eff_tenant = tenant_id.strip() if tenant_id else None
     disabled = 0
     existing_users = db.scalars(select(User).where(User.external_source == source_name, User.deleted_in_source.is_(False))).all()
     for user in existing_users:
+        if eff_tenant is not None:
+            ident_tenants = {
+                str(ti).strip()
+                for ti in db.scalars(
+                    select(UserIdentity.tenant_id).where(
+                        UserIdentity.user_id == user.id,
+                        UserIdentity.provider_alias == source_name,
+                        UserIdentity.tenant_id.is_not(None),
+                    )
+                ).all()
+                if ti
+            }
+            if eff_tenant not in ident_tenants:
+                continue
         if user.subject not in seen_subjects:
             user.status = "Paused"
             user.deleted_in_source = True
@@ -293,12 +346,23 @@ def _reconcile_deleted_users(db: Session, source_name: str, seen_subjects: set[s
     return disabled
 
 
-def _pause_unselected_ldap_groups(db: Session, selected_ids: set[str], complete: bool = True) -> int:
-    if not complete or not selected_ids:
+def _pause_unselected_ldap_groups(
+    db: Session,
+    selected_ids: set[str],
+    complete: bool = True,
+    *,
+    provider_id: str | None = None,
+    allow_empty: bool = False,
+) -> int:
+    if not complete or (not selected_ids and not allow_empty):
         return 0
+    eff_provider = provider_id.strip() if provider_id else None
     paused = 0
     groups = db.scalars(select(Group).where(Group.external_source == "ldap", Group.deleted_in_source.is_(False))).all()
     for group in groups:
+        grp_provider = str((group.config or {}).get("providerId") or "").strip() or None
+        if eff_provider and grp_provider and grp_provider != eff_provider:
+            continue
         if group.external_id not in selected_ids:
             group.status = "Paused"
             group.deleted_in_source = True
@@ -575,13 +639,26 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                     db.flush()
                     link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=effective_source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
                     user_count += 1
-            disabled = _reconcile_deleted_users(db, effective_source, seen_subjects, allow_empty=opts.allowEmptyReconcile) if (do_users and opts.reconcileDeleted and is_complete and (seen_subjects or opts.allowEmptyReconcile)) else 0
+            disabled = _reconcile_deleted_users(
+                db,
+                effective_source,
+                seen_subjects,
+                allow_empty=opts.allowEmptyReconcile,
+                tenant_id=conn_tenant_id,
+            ) if (do_users and opts.reconcileDeleted and is_complete and (seen_subjects or opts.allowEmptyReconcile)) else 0
             paused_groups = 0
             seen_group_ids = {g["id"] for g in directory_data.get("groups") or [] if g.get("id")}
             if conn_tenant_id:
                 seen_group_ids.update(f"{conn_tenant_id}:{gid}" for gid in list(seen_group_ids) if not gid.startswith(f"{conn_tenant_id}:"))
             if do_groups and opts.reconcileDeleted and is_complete and (seen_group_ids or opts.allowEmptyReconcile):
                 for grp in db.scalars(select(Group).where(Group.external_source == effective_source, Group.deleted_in_source.is_(False))).all():
+                    grp_tenant = str((grp.config or {}).get("tenantId") or "").strip() or None
+                    if conn_tenant_id and grp_tenant != conn_tenant_id:
+                        continue
+                    grp_prov = str((grp.config or {}).get("providerId") or "").strip() or None
+                    idp_id = getattr(idp, "id", None)
+                    if idp_id and grp_prov and grp_prov != idp_id:
+                        continue
                     if grp.external_id not in seen_group_ids:
                         grp.status = "Paused"
                         grp.deleted_in_source = True
@@ -624,7 +701,12 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
             cfg.setdefault("directoryFlavor", "active_directory")
         bind_pwd = decrypt(idp.encrypted_bind_password) if (idp and idp.encrypted_bind_password) else None
         effective_incremental = opts.incremental and cfg.get("groupScope") != "selected"
-        ldap_provider_alias = f"ldap:{getattr(idp, 'alias', '')}" if (idp and getattr(idp, "alias", None)) else "ldap"
+        ldap_idp_id = str(getattr(idp, "id", "") or getattr(idp, "alias", "") or "").strip()
+        ldap_provider_alias = (
+            f"ldap:{ldap_idp_id[:40]}:{resolved[:8]}:{effective_scope}"
+            if ldap_idp_id
+            else f"ldap:{resolved[:8]}:{effective_scope}"
+        )
         with tenant_db(resolved, central) as db:
             last_cursor = None
             if effective_incremental:
@@ -653,7 +735,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 )
                 seen_subjects = {u["id"] for members in directory_data["memberships"].values() for u in members if u.get("id")}
             elif do_groups:
-                group_count = _sync_groups_only(db, directory_data["groups"], source_name="ldap")
+                group_count = _sync_groups_only(db, directory_data["groups"], source_name="ldap", provider_id=getattr(idp, "id", None))
                 user_count = 0
                 seen_subjects = set()
             else:
@@ -683,7 +765,12 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                     user_count += 1
             group_ids = {group["id"] for group in directory_data["groups"]}
             disabled = _reconcile_deleted_users(db, "ldap", seen_subjects, allow_empty=opts.allowEmptyReconcile) if (do_users and opts.reconcileDeleted and is_complete and (seen_subjects or opts.allowEmptyReconcile)) else 0
-            paused_groups = _pause_unselected_ldap_groups(db, group_ids) if (do_groups and is_complete and (group_ids or opts.allowEmptyReconcile)) else 0
+            paused_groups = _pause_unselected_ldap_groups(
+                db,
+                group_ids,
+                provider_id=getattr(idp, "id", None),
+                allow_empty=opts.allowEmptyReconcile,
+            ) if (do_groups and is_complete and (group_ids or opts.allowEmptyReconcile)) else 0
             sync_status = "Success" if is_complete or (effective_incremental and not sync_errors and not failed_groups) else "Partial"
             record_sync(
                 db,

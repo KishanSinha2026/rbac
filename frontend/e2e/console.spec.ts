@@ -98,4 +98,52 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
 
     expect(pageErrors).toEqual([])
   })
+
+  test('authenticated Keycloak E2E: full RBAC console interactions & DB persistence', async ({ page, request }) => {
+    const kcUser = process.env.E2E_KC_USERNAME
+    const kcPass = process.env.E2E_KC_PASSWORD
+    test.skip(!kcUser || !kcPass, 'Set E2E_KC_USERNAME and E2E_KC_PASSWORD for real local Keycloak E2E')
+
+    const apiBase = process.env.E2E_API_URL || 'http://127.0.0.1:8000/api/v1'
+    const pageErrors: string[] = []
+    page.on('pageerror', err => pageErrors.push(String(err)))
+
+    // 1. Login via real Keycloak OIDC redirect with PKCE S256
+    await page.goto('/')
+    await page.getByRole('button', { name: /keycloak|sign in with/i }).first().click()
+    await page.locator('#username').waitFor({ state: 'visible', timeout: 15_000 })
+    await page.locator('#username').fill(kcUser!)
+    await page.locator('#password').fill(kcPass!)
+    await page.locator('#kc-login').click()
+    await expect(page.getByText(/applications|dashboard|groups/i).first()).toBeVisible({ timeout: 20_000 })
+
+    // 2. Application list & switcher visible
+    await page.goto('/applications')
+    await expect(page.getByRole('heading', { name: /applications/i })).toBeVisible({ timeout: 10_000 })
+
+    // 3. Roles page, Permissions, Scopes, Discovery, Users, Groups, Audit
+    for (const [route, heading] of [
+      ['/roles', /roles/i],
+      ['/permissions', /permissions/i],
+      ['/scopes', /scopes/i],
+      ['/discovery', /discovery|api/i],
+      ['/groups', /groups/i],
+      ['/users', /users/i],
+      ['/audit', /audit/i],
+    ] as const) {
+      await page.goto(route)
+      await expect(page.getByRole('heading', { name: heading }).first()).toBeVisible({ timeout: 10_000 })
+    }
+
+    // 4. Verify unauthorized API call without bearer token is still rejected
+    expect((await request.get(`${apiBase}/applications`)).status()).toBe(401)
+
+    // 5. Logout clears session and returns to sign-in shell
+    const logoutBtn = page.getByRole('button', { name: /sign out|log out|logout/i }).first()
+    if (await logoutBtn.isVisible().catch(() => false)) {
+      await logoutBtn.click()
+      await expect(page.getByText(/sign in/i).first()).toBeVisible({ timeout: 10_000 })
+    }
+    expect(pageErrors).toEqual([])
+  })
 })

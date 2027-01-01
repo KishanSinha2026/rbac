@@ -368,3 +368,77 @@ def test_cross_application_boundary_enforced_even_in_single_mode():
         require_tenant_access("app-nexyomai", p_app_a)
     assert exc.value.status_code == 403
     require_tenant_access("app-provai", p_app_a)
+
+
+def test_strict_oidc_binding_and_no_multi_app_singleton_fallback(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.db import CentralBase
+    from app.core.security import Principal, _resolve_token_bound_app_id, require_tenant_access
+    from app.models.central import Application
+    from app.services import tenants
+
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    CentralBase.metadata.create_all(eng)
+    CSess = sessionmaker(bind=eng, expire_on_commit=False)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("SINGLE_APPLICATION_MODE", "false")
+    from app.core.config import get_settings
+    get_settings.cache_clear()
+
+    with CSess() as cs:
+        app_a = Application(
+            id="app-oidc-a",
+            name="AppA",
+            slug="app-oidc-a",
+            owner_subject="admin",
+            status="Active",
+            auth_config={"jwtIssuer": "https://idp-a.example", "jwtAudience": "aud-a", "clientId": "client-shared"},
+        )
+        app_b = Application(
+            id="app-oidc-b",
+            name="AppB",
+            slug="app-oidc-b",
+            owner_subject="admin",
+            status="Active",
+            auth_config={"jwtIssuer": "https://idp-b.example", "jwtAudience": "aud-b", "clientId": "client-shared"},
+        )
+        cs.add_all([app_a, app_b])
+        cs.commit()
+
+        # 1. Singleton fallbacks MUST fail closed in multi-app mode even in development.
+        with pytest.raises(HTTPException) as e1:
+            tenants.ensure_primary_application(cs)
+        assert e1.value.status_code == 400
+        with pytest.raises(HTTPException) as e2:
+            tenants.resolve_app_id("primary", cs)
+        assert e2.value.status_code == 400
+        with pytest.raises(HTTPException) as e3:
+            with tenants.tenant_db(None, cs):
+                pass
+        assert e3.value.status_code == 400
+
+        # 2. Client ID alone (missing iss) MUST NOT resolve an application.
+        p_no_iss = Principal(subject="u1", email=None, client_id="client-shared", platform_admin=False, claims={"aud": "aud-a"})
+        assert _resolve_token_bound_app_id(p_no_iss, central=cs) is None
+
+        # 3. Matching issuer + audience + clientId resolves unambiguously to app_a.
+        p_ok = Principal(subject="u1", email=None, client_id="client-shared", platform_admin=False, claims={"iss": "https://idp-a.example", "aud": "aud-a"})
+        assert _resolve_token_bound_app_id(p_ok, central=cs) == "app-oidc-a"
+
+        # 4. Wrong audience MUST fail closed.
+        p_bad_aud = Principal(subject="u1", email=None, client_id="client-shared", platform_admin=False, claims={"iss": "https://idp-a.example", "aud": "aud-b"})
+        assert _resolve_token_bound_app_id(p_bad_aud, central=cs) is None
+
+        # 5. Claimed application_id from wrong issuer MUST be rejected.
+        p_spoof_app = Principal(
+            subject="u1",
+            email=None,
+            client_id="client-shared",
+            platform_admin=False,
+            claims={"application_id": "app-oidc-a", "iss": "https://idp-b.example", "aud": "aud-b"},
+        )
+        with pytest.raises(HTTPException) as e4:
+            require_tenant_access("app-oidc-a", p_spoof_app, central=cs)
+        assert e4.value.status_code == 403

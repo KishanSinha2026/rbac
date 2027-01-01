@@ -101,3 +101,78 @@ jobs:
             sleep 1
           done
           npx playwright test e2e/console.spec.ts --grep "renders Nexyom-branded sign-in shell"
+
+  e2e-authenticated:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    needs: [backend-tests, frontend-checks]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: nexyom
+          POSTGRES_PASSWORD: ci_test_password_only
+          POSTGRES_DB: nexyom_platform
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexyom -d nexyom_platform"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      ENVIRONMENT: development
+      RBAC: on-premises
+      SINGLE_APPLICATION_MODE: "false"
+      ALLOW_DYNAMIC_TENANT_PROVISIONING: "true"
+      CENTRAL_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
+      POSTGRES_ADMIN_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/postgres
+      TENANT_DATABASE_HOST: 127.0.0.1
+      TENANT_DATABASE_PORT: "5432"
+      TENANT_DATABASE_USER: nexyom
+      TENANT_DATABASE_PASSWORD: ci_test_password_only
+      REDIS_URL: redis://127.0.0.1:6379/0
+      FERNET_KEY: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+      CORS_ORIGINS: http://127.0.0.1:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Start API server with isolated migrations
+        working-directory: backend
+        run: |
+          pip install -e .
+          alembic -c alembic.ini upgrade head
+          uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/health/live >/dev/null; then break; fi
+            sleep 1
+          done
+      - name: Build frontend Nginx image & run Playwright API+UI tests
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          docker build --build-arg VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1 -t nexyom-web-e2e .
+          docker run -d --name nexyom-web-e2e --rm --network host nexyom-web-e2e
+          trap "docker stop nexyom-web-e2e || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:80 >/dev/null; then break; fi
+            sleep 1
+          done
+          E2E_BASE_URL=http://127.0.0.1:80 E2E_API_URL=http://127.0.0.1:8000/api/v1 npx playwright test e2e/console.spec.ts --grep "renders Nexyom-branded|live API blocks unauthenticated"

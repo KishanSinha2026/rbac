@@ -14,6 +14,32 @@ from app.core.security import decrypt, encrypt
 from app.models.central import Application, ApplicationDatabase
 
 
+def _apply_restricted_runtime_grants(db_url: str, runtime_role: str) -> None:
+    """Apply least-privilege append-only grants to a newly migrated database for runtime_role."""
+    import re as _re
+    if not runtime_role or not _re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,62}", runtime_role):
+        return
+    eng = create_engine(db_url, isolation_level="AUTOCOMMIT")
+    try:
+        with eng.connect() as conn:
+            exists = conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": runtime_role}).scalar()
+            if not exists:
+                return
+            conn.execute(text(f'GRANT USAGE ON SCHEMA public TO "{runtime_role}"'))
+            conn.execute(text(f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "{runtime_role}"'))
+            conn.execute(text(f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "{runtime_role}"'))
+            for audit_tbl in ("audit_events", "platform_audit_logs"):
+                has_tbl = conn.execute(
+                    text("SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = :t"),
+                    {"t": audit_tbl},
+                ).scalar()
+                if has_tbl:
+                    conn.execute(text(f'REVOKE UPDATE, DELETE, TRUNCATE, TRIGGER, REFERENCES ON TABLE "{audit_tbl}" FROM "{runtime_role}"'))
+                    conn.execute(text(f'GRANT SELECT, INSERT ON TABLE "{audit_tbl}" TO "{runtime_role}"'))
+    finally:
+        eng.dispose()
+
+
 def _tenant_migration_url(name: str) -> str:
     """Use dedicated migration credentials when configured so runtime tenant creds stay restricted."""
     settings = get_settings()
@@ -58,8 +84,11 @@ def get_primary_application(central: Session) -> Application | None:
 def ensure_primary_application(central: Session, actor_subject: str = "system") -> Application:
     """Ensure the single-application record exists and binds to the unified database."""
     settings = get_settings()
-    if str(settings.environment).strip().lower() == "production" and not settings.single_application_mode:
-        raise HTTPException(status_code=400, detail="Primary-application singleton fallback is disabled in multi-application production mode")
+    if not settings.single_application_mode:
+        raise HTTPException(
+            status_code=400,
+            detail="Primary-application singleton fallback is disabled in multi-application mode",
+        )
     app = get_primary_application(central)
     if app:
         if not app.is_primary:
@@ -199,6 +228,9 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
     expected_head = resolve_tenant_migration_head(config)
     try:
         command.upgrade(config, "head")
+        mig_user = getattr(settings, "migration_db_user", "") or ""
+        if mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user:
+            _apply_restricted_runtime_grants(migration_url, settings.tenant_database_user)
         applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version") or expected_head
     except Exception:
         cleanup_engine = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
@@ -220,8 +252,8 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
     return record
 
 
-def resolve_app_id(app_id: str | None, central: Session, *, require_explicit: bool = False) -> str:
-    """Resolve an explicit application ID or slug, or default to primary ONLY when allowed."""
+def resolve_app_id(app_id: str | None, central: Session, *, require_explicit: bool | None = None) -> str:
+    """Resolve an explicit application ID or slug, or default to primary ONLY in single-application mode."""
     cleaned = str(app_id or "").strip()
     if cleaned and cleaned not in {"global", "default", "primary"}:
         if central is None:
@@ -234,7 +266,8 @@ def resolve_app_id(app_id: str | None, central: Session, *, require_explicit: bo
             return by_slug.id
         # Return raw ID so downstream tenant_db checks return a clean 404 (never silently fall back to primary!)
         return cleaned
-    if require_explicit and not get_settings().single_application_mode:
+    enforce_explicit = (not get_settings().single_application_mode) if require_explicit is None else require_explicit
+    if enforce_explicit:
         raise HTTPException(status_code=400, detail="Explicit application identifier is required in multi-application mode")
     app = ensure_primary_application(central)
     return app.id
@@ -297,6 +330,9 @@ def upgrade_application_database(app: Application, central: Session) -> dict:
     config.set_main_option("sqlalchemy.url", target_url.replace("%", "%%"))
     expected_head = resolve_tenant_migration_head(config)
     command.upgrade(config, "head")
+    mig_user = getattr(settings, "migration_db_user", "") or ""
+    if mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user:
+        _apply_restricted_runtime_grants(target_url, settings.tenant_database_user)
     applied_rev = get_applied_db_revision(target_url, version_table=version_table) or expected_head
     database.migration_revision = applied_rev
     database.status = "Ready" if applied_rev == expected_head else "Pending"
@@ -321,10 +357,11 @@ def upgrade_all_application_databases(central: Session) -> list[dict]:
 
 
 @contextmanager
-def tenant_db(app_id: str | None, central: Session, *, require_explicit: bool = False):
+def tenant_db(app_id: str | None, central: Session, *, require_explicit: bool | None = None):
     settings = get_settings()
     if not app_id or app_id in {"global", "default", "primary"}:
-        if (require_explicit or str(settings.environment).strip().lower() == "production") and not settings.single_application_mode:
+        enforce_explicit = (not settings.single_application_mode) if require_explicit is None else require_explicit
+        if enforce_explicit:
             raise HTTPException(status_code=400, detail="Explicit application identifier is required in multi-application mode")
         application = ensure_primary_application(central)
         app_id = application.id

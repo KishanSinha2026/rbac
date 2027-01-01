@@ -770,30 +770,53 @@ def require_admin(principal: Principal = Depends(current_principal)) -> Principa
     return principal
 
 
+def _token_audiences(principal: Principal) -> set[str]:
+    raw_aud = principal.claims.get("aud")
+    if isinstance(raw_aud, str):
+        return {raw_aud.strip()} if raw_aud.strip() else set()
+    if isinstance(raw_aud, (list, tuple, set)):
+        return {str(a).strip() for a in raw_aud if str(a).strip()}
+    return set()
+
+
+def _matches_app_oidc_binding(app, principal: Principal, *, require_binding: bool = False) -> bool:
+    """Verify issuer, audience, and clientId claims against trusted server-side application auth_config."""
+    cfg = getattr(app, "auth_config", None) or {}
+    app_iss = str(cfg.get("jwtIssuer") or "").strip().rstrip("/")
+    app_aud = str(cfg.get("jwtAudience") or "").strip()
+    app_client = str(cfg.get("clientId") or "").strip()
+    token_iss = str(principal.claims.get("iss") or "").strip().rstrip("/")
+    token_auds = _token_audiences(principal)
+    token_client = str(principal.client_id or principal.claims.get("azp") or principal.claims.get("client_id") or "").strip()
+
+    if require_binding and (not app_iss or not token_iss or not app_client or not token_client):
+        return False
+    if app_iss and token_iss != app_iss:
+        return False
+    if app_aud and app_aud not in token_auds:
+        return False
+    if app_client and token_client != app_client:
+        return False
+    return True
+
+
 def _resolve_token_bound_app_id(principal: Principal, central=None) -> str | None:
-    """Resolve the single application bound to a token via application_id claim OR server-side OIDC clientId+issuer."""
+    """Resolve the single application bound to a token via application_id claim OR strict issuer+audience+clientId."""
     token_app = str(principal.claims.get("application_id") or "").strip()
     if token_app:
         return token_app
-    client_id = str(principal.client_id or principal.claims.get("azp") or principal.claims.get("client_id") or "").strip()
-    if not client_id:
-        return None
+    token_client = str(principal.client_id or principal.claims.get("azp") or principal.claims.get("client_id") or "").strip()
     token_iss = str(principal.claims.get("iss") or "").strip().rstrip("/")
+    # Never accept client_id alone as proof of application identity.
+    if not token_client or not token_iss:
+        return None
     from sqlalchemy import select
     from app.models.central import Application
 
     def _lookup(db) -> str | None:
         apps = db.scalars(select(Application).where(Application.status.in_(["Active", "Draft"]))).all()
-        matches: list[str] = []
-        for app in apps:
-            cfg = app.auth_config or {}
-            app_client = str(cfg.get("clientId") or "").strip()
-            if not app_client or app_client != client_id:
-                continue
-            app_iss = str(cfg.get("jwtIssuer") or "").strip().rstrip("/")
-            if app_iss and token_iss and app_iss != token_iss:
-                continue
-            matches.append(app.id)
+        matches = [app.id for app in apps if _matches_app_oidc_binding(app, principal, require_binding=True)]
+        # Reject ambiguous mappings (0 or >1 matching apps).
         if len(matches) == 1:
             return matches[0]
         return None
@@ -872,10 +895,17 @@ def require_tenant_access(app_id: str, principal: Principal, central=None) -> No
     if token_app:
         if token_app != app_id:
             raise HTTPException(status_code=403, detail="Application boundary violation")
+        # Also verify server-side OIDC issuer/audience/client binding when configured on the target application.
+        if principal.claims.get("token_use") != "service-account-token" and central is not None:
+            from app.models.central import Application
+            app_row = central.get(Application, app_id) if hasattr(central, "get") else None
+            if app_row and getattr(app_row, "auth_config", None):
+                if not _matches_app_oidc_binding(app_row, principal, require_binding=False):
+                    raise HTTPException(status_code=403, detail="Token issuer, audience, or client does not match application binding")
         return
     if get_settings().single_application_mode and app_id in {"default", "primary", "global"}:
         return
-    # Standard OIDC providers without proprietary application_id claim: verify server-side clientId+issuer binding.
+    # Standard OIDC providers without proprietary application_id claim: verify strict server-side issuer+audience+clientId binding.
     bound_app = _resolve_token_bound_app_id(principal, central=central)
     if bound_app and bound_app == app_id:
         return

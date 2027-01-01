@@ -970,3 +970,28 @@ def test_directory_group_isolation_revoked_membership_and_empty_reconcile(monkey
         assert directory_api._reconcile_deleted_users(ts, "csv", set(), complete=True, allow_empty=False) == 0
         assert directory_api._reconcile_deleted_users(ts, "csv", set(), complete=True, allow_empty=True) == 1
         assert ts.get(User, active_u.id).status == "Paused"
+
+        # 5. Groups-only sync prunes stale memberships when a previously deleted group reappears.
+        stale_g = Group(external_id="del-g", name="Deleted Grp", status="Paused", type="Synced", external_source="ldap", deleted_in_source=True)
+        member_u = User(subject="m-1", name="Member", email="m@test", status="Active", type="Human", external_source="ldap")
+        ts.add_all([stale_g, member_u])
+        ts.flush()
+        ts.add(UserGroup(user_id=member_u.id, group_id=stale_g.id))
+        ts.commit()
+        directory_api._sync_groups_only(ts, [{"id": "del-g", "name": "Deleted Grp"}], source_name="ldap")
+        ts.commit()
+        assert ts.scalar(select(UserGroup).where(UserGroup.group_id == stale_g.id)) is None
+
+        # 6. Cross-tenant user reconciliation MUST NOT disable users from another Entra tenant.
+        ta_u = User(subject="entra:ta:u1", name="TA", email="ta@test", status="Active", type="Human", external_source="entra_id")
+        tb_u = User(subject="entra:tb:u1", name="TB", email="tb@test", status="Active", type="Human", external_source="entra_id")
+        ts.add_all([ta_u, tb_u])
+        ts.flush()
+        ts.add_all([
+            UserIdentity(user_id=ta_u.id, provider_alias="entra_id", tenant_id="tenant-a", external_id="u1"),
+            UserIdentity(user_id=tb_u.id, provider_alias="entra_id", tenant_id="tenant-b", external_id="u1"),
+        ])
+        ts.commit()
+        assert directory_api._reconcile_deleted_users(ts, "entra_id", set(), complete=True, allow_empty=True, tenant_id="tenant-a") == 1
+        assert ts.get(User, ta_u.id).status == "Paused"
+        assert ts.get(User, tb_u.id).status == "Active"
