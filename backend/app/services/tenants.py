@@ -17,8 +17,8 @@ from app.models.central import Application, ApplicationDatabase
 def _tenant_migration_url(name: str) -> str:
     """Use dedicated migration credentials when configured so runtime tenant creds stay restricted."""
     settings = get_settings()
-    user = settings.migration_db_user or settings.tenant_database_user
-    password = settings.migration_db_password or settings.tenant_database_password
+    user = getattr(settings, "migration_db_user", "") or settings.tenant_database_user
+    password = getattr(settings, "migration_db_password", "") or settings.tenant_database_password
     return URL.create(
         "postgresql+psycopg",
         username=user,
@@ -290,7 +290,7 @@ def upgrade_application_database(app: Application, central: Session) -> dict:
     central_db_name = make_url(settings.central_database_url).database
     stored_url = decrypt(database.encrypted_url)
     parsed = make_url(stored_url)
-    target_url = (settings.migration_database_url or settings.central_database_url) if parsed.database == central_db_name else _tenant_migration_url(database.database_name)
+    target_url = (getattr(settings, "migration_database_url", "") or settings.central_database_url) if parsed.database == central_db_name else _tenant_migration_url(database.database_name)
     version_table = "alembic_version_tenant" if parsed.database == central_db_name else "alembic_version"
     ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
     config = Config(str(ini_path))
