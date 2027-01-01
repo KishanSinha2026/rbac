@@ -87,3 +87,17 @@ jobs:
         run: npm test --if-present
       - name: Production build
         run: npm run build
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright console smoke tests
+        env:
+          E2E_BASE_URL: http://127.0.0.1:3000
+        run: |
+          docker build -t nexyom-web-ci .
+          docker run -d --name nexyom-web-ci --rm -p 127.0.0.1:3000:80 nexyom-web-ci
+          trap "docker stop nexyom-web-ci || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3000 >/dev/null; then break; fi
+            sleep 1
+          done
+          npx playwright test e2e/console.spec.ts --grep "renders Nexyom-branded sign-in shell"

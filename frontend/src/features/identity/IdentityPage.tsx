@@ -76,7 +76,7 @@ export function IdentityPage() {
   const [tab, setTab] = useState<Tab>('providers')
   const modeQ = useQuery({ queryKey: ['identity-mode'], queryFn: api.identityMode })
   const providersQ = useQuery({ queryKey: ['identity-providers-v2'], queryFn: api.listIdentityProviders })
-  const syncHistoryQ = useQuery({ queryKey: ['directory-sync-history'], queryFn: api.directorySyncHistory })
+  const syncHistoryQ = useQuery({ queryKey: ['directory-sync-history'], queryFn: () => api.directorySyncHistory() })
 
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<IdentityProviderRecord | null>(null)

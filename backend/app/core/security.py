@@ -196,12 +196,13 @@ def decode_token(token: str) -> Principal:
     from app.services.keycloak_config import resolve_keycloak_config
     kc = resolve_keycloak_config()
     if selected is None:
+        if not unverified_issuer:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Access token missing required iss claim")
         # Reject tokens from disabled or deleted IdentityProviders instead of falling back to default Keycloak.
-        if unverified_issuer and unverified_issuer != kc.issuer.rstrip("/"):
+        if unverified_issuer != kc.issuer.rstrip("/"):
             _assert_idp_enabled(unverified_issuer, None)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Untrusted, disabled, or deleted identity provider")
-        # Always attempt default Keycloak verification when issuer matches default or is absent so errors stay predictable.
-        if not kc.is_configured:
+        if settings.is_on_premises or not kc.is_configured:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Untrusted, disabled, or deleted identity provider")
         selected = (kc.issuer, kc.jwks_url, kc.audience)
 
@@ -243,8 +244,8 @@ def decode_token(token: str) -> Principal:
         # Production fail-closed: NEVER fall back to spoofable role names.
         # Platform admins must be matched via bootstrap_admin_issuer+group_id or DB PlatformRoleAssignment.
         is_admin = False
-    elif token_issuer == settings.issuer.rstrip("/"):
-        # Local/dev bootstrap compatibility ONLY for the configured local Keycloak issuer.
+    elif not settings.is_on_premises and kc.is_configured and token_issuer == kc.issuer.rstrip("/"):
+        # Local/dev bootstrap compatibility ONLY for the configured local Keycloak issuer in local mode.
         is_admin = (
             settings.bootstrap_admin_role in realm_roles
             or settings.bootstrap_admin_role in client_roles

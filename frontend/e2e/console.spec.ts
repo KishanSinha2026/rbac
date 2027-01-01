@@ -59,4 +59,43 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     await expect(page.locator('#username')).toBeVisible({ timeout: 10_000 })
     await expect(page.locator('#password')).toBeVisible()
   })
+
+  test('authenticated console workflow: navigation, app switcher, separated sync, and help popover', async ({ page }) => {
+    const email = process.env.E2E_ADMIN_EMAIL
+    const password = process.env.E2E_ADMIN_PASSWORD
+    test.skip(!email || !password, 'Set E2E_ADMIN_EMAIL and E2E_ADMIN_PASSWORD to run authenticated E2E workflows')
+
+    const pageErrors: string[] = []
+    page.on('pageerror', err => pageErrors.push(String(err)))
+
+    await page.goto('/')
+    await page.getByLabel(/email/i).fill(email!)
+    await page.getByLabel(/password/i).fill(password!)
+    await page.getByRole('button', { name: /sign in/i }).click()
+
+    await expect(page.getByText(/dashboard|identity|applications|groups/i).first()).toBeVisible({ timeout: 15_000 })
+
+    // Navigate Groups & verify separated Sync groups button (and no Keycloak leak in on-prem mode)
+    await page.goto('/groups')
+    await expect(page.getByRole('heading', { name: 'Groups' })).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('button', { name: /sync groups/i })).toBeVisible()
+
+    // Open HelpTip popover and verify example block renders cleanly
+    await page.getByRole('button', { name: /user manual: groups/i }).click()
+    await expect(page.getByRole('dialog', { name: 'Groups' })).toBeVisible()
+    await page.keyboard.press('Escape')
+
+    // Navigate Users & verify separated Sync users button
+    await page.goto('/users')
+    await expect(page.getByRole('heading', { name: 'Users' })).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('button', { name: /sync users/i })).toBeVisible()
+
+    // Navigate Roles & Audit
+    await page.goto('/roles')
+    await expect(page.getByRole('heading', { name: 'Roles' })).toBeVisible({ timeout: 10_000 })
+    await page.goto('/audit')
+    await expect(page.getByRole('heading', { name: /audit/i })).toBeVisible({ timeout: 10_000 })
+
+    expect(pageErrors).toEqual([])
+  })
 })

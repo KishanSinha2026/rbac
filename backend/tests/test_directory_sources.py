@@ -115,13 +115,16 @@ def test_csv_import_dry_run_commit_and_blocks_system_role(monkeypatch):
             "u-1,alice,alice@corp.local,Alice A,Active,engineering;finance,viewer,\n"
             "u-2,bob,bob@corp.local,Bob B,Paused,engineering,Admin,\n"
         )
-        dry = client.post("/api/v1/directory/import-csv", json={"csvText": csv_data, "dryRun": True})
+        # Missing explicit app context MUST fail closed in multi-application mode.
+        assert client.post("/api/v1/directory/import-csv", json={"csvText": csv_data, "dryRun": True}).status_code == 400
+        hdr = {"X-Nexyom-App-Id": "app-1"}
+        dry = client.post("/api/v1/directory/import-csv", headers=hdr, json={"csvText": csv_data, "dryRun": True})
         assert dry.status_code == 200
         assert dry.json()["validRows"] == 2
         assert dry.json()["usersToCreate"] == 2
         assert set(dry.json()["groupsToCreate"]) == {"engineering", "finance"}
 
-        res = client.post("/api/v1/directory/import-csv", json={"csvText": csv_data, "dryRun": False})
+        res = client.post("/api/v1/directory/import-csv", headers=hdr, json={"csvText": csv_data, "dryRun": False})
         assert res.status_code == 200
         assert res.json()["createdUsers"] == 2
         assert res.json()["createdGroups"] == 2
@@ -918,3 +921,52 @@ def test_directory_sync_scope_groups_only_and_users_only(monkeypatch):
             assert ts.scalar(select(func.count(Group.id))) == 1
             assert ts.scalar(select(func.count(User.id))) == 1
             assert ts.scalar(select(func.count(UserGroup.id))) == 0
+
+
+def test_directory_group_isolation_revoked_membership_and_empty_reconcile(monkeypatch):
+    monkeypatch.setenv("FERNET_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    from app.core.config import get_settings
+    get_settings.cache_clear()
+    _, TSess = _make_dbs(monkeypatch, directory_api)
+    with TSess() as ts:
+        # 1. Colliding external_id across different providers stays isolated (no overwrite).
+        directory_api.sync_selected_groups(ts, [{"id": "shared-grp", "name": "Entra Eng"}], {}, source_name="entra_id", tenant_id="tenant-a")
+        directory_api.sync_selected_groups(ts, [{"id": "shared-grp", "name": "LDAP Eng"}], {}, source_name="ldap")
+        directory_api.sync_selected_groups(ts, [{"id": "shared-grp", "name": "TenantB Eng"}], {}, source_name="entra_id", tenant_id="tenant-b")
+        ts.commit()
+        groups = ts.scalars(select(Group)).all()
+        assert {g.name for g in groups} == {"Entra Eng", "LDAP Eng", "TenantB Eng"}
+
+        # 2. Administratively revoked user MUST NOT get stale group membership re-added on sync.
+        from app.models.tenant import UserIdentity
+        rev = User(subject="rev-u", name="Revoked", email="r@test", status="Paused", type="Human", external_source="ldap", access_revoked=True, revoked_reason="compromised")
+        ts.add(rev)
+        ts.flush()
+        ts.add(UserIdentity(user_id=rev.id, provider_alias="ldap", external_id="rev-u"))
+        ts.commit()
+        directory_api.sync_selected_groups(
+            ts,
+            [{"id": "shared-grp", "name": "LDAP Eng"}],
+            {"shared-grp": [{"id": "rev-u", "name": "Revoked", "email": "r@test", "enabled": True}]},
+            source_name="ldap",
+        )
+        ts.commit()
+        assert ts.scalar(select(UserGroup).where(UserGroup.user_id == rev.id)) is None
+        assert ts.get(User, rev.id).status == "Paused"
+
+        # 3. Locally paused group (not deleted_in_source) MUST NOT be reactivated by sync.
+        ldap_g = ts.scalar(select(Group).where(Group.name == "LDAP Eng"))
+        ldap_g.status = "Paused"
+        ldap_g.deleted_in_source = False
+        ts.commit()
+        directory_api._sync_groups_only(ts, [{"id": "shared-grp", "name": "LDAP Eng"}], source_name="ldap")
+        ts.commit()
+        assert ts.get(Group, ldap_g.id).status == "Paused"
+
+        # 4. Empty reconciliation disabled by default, enabled with allow_empty=True.
+        active_u = User(subject="emp-1", name="Active", email="a@test", status="Active", type="Human", external_source="csv")
+        ts.add(active_u)
+        ts.commit()
+        assert directory_api._reconcile_deleted_users(ts, "csv", set(), complete=True, allow_empty=False) == 0
+        assert directory_api._reconcile_deleted_users(ts, "csv", set(), complete=True, allow_empty=True) == 1
+        assert ts.get(User, active_u.id).status == "Paused"

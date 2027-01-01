@@ -231,10 +231,12 @@ def _verify_scope_hierarchy(db: Session, resolved_scope: str, parent_scopes: lis
 
 
 def _validate_and_pin_resolver_url(raw_url: str, *, allow_private: bool = False) -> tuple[str, str | None]:
-    """Validate a scope resolver URL against SSRF & DNS rebinding.
+    """Validate a scope resolver URL against SSRF & DNS rebinding for both HTTP and HTTPS.
 
-    Returns (url_to_connect, original_host_header). For plain HTTP with a hostname, rewrites the
-    URL to the first validated IP address so httpx cannot re-resolve DNS to an internal/metadata IP.
+    Returns (url_to_connect, original_host_header). Rewrites hostname URLs to the first validated
+    IP address so httpx cannot re-resolve DNS to an internal/metadata IP during connect. For HTTPS,
+    callers pass ``sni_hostname`` derived from ``original_host_header`` so TLS SNI and certificate
+    hostname verification still validate against the real hostname.
     """
     cleaned = validate_http_url(raw_url, label="Scope resolver")
     parsed = urlsplit(cleaned)
@@ -270,7 +272,7 @@ def _validate_and_pin_resolver_url(raw_url: str, *, allow_private: bool = False)
     except socket.gaierror:
         return cleaned, None
 
-    if parsed.scheme == "http" and resolved_ips:
+    if parsed.scheme in {"http", "https"} and resolved_ips:
         pinned_ip = resolved_ips[0]
         ip_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
         if parsed.port:
@@ -301,9 +303,15 @@ def _call_trusted_resolver(
         headers["Authorization"] = f"Bearer {secret}"
         headers["X-Nexyom-Resolver-Key"] = secret
 
+    # Preserve TLS SNI & certificate hostname check when connecting to a pinned IP over HTTPS.
+    extensions: dict[str, Any] = {}
+    if safe_url.startswith("https://") and host_header:
+        sni_host = host_header.split(":", 1)[0]
+        extensions["sni_hostname"] = sni_host
+
     try:
         with httpx.Client(timeout=timeout_seconds, follow_redirects=False, trust_env=False) as client:
-            resp = client.post(safe_url, json=payload, headers=headers)
+            resp = client.post(safe_url, json=payload, headers=headers, extensions=extensions)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=503, detail="Trusted scope resolver unavailable") from exc
 

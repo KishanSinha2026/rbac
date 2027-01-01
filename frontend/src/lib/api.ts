@@ -62,6 +62,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 const json = (value: unknown) => JSON.stringify(value)
+const currentAppId = (explicit?: string) => {
+  const candidate = explicit && explicit !== 'global' && explicit !== 'primary' ? explicit : useUI.getState().appId
+  return candidate && candidate !== 'global' ? candidate : (explicit && explicit !== 'global' ? explicit : '')
+}
+const scopedPath = (path: string, appId?: string) => {
+  const resolved = currentAppId(appId)
+  return resolved ? `/apps/${encodeURIComponent(resolved)}${path}` : path
+}
 
 export const api = {
   // Multi-Application Control Plane
@@ -145,14 +153,14 @@ export const api = {
   saveSecurityPolicies: (payload: Record<string, unknown>) => request<Record<string, unknown>>('/identity/security-policies', { method: 'PUT', body: json(payload) }),
 
   // Directory Sync
-  syncDirectory: (_appId = 'primary', opts?: { source?: string; scope?: 'all' | 'users' | 'groups'; incremental?: boolean; reconcileDeleted?: boolean }) =>
-    request<{ status: string; source?: string; scope?: string; groups?: number; users?: number; disabled?: number; imported: number }>('/directory/sync', { method: 'POST', body: json(opts || { source: 'auto', scope: 'all', incremental: false, reconcileDeleted: true }) }),
-  syncRoles: () => request<{ status: string; created: number; skipped: number; total: number }>('/directory/sync-roles', { method: 'POST' }),
-  directorySyncHistory: () => request<SyncHistoryItem[]>('/directory/sync-history'),
-  availableKeycloakGroups: (_appId = 'primary') => request<{ id: string; name: string; selected: boolean }[]>('/directory/available-groups'),
-  importKeycloakGroups: (_appId: string, groupIds: string[], roleId?: string) => request<{ status: string; groups: number; users: number }>('/directory/import-groups', { method: 'POST', body: json({ groupIds, roleId: roleId || null }) }),
-  importCsvDirectory: (payload: { csvText: string; dryRun?: boolean; reconcileDeleted?: boolean; defaultRoleId?: string | null }) =>
-    request<{ dryRun?: boolean; status?: string; validRows?: number; errorCount?: number; errors?: { line: number; message: string }[]; usersToCreate?: number; usersToUpdate?: number; groupsToCreate?: string[]; createdUsers?: number; updatedUsers?: number; createdGroups?: number; disabled?: number }>('/directory/import-csv', { method: 'POST', body: json(payload) }),
+  syncDirectory: (appId?: string, opts?: { source?: string; scope?: 'all' | 'users' | 'groups'; incremental?: boolean; reconcileDeleted?: boolean; allowEmptyReconcile?: boolean }) =>
+    request<{ status: string; source?: string; scope?: string; groups?: number; users?: number; disabled?: number; imported: number }>(scopedPath('/directory/sync', appId), { method: 'POST', body: json(opts || { source: 'auto', scope: 'all', incremental: false, reconcileDeleted: true }) }),
+  syncRoles: (appId?: string) => request<{ status: string; created: number; skipped: number; total: number }>(scopedPath('/directory/sync-roles', appId), { method: 'POST' }),
+  directorySyncHistory: (appId?: string) => request<SyncHistoryItem[]>(scopedPath('/directory/sync-history', appId)),
+  availableKeycloakGroups: (appId?: string) => request<{ id: string; name: string; selected: boolean }[]>(scopedPath('/directory/available-groups', appId)),
+  importKeycloakGroups: (appId: string, groupIds: string[], roleId?: string) => request<{ status: string; groups: number; users: number }>(scopedPath('/directory/import-groups', appId), { method: 'POST', body: json({ groupIds, roleId: roleId || null }) }),
+  importCsvDirectory: (payload: { csvText: string; dryRun?: boolean; reconcileDeleted?: boolean; defaultRoleId?: string | null }, appId?: string) =>
+    request<{ dryRun?: boolean; status?: string; validRows?: number; errorCount?: number; errors?: { line: number; message: string }[]; usersToCreate?: number; usersToUpdate?: number; groupsToCreate?: string[]; createdUsers?: number; updatedUsers?: number; createdGroups?: number; disabled?: number }>(scopedPath('/directory/import-csv', appId), { method: 'POST', body: json(payload) }),
   csvTemplateUrl: '/api/v1/directory/csv-template',
 
   // Hybrid Resource Discovery & Optional APISIX
@@ -289,28 +297,29 @@ export const api = {
   checkApplicationConnection: (appId: string) => request<{ success: boolean; message: string; statusCode: number | null }>(`/records/applications/${encodeURIComponent(appId)}/connection-check`, { method: 'POST' }),
 
   // Endpoints
-  endpoints: (appId = 'primary') => request<Endpoint[]>(`/endpoints?appId=${encodeURIComponent(appId)}`),
-  createEndpoint: (endpoint: Partial<Endpoint> & { appId?: string }) => request<Endpoint>('/endpoints', { method: 'POST', body: json({ appId: 'primary', ...endpoint }) }),
-  updateEndpoint: (id: string, endpoint: Partial<Endpoint>, appId = 'primary') => request<Endpoint>(`/endpoints/${id}?appId=${encodeURIComponent(appId)}`, { method: 'PATCH', body: json(endpoint) }),
+  endpoints: (appId?: string) => request<Endpoint[]>(`/endpoints?appId=${encodeURIComponent(currentAppId(appId))}`),
+  createEndpoint: (endpoint: Partial<Endpoint> & { appId?: string }) => request<Endpoint>('/endpoints', { method: 'POST', body: json({ ...endpoint, appId: currentAppId(endpoint.appId) }) }),
+  updateEndpoint: (id: string, endpoint: Partial<Endpoint>, appId?: string) => request<Endpoint>(`/endpoints/${id}?appId=${encodeURIComponent(currentAppId(appId))}`, { method: 'PATCH', body: json(endpoint) }),
   bulkMapEndpoints: (input: { appId: string; ids: string[]; resource: string; action: string }) => request<{ mapped: number; ids: string[]; resource: string; action: string }>('/endpoints/bulk-map', { method: 'POST', body: json(input) }),
   bulkMapEndpointsMulti: (input: { appId: string; mappings: { id: string; resource: string; action: string }[] }) => request<{ mapped: number; ids: string[] }>('/endpoints/bulk-map-multi', { method: 'POST', body: json(input) }),
-  importOpenAPI: (appId: string, document: object) => request<{ imported: number }>('/endpoints/import', { method: 'POST', body: json({ appId: appId || 'primary', document }) }),
-  importOpenAPIUrl: (appId: string, url: string, verifyTls = true) => request<{ imported: number; discovered?: number; created?: number; updated?: number; url?: string }>('/endpoints/import-url', { method: 'POST', body: json({ appId: appId || 'primary', url, verifyTls }) }),
+  importOpenAPI: (appId: string, document: object) => request<{ imported: number }>('/endpoints/import', { method: 'POST', body: json({ appId: currentAppId(appId), document }) }),
+  importOpenAPIUrl: (appId: string, url: string, verifyTls = true) => request<{ imported: number; discovered?: number; created?: number; updated?: number; url?: string }>('/endpoints/import-url', { method: 'POST', body: json({ appId: currentAppId(appId), url, verifyTls }) }),
 
   // Operations, Audit, Metrics, Simulation & Settings
-  audit: (params?: string | { search?: string; result?: string; category?: string; from_date?: string; to_date?: string }) => {
+  audit: (params?: string | { appId?: string; search?: string; result?: string; category?: string; from_date?: string; to_date?: string }) => {
     if (typeof params === 'string' || !params) {
-      return request<AuditEvent[]>(`/audit?appId=primary`)
+      return request<AuditEvent[]>(`/audit?appId=${encodeURIComponent(currentAppId(typeof params === 'string' ? params : undefined))}`)
     }
-    const qs = new URLSearchParams({ appId: 'primary' })
-    Object.entries(params).forEach(([k, v]) => { if (v) qs.set(k, v) })
+    const { appId: paramAppId, ...rest } = params
+    const qs = new URLSearchParams({ appId: currentAppId(paramAppId) })
+    Object.entries(rest).forEach(([k, v]) => { if (v) qs.set(k, v) })
     return request<AuditEvent[]>(`/audit?${qs.toString()}`)
   },
-  metrics: (_appId = 'primary') => request<MetricPoint[]>('/metrics?appId=primary'),
+  metrics: (appId?: string) => request<MetricPoint[]>(`/metrics?appId=${encodeURIComponent(currentAppId(appId))}`),
   metricsSummary: () => request<MetricsSummary>('/metrics/summary'),
   syncHistory: () => request<SyncHistoryItem[]>('/sync-history'),
-  simulate: (input: SimulatorInput & { appId?: string }) => request<SimulatorResult>('/simulate', { method: 'POST', body: json(auth.live ? { appId: input.appId || 'primary', principal: input.principal, resource: input.resource, action: input.action, scope: input.scope, context: input.context ? JSON.parse(input.context) : {} } : input) }),
-  simulateEndpoint: (input: { principal: string; method: string; path: string; scope: string; context: string }) => request<SimulatorResult>('/simulate/endpoint', { method: 'POST', body: json({ appId: 'primary', principal: input.principal, method: input.method, path: input.path, scope: input.scope, context: input.context ? JSON.parse(input.context) : {} }) }),
+  simulate: (input: SimulatorInput & { appId?: string }) => request<SimulatorResult>('/simulate', { method: 'POST', body: json(auth.live ? { appId: currentAppId(input.appId), principal: input.principal, resource: input.resource, action: input.action, scope: input.scope, context: input.context ? JSON.parse(input.context) : {} } : input) }),
+  simulateEndpoint: (input: { appId?: string; principal: string; method: string; path: string; scope: string; context: string }) => request<SimulatorResult>('/simulate/endpoint', { method: 'POST', body: json({ appId: currentAppId(input.appId), principal: input.principal, method: input.method, path: input.path, scope: input.scope, context: input.context ? JSON.parse(input.context) : {} }) }),
   settings: () => request<Record<string, unknown>>('/settings'),
   saveSettings: (settings: object) => request<Record<string, unknown>>('/settings', { method: 'PUT', body: json(settings) }),
   brokerIdentityProvider: (id: string) =>

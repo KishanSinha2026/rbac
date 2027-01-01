@@ -14,6 +14,21 @@ from app.core.security import decrypt, encrypt
 from app.models.central import Application, ApplicationDatabase
 
 
+def _tenant_migration_url(name: str) -> str:
+    """Use dedicated migration credentials when configured so runtime tenant creds stay restricted."""
+    settings = get_settings()
+    user = settings.migration_db_user or settings.tenant_database_user
+    password = settings.migration_db_password or settings.tenant_database_password
+    return URL.create(
+        "postgresql+psycopg",
+        username=user,
+        password=password,
+        host=settings.tenant_database_host,
+        port=settings.tenant_database_port,
+        database=name,
+    ).render_as_string(hide_password=False)
+
+
 def tenant_url(name: str) -> str:
     settings = get_settings()
     return URL.create(
@@ -43,6 +58,8 @@ def get_primary_application(central: Session) -> Application | None:
 def ensure_primary_application(central: Session, actor_subject: str = "system") -> Application:
     """Ensure the single-application record exists and binds to the unified database."""
     settings = get_settings()
+    if str(settings.environment).strip().lower() == "production" and not settings.single_application_mode:
+        raise HTTPException(status_code=400, detail="Primary-application singleton fallback is disabled in multi-application production mode")
     app = get_primary_application(central)
     if app:
         if not app.is_primary:
@@ -161,6 +178,11 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
     name = f"nexyom_app_{app.id.replace('-', '')}"
     if len(name) > 63 or not re.fullmatch(r"nexyom_app_[0-9a-f]{32}", name):
         raise ValueError("Invalid database name")
+    if not settings.postgres_admin_url:
+        raise HTTPException(
+            status_code=503,
+            detail="Database provisioning credentials are not configured on the API process; provision via the privileged migration job",
+        )
     admin_engine = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
     try:
         with admin_engine.connect() as conn:
@@ -169,14 +191,15 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
                 conn.execute(text(f'CREATE DATABASE "{name}"'))
     finally:
         admin_engine.dispose()
-    url = tenant_url(name)
+    runtime_url = tenant_url(name)
+    migration_url = _tenant_migration_url(name)
     ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
     config = Config(str(ini_path))
-    config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+    config.set_main_option("sqlalchemy.url", migration_url.replace("%", "%%"))
     expected_head = resolve_tenant_migration_head(config)
     try:
         command.upgrade(config, "head")
-        applied_rev = get_applied_db_revision(url, version_table="alembic_version") or expected_head
+        applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version") or expected_head
     except Exception:
         cleanup_engine = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
         try:
@@ -188,7 +211,7 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
     record = ApplicationDatabase(
         application_id=app.id,
         database_name=name,
-        encrypted_url=encrypt(url),
+        encrypted_url=encrypt(runtime_url),
         migration_revision=applied_rev,
         status="Ready" if applied_rev == expected_head else "Pending",
     )
@@ -267,7 +290,7 @@ def upgrade_application_database(app: Application, central: Session) -> dict:
     central_db_name = make_url(settings.central_database_url).database
     stored_url = decrypt(database.encrypted_url)
     parsed = make_url(stored_url)
-    target_url = settings.central_database_url if parsed.database == central_db_name else tenant_url(database.database_name)
+    target_url = (settings.migration_database_url or settings.central_database_url) if parsed.database == central_db_name else _tenant_migration_url(database.database_name)
     version_table = "alembic_version_tenant" if parsed.database == central_db_name else "alembic_version"
     ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
     config = Config(str(ini_path))
@@ -298,9 +321,11 @@ def upgrade_all_application_databases(central: Session) -> list[dict]:
 
 
 @contextmanager
-def tenant_db(app_id: str | None, central: Session):
+def tenant_db(app_id: str | None, central: Session, *, require_explicit: bool = False):
     settings = get_settings()
     if not app_id or app_id in {"global", "default", "primary"}:
+        if (require_explicit or str(settings.environment).strip().lower() == "production") and not settings.single_application_mode:
+            raise HTTPException(status_code=400, detail="Explicit application identifier is required in multi-application mode")
         application = ensure_primary_application(central)
         app_id = application.id
     else:

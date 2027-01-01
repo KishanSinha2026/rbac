@@ -23,6 +23,9 @@ class Settings(BaseSettings):
 
     central_database_url: str = "postgresql+psycopg://nexyom:nexyom_dev_only@localhost:5432/nexyom_platform"
     postgres_admin_url: str = "postgresql+psycopg://nexyom:nexyom_dev_only@localhost:5432/postgres"
+    migration_database_url: str = ""
+    migration_db_user: str = ""
+    migration_db_password: str = ""
     tenant_database_host: str = "localhost"
     tenant_database_port: int = 5432
     tenant_database_user: str = "nexyom"

@@ -120,7 +120,7 @@ def test_selected_group_sync_reconciles_only_selected_members(monkeypatch):
     def tenant_session(*_):
         yield db
 
-    monkeypatch.setattr(directory, "get_settings", lambda: SimpleNamespace(is_on_premises=True))
+    monkeypatch.setattr(directory, "get_settings", lambda: SimpleNamespace(is_on_premises=True, single_application_mode=True))
     monkeypatch.setattr(directory, "resolve_app_id", lambda *_: "primary")
     monkeypatch.setattr(directory, "tenant_db", tenant_session)
     monkeypatch.setattr(directory, "LDAPConnector", lambda **_: SimpleNamespace(fetch_directory=lambda since_cursor: {
@@ -130,7 +130,7 @@ def test_selected_group_sync_reconciles_only_selected_members(monkeypatch):
         "cursor": "20260101000000.0Z",
     }))
     monkeypatch.setattr(directory, "sync_selected_groups", lambda *_args, **_kwargs: (1, 1))
-    monkeypatch.setattr(directory, "_reconcile_deleted_users", lambda _db, _source, subjects: seen.append(subjects) or 1)
+    monkeypatch.setattr(directory, "_reconcile_deleted_users", lambda _db, _source, subjects, allow_empty=False: seen.append(subjects) or 1)
     monkeypatch.setattr(directory, "_pause_unselected_ldap_groups", lambda _db, ids: seen.append(ids) or 0)
     monkeypatch.setattr(directory, "record_sync", lambda *_args, **kwargs: seen.append(kwargs["sync_mode"]))
 

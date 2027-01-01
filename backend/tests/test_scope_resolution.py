@@ -516,6 +516,32 @@ def test_resolver_dns_rebinding_pins_ip_and_blocks_private(monkeypatch):
     assert pinned_url == "http://93.184.216.34:8080/resolve"
     assert host_hdr == "resolver.example.com:8080"
 
+    # HTTPS URLs MUST also pin the validated IP and preserve SNI hostname for TLS cert validation.
+    pinned_https, https_host_hdr = scope_resolution._validate_and_pin_resolver_url("https://resolver.example.com:8443/resolve", allow_private=False)
+    assert pinned_https == "https://93.184.216.34:8443/resolve"
+    assert https_host_hdr == "resolver.example.com:8443"
+
+    captured: dict[str, object] = {}
+    real_client = httpx.Client
+
+    def fake_handler(req: httpx.Request) -> httpx.Response:
+        captured["url"] = str(req.url)
+        captured["host"] = req.headers.get("host")
+        captured["sni"] = req.extensions.get("sni_hostname")
+        return httpx.Response(200, json={"scope": "org-a"})
+
+    monkeypatch.setattr(scope_resolution.httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(fake_handler), **kwargs))
+    out = scope_resolution._call_trusted_resolver(
+        "https://resolver.example.com:8443/resolve",
+        allow_private=False,
+        secret="sec",
+        payload={"appId": "app-1"},
+    )
+    assert out["scope"] == "org-a"
+    assert captured["url"] == "https://93.184.216.34:8443/resolve"
+    assert captured["host"] == "resolver.example.com:8443"
+    assert captured["sni"] == "resolver.example.com"
+
     # DNS resolving to metadata IP MUST be rejected.
     monkeypatch.setattr(
         scope_resolution.socket,

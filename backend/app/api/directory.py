@@ -3,7 +3,7 @@ import io
 import time
 from datetime import datetime, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -53,6 +53,7 @@ class DirectorySyncRequest(BaseModel):
     ] = "auto"
     incremental: bool = False
     reconcileDeleted: bool = True
+    allowEmptyReconcile: bool = False
     scope: Literal["all", "users", "groups"] = "all"
 
 
@@ -84,7 +85,87 @@ def _directory_ad_guid(source_user: dict, source_name: str) -> str | None:
     return normalize_ad_guid(raw[0] if isinstance(raw, list) and raw else raw)
 
 
-def _sync_groups_only(db: Session, sources: list[dict], source_name: str) -> int:
+def _resolve_directory_app_id(
+    request: Request | None,
+    central: Session,
+    app_id: str | None,
+    actor_subject: str = "system",
+) -> str:
+    """Resolve explicit application context for directory routes; fail closed in multi-app mode."""
+    candidates: list[str] = []
+    raw_param = str(app_id or "").strip()
+    if raw_param and raw_param not in {"global", "default", "primary"}:
+        candidates.append(raw_param)
+    if request is not None:
+        h_val = str(request.headers.get("X-Nexyom-App-Id") or "").strip()
+        if h_val and h_val not in {"global", "default", "primary"}:
+            candidates.append(h_val)
+        q_val = str(request.query_params.get("appId") or "").strip()
+        if q_val and q_val not in {"global", "default", "primary"}:
+            candidates.append(q_val)
+    if candidates:
+        resolved = [resolve_app_id(c, central) for c in candidates]
+        if len(set(resolved)) > 1:
+            raise HTTPException(status_code=400, detail="Conflicting application identifiers supplied")
+        return resolved[0]
+    if not get_settings().single_application_mode:
+        raise HTTPException(status_code=400, detail="Explicit application identifier is required for directory operations in multi-application mode")
+    return resolve_app_id(app_id, central)
+
+
+def _find_or_create_external_group(
+    db: Session,
+    *,
+    external_id: str,
+    name: str,
+    description: str,
+    source_name: str,
+    now: datetime,
+    tenant_id: str | None = None,
+) -> Group:
+    """Find a group strictly scoped by (external_id, external_source, tenant_id)."""
+    eff_tenant = tenant_id.strip() if tenant_id else None
+    scoped_ext_id = f"{eff_tenant}:{external_id}" if (eff_tenant and not external_id.startswith(f"{eff_tenant}:")) else external_id
+    candidates = db.scalars(
+        select(Group).where(
+            Group.external_id.in_([external_id, scoped_ext_id]),
+            Group.external_source == source_name,
+        )
+    ).all()
+    group = None
+    for cand in candidates:
+        cand_tenant = str((cand.config or {}).get("tenantId") or "").strip() or None
+        if cand_tenant == eff_tenant or (cand.external_id == scoped_ext_id and eff_tenant):
+            group = cand
+            break
+        if eff_tenant is None and cand_tenant is None and cand.external_id == external_id:
+            group = cand
+            break
+    if not group:
+        group = Group(
+            external_id=scoped_ext_id if eff_tenant else external_id,
+            name=name,
+            description=description,
+            type="Synced",
+            status="Active",
+            external_source=source_name,
+            last_synced_at=now,
+            deleted_in_source=False,
+            config={"tenantId": eff_tenant} if eff_tenant else {},
+        )
+        db.add(group)
+        db.flush()
+    else:
+        group.name = name
+        # Do not override an explicit local admin pause (Paused while still present in source).
+        if not (group.status == "Paused" and not group.deleted_in_source):
+            group.status = "Active"
+        group.last_synced_at = now
+        group.deleted_in_source = False
+    return group
+
+
+def _sync_groups_only(db: Session, sources: list[dict], source_name: str, tenant_id: str | None = None) -> int:
     """Create or update Group rows without touching User rows or memberships."""
     now = datetime.now(timezone.utc)
     count = 0
@@ -92,25 +173,15 @@ def _sync_groups_only(db: Session, sources: list[dict], source_name: str) -> int
         external_id = source.get("id")
         if not external_id:
             continue
-        group = db.scalar(select(Group).where(Group.external_id == external_id))
-        if not group:
-            group = Group(
-                external_id=external_id,
-                name=source.get("name", external_id),
-                description=source.get("description") or f"Synced from {source_name}",
-                type="Synced",
-                status="Active",
-                external_source=source_name,
-                last_synced_at=now,
-                deleted_in_source=False,
-            )
-            db.add(group)
-        else:
-            group.name = source.get("name", group.name)
-            group.status = "Active"
-            group.external_source = source_name
-            group.last_synced_at = now
-            group.deleted_in_source = False
+        _find_or_create_external_group(
+            db,
+            external_id=external_id,
+            name=source.get("name", external_id),
+            description=source.get("description") or f"Synced from {source_name}",
+            source_name=source_name,
+            now=now,
+            tenant_id=tenant_id,
+        )
         count += 1
     db.flush()
     return count
@@ -130,26 +201,15 @@ def sync_selected_groups(
     user_count = 0
     for source in sources:
         external_id = source["id"]
-        group = db.scalar(select(Group).where(Group.external_id == external_id))
-        if not group:
-            group = Group(
-                external_id=external_id,
-                name=source.get("name", external_id),
-                description=source.get("description") or f"Synced from {source_name}",
-                type="Synced",
-                status="Active",
-                external_source=source_name,
-                last_synced_at=now,
-                deleted_in_source=False,
-            )
-            db.add(group)
-            db.flush()
-        else:
-            group.name = source.get("name", group.name)
-            group.status = "Active"
-            group.external_source = source_name
-            group.last_synced_at = now
-            group.deleted_in_source = False
+        group = _find_or_create_external_group(
+            db,
+            external_id=external_id,
+            name=source.get("name", external_id),
+            description=source.get("description") or f"Synced from {source_name}",
+            source_name=source_name,
+            now=now,
+            tenant_id=tenant_id,
+        )
         # Never prune existing memberships when fetching members for this group failed or was incomplete.
         if external_id in failed:
             continue
@@ -191,14 +251,21 @@ def sync_selected_groups(
             if source_name == "keycloak" or user.external_source != "keycloak":
                 user.external_source = source_name
             user.last_synced_at = now
-            user.deleted_in_source = False
+            is_revoked = bool(getattr(user, "access_revoked", False))
             # Respect explicit emergency revocation even when directory sync runs.
-            if (not getattr(user, "access_revoked", False)
-                    and not (user.provisioned_at and user.status != "Active")
-                    and (source_name == "keycloak" or user.external_source != "keycloak")):
-                user.status = "Active" if source_user.get("enabled", True) else "Paused"
+            if not is_revoked:
+                user.deleted_in_source = False
+                if (not (user.provisioned_at and user.status != "Active")
+                        and (source_name == "keycloak" or user.external_source != "keycloak")):
+                    user.status = "Active" if source_user.get("enabled", True) else "Paused"
             db.flush()
             link_verified_identity(db, user, issuer=issuer, subject=scoped_subject if issuer else None, provider_alias=source_name, external_id=subject, ad_guid=ad_guid, tenant_id=eff_tenant, allow_initial_link=is_new)
+            # Do not re-add stale group memberships for administratively revoked users.
+            if is_revoked:
+                stale_ug = existing_memberships.pop(user.id, None)
+                if stale_ug:
+                    db.delete(stale_ug)
+                continue
             member_ids.add(user.id)
             user_count += 1
             if user.id not in existing_memberships:
@@ -212,9 +279,9 @@ def sync_selected_groups(
     return len(sources), user_count
 
 
-def _reconcile_deleted_users(db: Session, source_name: str, seen_subjects: set[str], complete: bool = True) -> int:
-    """Only deactivate missing users after a complete, non-empty authoritative sync."""
-    if not complete or not seen_subjects:
+def _reconcile_deleted_users(db: Session, source_name: str, seen_subjects: set[str], complete: bool = True, allow_empty: bool = False) -> int:
+    """Deactivate missing users after a complete sync; skip empty sets unless explicitly opted in."""
+    if not complete or (not seen_subjects and not allow_empty):
         return 0
     disabled = 0
     existing_users = db.scalars(select(User).where(User.external_source == source_name, User.deleted_in_source.is_(False))).all()
@@ -294,8 +361,8 @@ def record_sync(
 
 @router.get("/directory/sync-history")
 @router.get("/apps/{app_id}/directory/sync-history")
-def sync_history(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    resolved = resolve_app_id(app_id, central)
+def sync_history(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin), request: Request = None):
+    resolved = _resolve_directory_app_id(request, central, app_id, actor.subject)
     with tenant_db(resolved, central) as db:
         runs = db.scalars(select(SyncRun).order_by(SyncRun.created_at.desc()).limit(50)).all()
         return [
@@ -318,10 +385,10 @@ def sync_history(app_id: str = "primary", central: Session = Depends(get_central
 
 @router.get("/directory/available-groups")
 @router.get("/apps/{app_id}/directory/available-groups")
-def available_groups(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def available_groups(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin), request: Request = None):
     if get_settings().is_on_premises:
         raise HTTPException(status_code=403, detail="Keycloak is disabled in on-premises mode")
-    resolved = resolve_app_id(app_id, central)
+    resolved = _resolve_directory_app_id(request, central, app_id, actor.subject)
     with tenant_db(resolved, central) as db:
         selected = {group.external_id for group in db.scalars(select(Group).where(Group.external_id.is_not(None))).all()}
     return [{"id": group_id, "name": source.get("name", group_id), "selected": group_id in selected} for group_id, source in keycloak_groups(KeycloakAdminClient()).items()]
@@ -329,11 +396,11 @@ def available_groups(app_id: str = "primary", central: Session = Depends(get_cen
 
 @router.post("/directory/import-groups")
 @router.post("/apps/{app_id}/directory/import-groups")
-def import_groups(body: ImportGroups, app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def import_groups(body: ImportGroups, app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin), request: Request = None):
     if get_settings().is_on_premises:
         raise HTTPException(status_code=403, detail="Keycloak is disabled in on-premises mode")
     started = time.monotonic()
-    resolved = resolve_app_id(app_id, central)
+    resolved = _resolve_directory_app_id(request, central, app_id, actor.subject)
     client = KeycloakAdminClient()
     inventory = keycloak_groups(client)
     if any(group_id not in inventory for group_id in body.groupIds):
@@ -347,8 +414,8 @@ def import_groups(body: ImportGroups, app_id: str = "primary", central: Session 
         group_count, user_count = sync_selected_groups(db, sources, memberships, source_name="keycloak")
         if role:
             for group_id in body.groupIds:
-                group = db.scalar(select(Group).where(Group.external_id == group_id))
-                if not db.scalar(select(GroupRoleMapping).where(GroupRoleMapping.group_id == group.id, GroupRoleMapping.role_id == role.id)):
+                group = db.scalar(select(Group).where(Group.external_id == group_id, Group.external_source == "keycloak"))
+                if group and not db.scalar(select(GroupRoleMapping).where(GroupRoleMapping.group_id == group.id, GroupRoleMapping.role_id == role.id)):
                     db.add(GroupRoleMapping(group_id=group.id, role_id=role.id))
         record_sync(db, actor, resolved, group_count, user_count, "directory:import-groups", provider_alias="keycloak", duration_ms=int((time.monotonic() - started) * 1000))
     return {"status": "Success", "groups": group_count, "users": user_count}
@@ -356,13 +423,13 @@ def import_groups(body: ImportGroups, app_id: str = "primary", central: Session 
 
 @router.post("/directory/sync")
 @router.post("/apps/{app_id}/directory/sync")
-def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin), request: Request = None):
     started = time.monotonic()
     opts = body or DirectorySyncRequest()
     settings = get_settings()
     if opts.source == "keycloak" and settings.is_on_premises:
         raise HTTPException(status_code=403, detail="Keycloak is disabled in on-premises mode")
-    resolved = resolve_app_id(app_id, central)
+    resolved = _resolve_directory_app_id(request, central, app_id, actor.subject)
     type_match_map = {
         "entra_id": "Microsoft Entra ID",
         "okta": "Okta",
@@ -468,7 +535,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
             if do_groups and do_users:
                 group_count, _ = sync_selected_groups(db, directory_data["groups"], directory_data["memberships"], source_name=effective_source, failed_group_ids=failed_groups, tenant_id=conn_tenant_id)
             elif do_groups:
-                group_count = _sync_groups_only(db, directory_data["groups"], source_name=effective_source)
+                group_count = _sync_groups_only(db, directory_data["groups"], source_name=effective_source, tenant_id=conn_tenant_id)
             else:
                 group_count = 0
             user_count = 0
@@ -508,10 +575,12 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                     db.flush()
                     link_verified_identity(db, user, issuer=u_issuer, subject=scoped_sub if u_issuer else None, provider_alias=effective_source, external_id=subject, ad_guid=ad_guid, tenant_id=conn_tenant_id, allow_initial_link=is_new)
                     user_count += 1
-            disabled = _reconcile_deleted_users(db, effective_source, seen_subjects) if (do_users and opts.reconcileDeleted and is_complete and seen_subjects) else 0
+            disabled = _reconcile_deleted_users(db, effective_source, seen_subjects, allow_empty=opts.allowEmptyReconcile) if (do_users and opts.reconcileDeleted and is_complete and (seen_subjects or opts.allowEmptyReconcile)) else 0
             paused_groups = 0
             seen_group_ids = {g["id"] for g in directory_data.get("groups") or [] if g.get("id")}
-            if do_groups and opts.reconcileDeleted and is_complete and seen_group_ids:
+            if conn_tenant_id:
+                seen_group_ids.update(f"{conn_tenant_id}:{gid}" for gid in list(seen_group_ids) if not gid.startswith(f"{conn_tenant_id}:"))
+            if do_groups and opts.reconcileDeleted and is_complete and (seen_group_ids or opts.allowEmptyReconcile):
                 for grp in db.scalars(select(Group).where(Group.external_source == effective_source, Group.deleted_in_source.is_(False))).all():
                     if grp.external_id not in seen_group_ids:
                         grp.status = "Paused"
@@ -555,11 +624,18 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
             cfg.setdefault("directoryFlavor", "active_directory")
         bind_pwd = decrypt(idp.encrypted_bind_password) if (idp and idp.encrypted_bind_password) else None
         effective_incremental = opts.incremental and cfg.get("groupScope") != "selected"
+        ldap_provider_alias = f"ldap:{getattr(idp, 'alias', '')}" if (idp and getattr(idp, "alias", None)) else "ldap"
         with tenant_db(resolved, central) as db:
             last_cursor = None
             if effective_incremental:
-                last_run = db.scalar(select(SyncRun).where(SyncRun.status == "Success", SyncRun.cursor.is_not(None)).order_by(SyncRun.created_at.desc()))
-                last_cursor = last_run.cursor if last_run else None
+                conn = db.scalar(select(DirectoryConnection).where(DirectoryConnection.provider_alias == ldap_provider_alias))
+                if conn:
+                    last_run = db.scalar(
+                        select(SyncRun)
+                        .where(SyncRun.connection_id == conn.id, SyncRun.status == "Success", SyncRun.cursor.is_not(None))
+                        .order_by(SyncRun.created_at.desc())
+                    )
+                    last_cursor = last_run.cursor if last_run else None
         directory_data = LDAPConnector(config=cfg, bind_password=bind_pwd).fetch_directory(since_cursor=last_cursor)
         sync_errors = list(directory_data.get("errors") or [])
         failed_groups = set(directory_data.get("failed_group_ids") or [])
@@ -606,8 +682,8 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                     link_verified_identity(db, user, issuer=None, subject=subject, provider_alias="ldap", external_id=subject, ad_guid=ad_guid)
                     user_count += 1
             group_ids = {group["id"] for group in directory_data["groups"]}
-            disabled = _reconcile_deleted_users(db, "ldap", seen_subjects) if (do_users and opts.reconcileDeleted and is_complete and seen_subjects) else 0
-            paused_groups = _pause_unselected_ldap_groups(db, group_ids) if (do_groups and is_complete and group_ids) else 0
+            disabled = _reconcile_deleted_users(db, "ldap", seen_subjects, allow_empty=opts.allowEmptyReconcile) if (do_users and opts.reconcileDeleted and is_complete and (seen_subjects or opts.allowEmptyReconcile)) else 0
+            paused_groups = _pause_unselected_ldap_groups(db, group_ids) if (do_groups and is_complete and (group_ids or opts.allowEmptyReconcile)) else 0
             sync_status = "Success" if is_complete or (effective_incremental and not sync_errors and not failed_groups) else "Partial"
             record_sync(
                 db,
@@ -616,7 +692,7 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
                 group_count,
                 user_count,
                 "directory:ldap-sync" if effective_scope == "all" else f"directory:ldap-{effective_scope}-sync",
-                provider_alias="ldap",
+                provider_alias=ldap_provider_alias,
                 sync_mode="incremental" if effective_incremental else ("partial" if not is_complete else "full"),
                 status=sync_status,
                 errors=sync_errors,
@@ -709,11 +785,11 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
 
 @router.post("/directory/sync-roles")
 @router.post("/apps/{app_id}/directory/sync-roles")
-def sync_keycloak_roles(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def sync_keycloak_roles(app_id: str = "primary", central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin), request: Request = None):
     """Fetch Keycloak realm roles and client roles directly into the Roles catalog without overwriting existing roles."""
     if get_settings().is_on_premises:
         raise HTTPException(status_code=403, detail="Keycloak is disabled in on-premises mode")
-    resolved = resolve_app_id(app_id, central)
+    resolved = _resolve_directory_app_id(request, central, app_id, actor.subject)
     client = KeycloakAdminClient()
     realm_roles = client.list_realm_roles()
     clients = client.list_clients()
@@ -783,10 +859,11 @@ def import_csv_directory(
     app_id: str = "primary",
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
+    request: Request = None,
 ):
     """Bulk import users, groups, memberships, and optional custom role assignments from CSV."""
     started = time.monotonic()
-    resolved = resolve_app_id(app_id, central)
+    resolved = _resolve_directory_app_id(request, central, app_id, actor.subject)
     reader = csv.DictReader(io.StringIO(body.csvText.strip()))
     if not reader.fieldnames:
         raise HTTPException(status_code=422, detail="CSV file is missing a header row")
