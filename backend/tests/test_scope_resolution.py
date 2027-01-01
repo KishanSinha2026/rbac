@@ -108,6 +108,7 @@ def _build_env(monkeypatch, *, resolver_handler=None, resolver_secret="res-secre
         status="Active",
         type="Internal",
         enforcement_mode="Enforced",
+        auth_config={"jwtIssuer": "https://idp.alpha.example", "jwtAudience": "alpha-api", "clientId": "alpha-ui"},
         authorization_config={
             "rbacApiUrl": "https://rbac.example.test/api/v1",
             "trustedScopeSource": "resource-resolver",
@@ -122,6 +123,7 @@ def _build_env(monkeypatch, *, resolver_handler=None, resolver_secret="res-secre
         status="Active",
         type="Internal",
         enforcement_mode="Enforced",
+        auth_config={"jwtIssuer": "https://idp.alpha.example", "jwtAudience": "alpha-api", "clientId": "alpha-ui"},
         authorization_config={
             "rbacApiUrl": "https://rbac.example.test/api/v1",
             "trustedScopeSource": "resource-resolver",
@@ -231,7 +233,7 @@ def _user_a_actor(env) -> Principal:
         email="a@alpha.example",
         client_id="alpha-ui",
         platform_admin=False,
-        claims={"iss": "https://idp.alpha.example", "application_id": env.app_a.id},
+        claims={"iss": "https://idp.alpha.example", "aud": "alpha-api", "application_id": env.app_a.id},
     )
 
 

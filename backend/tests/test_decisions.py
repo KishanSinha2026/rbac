@@ -378,7 +378,13 @@ def test_http_routes_enforce_org_a_admin_vs_org_b_member(_rf_tenant_db, _rf_cent
 
     ctx = _rf_seed_two_orgs(_rf_tenant_db)
     actor = ctx["actor"]
-    fake_app = SimpleNamespace(id="app-1", slug="primary-app", name="Primary App", enforcement_mode="Enforced")
+    fake_app = SimpleNamespace(
+        id="app-1",
+        slug="primary-app",
+        name="Primary App",
+        enforcement_mode="Enforced",
+        auth_config={"jwtIssuer": "https://idp.test", "jwtAudience": "test-api", "clientId": "ui"},
+    )
 
     # Seed one existing policy in org B so delete test exercises the org B boundary.
     pol_b = Policy(name="org-b-pol", effect="Allow", status="Active", type="Scope", scope_id=ctx["scope_org"].id, scope_instance_id=ctx["inst_b"].id)
@@ -411,12 +417,16 @@ def test_http_routes_enforce_org_a_admin_vs_org_b_member(_rf_tenant_db, _rf_cent
         def __exit__(self, *args):
             pass
 
+    from app.models.tenant import UserIdentity
+    _rf_tenant_db.add(UserIdentity(user_id=ctx["actor_user"].id, issuer="https://idp.test", subject=actor.subject))
+    _rf_tenant_db.commit()
+    monkeypatch.setattr(_rf_central_db, "get", lambda model, key: fake_app if key == fake_app.id else None)
     bound_actor = Principal(
         subject=actor.subject,
         email=actor.email,
-        client_id=actor.client_id,
+        client_id="ui",
         platform_admin=actor.platform_admin,
-        claims={**(actor.claims or {}), "application_id": fake_app.id},
+        claims={**(actor.claims or {}), "iss": "https://idp.test", "aud": "test-api", "application_id": fake_app.id},
     )
     fastapi_app.dependency_overrides[current_principal] = lambda: bound_actor
     fastapi_app.dependency_overrides[get_central_db] = lambda: _rf_central_db

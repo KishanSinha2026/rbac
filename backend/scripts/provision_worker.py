@@ -1,14 +1,16 @@
 """Isolated privileged database migration & dynamic tenant provisioning worker.
 
 Holds migration and PostgreSQL administrative credentials outside the FastAPI API container.
-On startup it upgrades central + existing tenant databases and applies least-privilege runtime grants.
-Then it polls ``application_databases`` for ``Pending``/``Failed`` entries using ``FOR UPDATE SKIP LOCKED``,
-provisions each database idempotently without ever dropping existing databases, applies tenant migrations,
-grants restricted runtime privileges, verifies audit-table protection, and marks the database ``Ready``.
+On startup it upgrades central + existing Ready tenant databases and applies least-privilege runtime grants.
+Then it polls ``application_databases`` using ``FOR UPDATE SKIP LOCKED``, atomically claims rows by
+transitioning them to ``Provisioning`` (preventing concurrent double-provisioning), recovers stale
+``Provisioning`` leases after 5 minutes, applies cooldown backoff to ``Failed`` retries, never drops
+existing databases, verifies runtime connectivity + immutable audit privileges, and marks ``Ready``.
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 import sys
@@ -17,11 +19,9 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, or_, select
 from sqlalchemy.orm import sessionmaker
 
-# Ensure /app is importable when invoked as `python scripts/provision_worker.py`
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.core.config import get_settings
@@ -29,11 +29,14 @@ from app.models.central import Application, ApplicationDatabase
 from app.services.tenants import (
     _apply_restricted_runtime_grants,
     provision_pending_database,
-    upgrade_all_application_databases,
+    upgrade_application_database,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [provisioner] %(levelname)s %(message)s")
 log = logging.getLogger("nexyom.provisioner")
+
+STALE_LEASE_SECONDS = 300
+FAILED_RETRY_COOLDOWN_SECONDS = 30
 
 
 def _privileged_central_url() -> str:
@@ -45,7 +48,7 @@ def _privileged_central_url() -> str:
     )
 
 
-def _run_startup_migrations() -> None:
+def _run_startup_migrations(SessionLocal) -> None:
     settings = get_settings()
     central_url = _privileged_central_url()
     ini_path = Path(__file__).resolve().parents[1] / "alembic.ini"
@@ -60,32 +63,68 @@ def _run_startup_migrations() -> None:
         log.info("Applying restricted runtime grants to central database for role=%s", runtime_user)
         _apply_restricted_runtime_grants(central_url, runtime_user)
 
-    eng = create_engine(central_url, pool_pre_ping=True)
-    SessionLocal = sessionmaker(bind=eng, expire_on_commit=False)
-    try:
-        with SessionLocal() as db:
-            results = upgrade_all_application_databases(db)
-            log.info("Upgraded %d registered application databases", len(results))
-    finally:
-        eng.dispose()
+    with SessionLocal() as db:
+        apps = db.scalars(select(Application).order_by(Application.created_at.asc())).all()
+        seen_dbs: set[str] = set()
+        upgraded = 0
+        for app in apps:
+            rec = db.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == app.id))
+            if rec and rec.status in {"Pending", "Failed", "Provisioning"}:
+                log.info("Deferring app=%s (status=%s) to provisioning queue", app.id, rec.status)
+                continue
+            if rec and rec.database_name in seen_dbs:
+                continue
+            try:
+                res = upgrade_application_database(app, db)
+                seen_dbs.add(res["databaseName"])
+                upgraded += 1
+            except Exception as exc:
+                db.rollback()
+                log.exception("Startup upgrade failed for app=%s (continuing other apps): %s", app.id, exc)
+                if rec:
+                    rec.status = "Failed"
+                    db.commit()
+        log.info("Startup upgraded %d ready application database(s)", upgraded)
 
 
-def process_once() -> int:
-    central_url = _privileged_central_url()
-    eng = create_engine(central_url, pool_pre_ping=True)
-    SessionLocal = sessionmaker(bind=eng, expire_on_commit=False)
+def claim_pending_apps(db, *, limit: int = 5, retry_cooldown_seconds: int = FAILED_RETRY_COOLDOWN_SECONDS) -> list[str]:
+    """Atomically recover stale leases and claim Pending / cooled-down Failed rows via FOR UPDATE SKIP LOCKED."""
+    now = datetime.now(timezone.utc)
+    stale_before = now - timedelta(seconds=STALE_LEASE_SECONDS)
+    retry_before = now - timedelta(seconds=retry_cooldown_seconds)
+
+    rows = db.scalars(
+        select(ApplicationDatabase)
+        .where(
+            or_(
+                ApplicationDatabase.status == "Pending",
+                (ApplicationDatabase.status == "Failed") & (ApplicationDatabase.updated_at <= retry_before),
+                (ApplicationDatabase.status == "Provisioning") & (ApplicationDatabase.updated_at <= stale_before),
+            )
+        )
+        .order_by(ApplicationDatabase.created_at.asc())
+        .with_for_update(skip_locked=True)
+        .limit(limit)
+    ).all()
+    claimed: list[str] = []
+    for row in rows:
+        row.status = "Provisioning"
+        row.updated_at = now
+        claimed.append(row.application_id)
+    db.commit()
+    return claimed
+
+
+def process_once(SessionLocal=None, *, retry_cooldown_seconds: int = FAILED_RETRY_COOLDOWN_SECONDS) -> int:
+    owns_engine = SessionLocal is None
+    eng = None
+    if owns_engine:
+        eng = create_engine(_privileged_central_url(), pool_pre_ping=True)
+        SessionLocal = sessionmaker(bind=eng, expire_on_commit=False)
     processed = 0
     try:
         with SessionLocal() as db:
-            pending = db.scalars(
-                select(ApplicationDatabase)
-                .where(ApplicationDatabase.status.in_(["Pending", "Failed"]))
-                .order_by(ApplicationDatabase.created_at.asc())
-                .with_for_update(skip_locked=True)
-                .limit(5)
-            ).all()
-            app_ids = [row.application_id for row in pending]
-            db.commit()
+            app_ids = claim_pending_apps(db, retry_cooldown_seconds=retry_cooldown_seconds)
         for app_id in app_ids:
             with SessionLocal() as db:
                 try:
@@ -98,9 +137,11 @@ def process_once() -> int:
                     rec = db.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == app_id))
                     if rec:
                         rec.status = "Failed"
+                        rec.updated_at = datetime.now(timezone.utc)
                         db.commit()
     finally:
-        eng.dispose()
+        if eng is not None:
+            eng.dispose()
     return processed
 
 
@@ -110,18 +151,23 @@ def main() -> int:
     parser.add_argument("--interval", type=float, default=1.0, help="Polling interval in seconds")
     args = parser.parse_args()
 
-    _run_startup_migrations()
-    process_once()
-    if args.once:
-        return 0
+    eng = create_engine(_privileged_central_url(), pool_pre_ping=True, pool_size=4, max_overflow=4)
+    SessionLocal = sessionmaker(bind=eng, expire_on_commit=False)
+    try:
+        _run_startup_migrations(SessionLocal)
+        process_once(SessionLocal)
+        if args.once:
+            return 0
 
-    log.info("Provisioning worker active (polling every %.1fs)", args.interval)
-    while True:
-        try:
-            process_once()
-        except Exception as exc:
-            log.exception("Provisioning poll error: %s", exc)
-        time.sleep(args.interval)
+        log.info("Provisioning worker active (polling every %.1fs)", args.interval)
+        while True:
+            try:
+                process_once(SessionLocal)
+            except Exception as exc:
+                log.exception("Provisioning poll error: %s", exc)
+            time.sleep(args.interval)
+    finally:
+        eng.dispose()
 
 
 if __name__ == "__main__":

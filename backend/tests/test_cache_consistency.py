@@ -118,7 +118,15 @@ def _isolated_pg_and_redis():
 
 def _seed(CSess, TSess):
     with CSess() as cdb:
-        app_rec = Application(name="CacheApp", slug=f"cache-{uuid4().hex[:6]}", owner_subject="admin", status="Active", type="Internal", enforcement_mode="Enforced")
+        app_rec = Application(
+            name="CacheApp",
+            slug=f"cache-{uuid4().hex[:6]}",
+            owner_subject="admin",
+            status="Active",
+            type="Internal",
+            enforcement_mode="Enforced",
+            auth_config={"jwtIssuer": "https://idp.example.test", "jwtAudience": "cache-api", "clientId": "ui"},
+        )
         cdb.add(app_rec)
         cdb.commit()
         app_id = app_rec.id
@@ -151,7 +159,7 @@ def _decide(client: TestClient, app_id: str, scope: str = ""):
 def test_full_cache_consistency_matrix_real_pg_and_redis(monkeypatch):
     with _isolated_pg_and_redis() as (CSess, TSess, real_cache):
         app_id, user_id, role_id, perm_id, grp_id, ra_id, ur_id, res_id, act_id = _seed(CSess, TSess)
-        actor = Principal(subject="u-cache-1", email="cache@example.test", client_id="ui", platform_admin=False, claims={"iss": "https://idp.example.test", "application_id": app_id, "scope": "openid read:docs"})
+        actor = Principal(subject="u-cache-1", email="cache@example.test", client_id="ui", platform_admin=False, claims={"iss": "https://idp.example.test", "aud": "cache-api", "application_id": app_id, "scope": "openid read:docs"})
 
         @contextmanager
         def fake_tdb(_aid, _c):
@@ -378,7 +386,7 @@ def test_pg_triggers_direct_sql_bulk_dml_cascades_and_shared_idp(monkeypatch):
 
     with _isolated_pg_and_redis() as (CSess, TSess, real_cache):
         app_id, user_id, role_id, perm_id, grp_id, ra_id, ur_id, res_id, act_id = _seed(CSess, TSess)
-        actor = Principal(subject="u-cache-1", email="cache@example.test", client_id="ui", platform_admin=False, claims={"iss": "https://idp.example.test", "application_id": app_id, "scope": "openid"})
+        actor = Principal(subject="u-cache-1", email="cache@example.test", client_id="ui", platform_admin=False, claims={"iss": "https://idp.example.test", "aud": "cache-api", "application_id": app_id, "scope": "openid"})
 
         @contextmanager
         def fake_tdb(_aid, _c):

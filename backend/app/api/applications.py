@@ -311,7 +311,9 @@ def create_application(body: ApplicationCreate, central: Session = Depends(get_c
             for _ in range(60):
                 central.expire(provisioned)
                 current = central.get(ApplicationDatabase, provisioned.id)
-                if current and current.status in {"Ready", "Failed"}:
+                if current and current.status == "Failed":
+                    raise HTTPException(status_code=503, detail="Isolated database provisioning failed; retry queued safely without deleting existing data")
+                if current and current.status == "Ready":
                     break
                 time.sleep(0.25)
     except HTTPException:

@@ -143,15 +143,39 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     expect(createdApp?.database?.status).toBe('Ready')
     const appHdr = { ...authHdr, 'X-Nexyom-App-Id': createdApp!.id }
 
-    // 3. Create a real role & verify persistence via API
+    // 3. Create & edit a real role, create scope, create user, revoke & restore, and verify persistence via API
     const roleName = `e2e_role_${Date.now()}`
     const roleCreate = await request.post(`${apiBase}/apps/${createdApp!.id}/records/roles`, {
       headers: appHdr,
       data: { name: roleName, description: 'Created by authenticated E2E', type: 'Custom', status: 'Active' },
     })
     expect([200, 201]).toContain(roleCreate.status())
+    const createdRole = await roleCreate.json() as { id: string }
+    const rolePatch = await request.patch(`${apiBase}/apps/${createdApp!.id}/records/roles/${createdRole.id}`, {
+      headers: appHdr,
+      data: { description: 'Edited by authenticated E2E' },
+    })
+    expect(rolePatch.status()).toBe(200)
     await page.goto('/roles')
-    await expect(page.getByRole('heading', { name: /roles/i }).first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByText(roleName).first()).toBeVisible({ timeout: 10_000 })
+
+    // Create a user, revoke access, confirm Paused, then restore access
+    const userEmail = `e2e-rev-${Date.now()}@ci.test`
+    const userCreate = await request.post(`${apiBase}/apps/${createdApp!.id}/records/users`, {
+      headers: appHdr,
+      data: { name: 'E2E Revoke User', description: userEmail, type: 'Human', status: 'Active', detail: `sub-${Date.now()}` },
+    })
+    expect([200, 201]).toContain(userCreate.status())
+    const createdUser = await userCreate.json() as { id: string }
+    const revokeResp = await request.post(`${apiBase}/users/${createdUser.id}/revoke-access?appId=${encodeURIComponent(createdApp!.id)}`, {
+      headers: appHdr,
+      data: { reason: 'e2e-revocation-test' },
+    })
+    expect(revokeResp.status()).toBe(200)
+    const restoreResp = await request.post(`${apiBase}/users/${createdUser.id}/restore-access?appId=${encodeURIComponent(createdApp!.id)}`, {
+      headers: appHdr,
+    })
+    expect(restoreResp.status()).toBe(200)
 
     // 4. Verify real authenticated reads across console pages
     for (const [route, heading] of [

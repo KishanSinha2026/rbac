@@ -87,7 +87,7 @@ def test_multi_app_provai_and_nexyomai_isolation(monkeypatch):
 
     settings = get_settings()
     base_dir = Path(__file__).resolve().parents[1]
-    base_url = make_url(settings.central_database_url)
+    base_url = make_url(settings.postgres_admin_url)
     c_name = f"nexyom_ma_c_{uuid4().hex[:8]}"
     c_url = base_url.set(database=c_name).render_as_string(hide_password=False)
     admin_eng = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
@@ -113,7 +113,7 @@ def test_multi_app_provai_and_nexyomai_isolation(monkeypatch):
                 status="Active",
                 type="Internal",
                 enforcement_mode="Enforced",
-                auth_config={"clientId": "provai-oidc-client", "jwtIssuer": "https://shared.idp.example"},
+                auth_config={"clientId": "provai-oidc-client", "jwtIssuer": "https://shared.idp.example", "jwtAudience": "provai-api"},
             )
             nexyomai = Application(
                 name="nexyomAI",
@@ -122,7 +122,7 @@ def test_multi_app_provai_and_nexyomai_isolation(monkeypatch):
                 status="Active",
                 type="Internal",
                 enforcement_mode="Enforced",
-                auth_config={"clientId": "nexyomai-oidc-client", "jwtIssuer": "https://shared.idp.example"},
+                auth_config={"clientId": "nexyomai-oidc-client", "jwtIssuer": "https://shared.idp.example", "jwtAudience": "nexyomai-api"},
             )
             cdb.add_all([provai, nexyomai])
             cdb.flush()
@@ -158,7 +158,7 @@ def test_multi_app_provai_and_nexyomai_isolation(monkeypatch):
 
             # Standard OIDC server-side binding (NO proprietary application_id claim!)
             with CSess() as cdb:
-                oidc_provai = Principal(subject="u-shared", email="shared@corp.example", client_id="provai-oidc-client", platform_admin=False, claims={"iss": "https://shared.idp.example", "azp": "provai-oidc-client"})
+                oidc_provai = Principal(subject="u-shared", email="shared@corp.example", client_id="provai-oidc-client", platform_admin=False, claims={"iss": "https://shared.idp.example", "aud": "provai-api", "azp": "provai-oidc-client"})
                 require_tenant_access(provai_id, oidc_provai, central=cdb)
                 with pytest.raises(HTTPException) as exc:
                     require_tenant_access(nexyomai_id, oidc_provai, central=cdb)
@@ -255,7 +255,9 @@ def test_multi_app_provai_and_nexyomai_isolation(monkeypatch):
                 monkeypatch.setattr(tenants.command, "upgrade", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("migration failed")))
                 with pytest.raises(RuntimeError):
                     tenants.provision_database(bad_app, cdb)
-                assert cdb.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == bad_app.id)) is None
+                failed_rec = cdb.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == bad_app.id))
+                assert failed_rec is not None and failed_rec.status == "Failed"
+                created_dbs.append(failed_rec.database_name)
                 cdb.rollback()
         finally:
             p_eng.dispose()
@@ -472,7 +474,7 @@ def test_isolated_dynamic_provisioning_queue_and_restricted_grants(monkeypatch):
     if not settings.postgres_admin_url or "sqlite" in settings.postgres_admin_url:
         pytest.skip("PostgreSQL required")
     base_dir = Path(__file__).resolve().parents[1]
-    base_url = make_url(settings.central_database_url)
+    base_url = make_url(settings.postgres_admin_url)
     c_name = f"nexyom_prov_c_{uuid4().hex[:8]}"
     c_url = base_url.set(database=c_name).render_as_string(hide_password=False)
     admin_eng = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
@@ -509,7 +511,7 @@ def test_isolated_dynamic_provisioning_queue_and_restricted_grants(monkeypatch):
             cs.commit()
 
             # 2. Isolated privileged worker provisions, migrates, applies restricted grants & verifies.
-            monkeypatch.setenv("POSTGRES_ADMIN_URL", str(admin_eng.url))
+            monkeypatch.setenv("POSTGRES_ADMIN_URL", admin_eng.url.render_as_string(hide_password=False))
             get_settings.cache_clear()
             out1 = tenants.provision_pending_database(a1.id, cs)
             out2 = tenants.provision_pending_database(a2.id, cs)
@@ -530,12 +532,37 @@ def test_isolated_dynamic_provisioning_queue_and_restricted_grants(monkeypatch):
                 with admin_eng.connect() as conn:
                     d1_eng = create_engine(make_url(c_url).set(database=r1.database_name).render_as_string(hide_password=False))
                     try:
-                        tenants._apply_restricted_runtime_grants(str(d1_eng.url), "nexyom_app_runtime")
+                        tenants._apply_restricted_runtime_grants(d1_eng.url.render_as_string(hide_password=False), "nexyom_app_runtime")
                         with d1_eng.connect() as dconn:
                             assert dconn.execute(text("SELECT has_table_privilege('nexyom_app_runtime', 'public.audit_events', 'UPDATE')")).scalar() is False
                             assert dconn.execute(text("SELECT has_table_privilege('nexyom_app_runtime', 'public.audit_events', 'DELETE')")).scalar() is False
                     finally:
                         d1_eng.dispose()
+
+            # 5. Worker atomic claiming, cooldown backoff on Failed, and stale lease recovery.
+            import importlib.util
+            from datetime import datetime, timedelta, timezone
+            spec = importlib.util.spec_from_file_location("provision_worker", base_dir / "scripts" / "provision_worker.py")
+            pw = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pw)
+
+            rec2 = cs.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == a2.id))
+            # Recent Failed row MUST NOT hot-loop retry before cooldown expires.
+            rec2.status = "Failed"
+            rec2.updated_at = datetime.now(timezone.utc)
+            cs.commit()
+            assert pw.claim_pending_apps(cs, retry_cooldown_seconds=30) == []
+            # Cooled-down Failed row IS claimed once as Provisioning (cannot be double-claimed).
+            rec2.updated_at = datetime.now(timezone.utc) - timedelta(seconds=60)
+            cs.commit()
+            assert pw.claim_pending_apps(cs, retry_cooldown_seconds=30) == [a2.id]
+            cs.refresh(rec2)
+            assert rec2.status == "Provisioning"
+            assert pw.claim_pending_apps(cs, retry_cooldown_seconds=30) == []
+            # Abandoned Provisioning lease older than 5 minutes IS recovered.
+            rec2.updated_at = datetime.now(timezone.utc) - timedelta(seconds=400)
+            cs.commit()
+            assert pw.claim_pending_apps(cs, retry_cooldown_seconds=30) == [a2.id]
     finally:
         if old_c_env is None:
             os.environ.pop("CENTRAL_DATABASE_URL", None)

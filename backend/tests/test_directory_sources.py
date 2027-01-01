@@ -1032,3 +1032,54 @@ def test_directory_group_isolation_revoked_membership_and_empty_reconcile(monkey
         assert directory_api._pause_unselected_ldap_groups(ts, set(), complete=False, provider_id=pid_2, allow_empty=True) == 0
         assert ts.get(User, u2.id).status == "Active"
         assert ts.get(Group, g2.id).status == "Active"
+
+
+def test_legacy_directory_identities_survive_tenant_migration_isolated():
+    """Real PG migration verification: legacy User/Group/UserGroup/UserRole/UserIdentity survive tenant upgrade to head."""
+    import os
+    from pathlib import Path
+    from uuid import uuid4
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    if os.environ.get("NEXYOM_INTEGRATION") != "1" or not settings.postgres_admin_url or "sqlite" in settings.postgres_admin_url:
+        import pytest
+        pytest.skip("Set NEXYOM_INTEGRATION=1 with PostgreSQL for migration test")
+
+    base_dir = Path(__file__).resolve().parents[1]
+    base_url = make_url(settings.postgres_admin_url)
+    t_name = f"nexyom_dirmig_{uuid4().hex[:8]}"
+    t_url = base_url.set(database=t_name).render_as_string(hide_password=False)
+    admin_eng = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
+    t_eng = create_engine(t_url)
+    try:
+        with admin_eng.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{t_name}"'))
+        t_cfg = Config(str(base_dir / "alembic" / "tenant.ini"))
+        t_cfg.set_main_option("sqlalchemy.url", t_url.replace("%", "%%"))
+        # Upgrade to tenant_0016 (pre-nomenclature), insert legacy synced user/group/role/assignment, then upgrade to head.
+        command.upgrade(t_cfg, "tenant_0016")
+        with t_eng.begin() as conn:
+            conn.execute(text("INSERT INTO users (id, created_at, updated_at, name, description, status, type, config, tags, subject, email, external_source, deleted_in_source, access_revoked) VALUES ('u-leg-1', now(), now(), 'Legacy User', '', 'Active', 'Human', '{}', '[]', 'leg-sub-1', 'leg@corp.test', 'ldap', false, false)"))
+            conn.execute(text("INSERT INTO user_identities (id, created_at, updated_at, user_id, provider_alias, tenant_id, external_id, verified_at) VALUES ('ui-leg-1', now(), now(), 'u-leg-1', 'ldap', 'legacy-t', 'leg-sub-1', now())"))
+            conn.execute(text("INSERT INTO groups (id, created_at, updated_at, name, description, status, type, config, tags, external_id, external_source, is_default, deleted_in_source) VALUES ('g-leg-1', now(), now(), 'Legacy Eng', '', 'Active', 'Synced', '{}', '[]', 'g-ext-1', 'ldap', false, false)"))
+            conn.execute(text("INSERT INTO user_groups (id, created_at, updated_at, user_id, group_id) VALUES ('ug-leg-1', now(), now(), 'u-leg-1', 'g-leg-1')"))
+            conn.execute(text("INSERT INTO roles (id, created_at, updated_at, name, description, status, type, config, tags, scope_access_mode) VALUES ('r-leg-1', now(), now(), 'LegacyViewer', '', 'Active', 'Custom', '{}', '[]', 'global')"))
+            conn.execute(text("INSERT INTO user_roles (id, created_at, updated_at, user_id, role_id, assigned_by, status) VALUES ('ur-leg-1', now(), now(), 'u-leg-1', 'r-leg-1', 'admin', 'Active')"))
+        command.upgrade(t_cfg, "head")
+        with t_eng.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM users WHERE id = 'u-leg-1'")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM user_identities WHERE user_id = 'u-leg-1' AND provider_alias = 'ldap' AND external_id = 'leg-sub-1'")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM groups WHERE id = 'g-leg-1' AND external_id = 'g-ext-1'")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM user_groups WHERE user_id = 'u-leg-1' AND group_id = 'g-leg-1'")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM application_access_roles WHERE id = 'r-leg-1'")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM user_roles WHERE user_id = 'u-leg-1' AND role_id = 'r-leg-1'")).scalar() == 1
+    finally:
+        t_eng.dispose()
+        with admin_eng.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{t_name}" WITH (FORCE)'))
+        admin_eng.dispose()
