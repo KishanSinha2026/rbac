@@ -342,6 +342,11 @@ def test_lifecycle_revocation_outbox_recovery_and_isolation(monkeypatch):
                 asyncio.run(_check_loop_nonblocking())
 
                 # 11. SCIM DELETE + PATCH active=true MUST NOT reactivate administratively revoked user!
+                # Link uid_a to the SCIM connection first so cross-connection isolation allows the call to reach revocation protection.
+                with ASess() as db:
+                    if not db.scalar(select(UserIdentity).where(UserIdentity.user_id == uid_a, UserIdentity.provider_alias == "scim:s")):
+                        db.add(UserIdentity(user_id=uid_a, provider_alias="scim:s", external_id="u-life"))
+                        db.commit()
                 scim_actor = Principal(subject="scim:s", email=None, client_id="s", platform_admin=False, claims={"scope": "scim", "scim_provider_alias": "s", "application_id": app_a_id})
                 with CSess() as cdb:
                     scim_api.delete_scim_user(uid_a, x_nexyom_app_id=app_a_id, central=cdb, actor=scim_actor)
