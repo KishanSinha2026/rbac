@@ -109,16 +109,28 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
 
     const apiBase = process.env.E2E_API_URL || 'http://127.0.0.1:8000/api/v1'
     const pageErrors: string[] = []
+    const consoleErrors: string[] = []
     page.on('pageerror', err => pageErrors.push(String(err)))
+    page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()) })
 
     // 1. Login via real Keycloak OIDC redirect with PKCE S256
+    const baseUrl = (process.env.E2E_BASE_URL || 'http://127.0.0.1:3000').replace(/\/$/, '')
     await page.goto('/')
     await page.getByRole('button', { name: /keycloak|sign in with/i }).first().click()
     await page.locator('#username').waitFor({ state: 'visible', timeout: 15_000 })
     await page.locator('#username').fill(kcUser!)
     await page.locator('#password').fill(kcPass!)
     await page.locator('#kc-login').click()
-    await expect(page.getByText(/applications|dashboard|groups/i).first()).toBeVisible({ timeout: 20_000 })
+    await expect.poll(() => page.url().startsWith(baseUrl), {
+      timeout: 15_000,
+      message: `Expected redirect back to ${baseUrl} after Keycloak login`,
+    }).toBe(true)
+    try {
+      await expect(page.getByText(/applications|dashboard|groups/i).first()).toBeVisible({ timeout: 20_000 })
+    } catch (err) {
+      const alertText = await page.locator('[role="alert"]').first().textContent().catch(() => null)
+      throw new Error(`Post-login shell did not render (url=${page.url()}, alert=${JSON.stringify(alertText)}, consoleErrors=${JSON.stringify(consoleErrors)}, pageErrors=${JSON.stringify(pageErrors)}): ${String(err)}`)
+    }
 
     // Read real bearer token from sessionStorage for authenticated API persistence verification.
     const token = await page.evaluate(() => sessionStorage.getItem('nexyom-access-token') || '')
@@ -182,10 +194,10 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     for (const [route, heading] of [
       ['/permissions', /permissions/i],
       ['/scopes', /scopes/i],
-      ['/discovery', /discovery|api/i],
+      ['/api-discovery', /discovery|api/i],
       ['/groups', /groups/i],
       ['/users', /users/i],
-      ['/audit', /audit/i],
+      ['/audit-logs', /audit/i],
     ] as const) {
       await page.goto(route)
       await expect(page.getByRole('heading', { name: heading }).first()).toBeVisible({ timeout: 10_000 })

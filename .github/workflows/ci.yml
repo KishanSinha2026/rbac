@@ -185,11 +185,13 @@ jobs:
             -s name=api-aud -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper \
             -s 'config."included.custom.audience"=nexyom-access-api' \
             -s 'config."access.token.claim"=true' -s 'config."id.token.claim"=false'
-          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create users -r nexyom -s username=e2e-admin -s email=e2e-admin@ci.test -s emailVerified=true -s enabled=true
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create users -r nexyom -s username=e2e-admin -s firstName=E2E -s lastName=Admin -s email=e2e-admin@ci.test -s emailVerified=true -s enabled=true -s 'requiredActions=[]'
           docker exec kc-e2e /opt/keycloak/bin/kcadm.sh set-password -r nexyom --username e2e-admin --new-password "$E2E_KC_PASSWORD"
           docker exec kc-e2e /opt/keycloak/bin/kcadm.sh add-roles -r nexyom --uusername e2e-admin --rolename nexyom-platform-admin
-          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create users -r nexyom -s username=e2e-member -s email=e2e-member@ci.test -s emailVerified=true -s enabled=true
+          docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create users -r nexyom -s username=e2e-member -s firstName=E2E -s lastName=Member -s email=e2e-member@ci.test -s emailVerified=true -s enabled=true -s 'requiredActions=[]'
           docker exec kc-e2e /opt/keycloak/bin/kcadm.sh set-password -r nexyom --username e2e-member --new-password "$E2E_KC_MEMBER_PASSWORD"
+          # Sanity-check that e2e-admin is fully set up (no Keycloak 26 VERIFY_PROFILE block) without printing any token.
+          python3 -c 'import os,urllib.request,urllib.parse,json; data=urllib.parse.urlencode({"grant_type":"password","client_id":"nexyom-access-ui","username":os.environ["E2E_KC_USERNAME"],"password":os.environ["E2E_KC_PASSWORD"]}).encode(); resp=json.load(urllib.request.urlopen("http://127.0.0.1:8080/realms/nexyom/protocol/openid-connect/token", data=data)); import base64; claims=json.loads(base64.urlsafe_b64decode(resp["access_token"].split(".")[1]+"==")); aud=claims.get("aud"); auds=[aud] if isinstance(aud,str) else (aud or []); roles=(claims.get("realm_access") or {}).get("roles") or []; assert "nexyom-access-api" in auds, f"Missing aud: {auds}"; assert "nexyom-platform-admin" in roles, f"Missing role: {roles}"; print("Keycloak e2e-admin token sanity check OK")'
       - name: Start isolated provisioner worker and restricted API server
         working-directory: backend
         run: |
@@ -213,8 +215,6 @@ jobs:
             --build-arg VITE_KEYCLOAK_REALM=nexyom \
             --build-arg VITE_KEYCLOAK_CLIENT_ID=nexyom-access-ui \
             -t nexyom-web-e2e .
-          docker run -d --name nexyom-web-e2e --rm --network host -p 127.0.0.1:3000:80 nexyom-web-e2e || true
-          docker rm -f nexyom-web-e2e >/dev/null 2>&1 || true
           docker run -d --name nexyom-web-e2e --rm -p 127.0.0.1:3000:80 nexyom-web-e2e
           trap "docker stop nexyom-web-e2e kc-e2e || true" EXIT
           for i in $(seq 1 30); do
