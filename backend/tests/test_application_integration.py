@@ -441,6 +441,11 @@ def test_keycloak_ldap_login_passes_resolved_ldap_provider_alias(monkeypatch):
         resolve_ldap_provider_alias(_LinkedCentral([ldap_idp, ldap_idp_2], [ldap_idp.id, ldap_idp_2.id]), app_id=app.id)
     assert ambig_exc.value.status_code == 409
 
+    # Sole active linked LDAP provider with a mismatched supplied alias MUST fail closed (403).
+    with pytest.raises(HTTPException) as mismatch_exc:
+        resolve_ldap_provider_alias(_LinkedCentral([ldap_idp], [ldap_idp.id]), app_id=app.id, idp_alias="wrong-broker")
+    assert mismatch_exc.value.status_code == 403
+
     # Self-provisioning Keycloak login carrying ad_object_guid forwards resolved `ldap:<idp_id>`.
     guid = "12345678-1234-5678-1234-567812345678"
     captured = {}

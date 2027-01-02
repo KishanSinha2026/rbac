@@ -205,8 +205,9 @@ def resolve_ldap_provider_alias(
             if str(getattr(r, "alias", "") or "").strip().lower() == clean_alias
             or str(getattr(r, "id", "") or "").strip().lower() == clean_alias
         ]
-        if exact:
-            active_matches = exact
+        if not exact:
+            raise HTTPException(status_code=403, detail="Identity provider alias does not match an authorized active LDAP provider")
+        active_matches = exact
 
     if len(active_matches) > 1:
         raise HTTPException(status_code=409, detail="Ambiguous LDAP directory provider connections; administrator reconciliation required")
