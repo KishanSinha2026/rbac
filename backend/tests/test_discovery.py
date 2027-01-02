@@ -23,10 +23,21 @@ def _setup_db():
 
 
 class _FakeResp:
-    def __init__(self, status_code: int, payload: dict, content: bytes = b"{}"):
+    def __init__(self, status_code: int, payload: dict, content: bytes | None = None):
+        import json as _json
         self.status_code = status_code
         self._payload = payload
-        self.content = content
+        self.headers = {}
+        self.content = content if content is not None else _json.dumps(payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def iter_bytes(self):
+        yield self.content
 
     def json(self):
         return self._payload
@@ -43,6 +54,9 @@ class _FakeClient:
         return False
 
     def get(self, url, headers=None):
+        return self.response
+
+    def stream(self, method, url, headers=None):
         return self.response
 
 
@@ -176,6 +190,8 @@ def test_bulk_mapping_is_atomic_and_application_scoped(monkeypatch):
 
     monkeypatch.setattr(discovery, "tenant_db", scoped_db)
     monkeypatch.setattr(discovery, "resolve_app_id", lambda app_id, central: app_id)
+    monkeypatch.setattr("app.services.tenants.resolve_request_app_id", lambda *a, **kw: kw.get("explicit_app_id") or "app-a")
+    monkeypatch.setattr("app.core.security.require_tenant_access", lambda *a, **kw: None)
     monkeypatch.setattr(discovery.cache, "invalidate_app", invalidations.append)
     actor = Principal(subject="admin", email=None, client_id=None, platform_admin=True, claims={})
     app.dependency_overrides[require_admin] = lambda: actor
@@ -209,6 +225,69 @@ def test_bulk_mapping_is_atomic_and_application_scoped(monkeypatch):
         duplicates = client.post("/api/v1/endpoints/bulk-map", json={"appId":"app-a", "ids":[third.id, third.id], "resource":"Orders", "action":"read"})
         assert duplicates.status_code == 422
         assert db.get(ResourceEndpoint, third.id).resource_action_id is None
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+
+
+def test_endpoints_pagination_over_400_and_url_streaming_security(monkeypatch):
+    from app.core.url_validation import validate_http_url
+    from app.services import tenants as tenants_svc
+    import pytest
+
+    # 1. IPv4-mapped IPv6 metadata address MUST be blocked
+    with pytest.raises(ValueError):
+        validate_http_url("http://[::ffff:169.254.169.254]/latest/meta-data/", "OpenAPI")
+
+    # 2. Pagination over 420 endpoints returns accurate X-Total-Count and zero duplicates across pages
+    engine = create_engine("sqlite+pysqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(engine)
+    db = Session(engine, expire_on_commit=False)
+    for i in range(420):
+        db.add(ResourceEndpoint(method="GET", path=f"/api/items/{i:04d}", operation=f"Item {i}", source="openapi", sync_status="Active"))
+    db.commit()
+
+    @contextmanager
+    def scoped_db(app_id, central):
+        yield db
+
+    monkeypatch.setattr(discovery, "tenant_db", scoped_db)
+    monkeypatch.setattr(tenants_svc, "resolve_request_app_id", lambda *a, **kw: "app-a")
+    monkeypatch.setattr("app.core.security.require_tenant_access", lambda *a, **kw: None)
+    app.dependency_overrides[require_admin] = lambda: Principal(subject="admin", email=None, client_id=None, platform_admin=True, claims={})
+    app.dependency_overrides[get_central_db] = lambda: db
+    try:
+        client = TestClient(app)
+        seen_ids = set()
+        for page in range(1, 6):
+            r = client.get("/api/v1/endpoints", params={"appId": "app-a", "page": page, "page_size": 100})
+            assert r.status_code == 200
+            assert r.headers.get("X-Total-Count") == "420"
+            items = r.json()
+            for it in items:
+                assert it["id"] not in seen_ids
+                seen_ids.add(it["id"])
+        assert len(seen_ids) == 420
+
+        # 3. Streaming OpenAPI download aborts with 413 when body exceeds 5 MB
+        class _OversizedStream:
+            status_code = 200
+            headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def iter_bytes(self):
+                for _ in range(10):
+                    yield b"x" * (1024 * 1024)
+
+        class _FakeClient:
+            def __init__(self, **kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def stream(self, *a, **kw): return _OversizedStream()
+
+        monkeypatch.setattr(discovery.httpx, "Client", _FakeClient)
+        big = client.post("/api/v1/endpoints/import-url", json={"appId": "app-a", "url": "https://example.com/openapi.json"})
+        assert big.status_code == 413
     finally:
         app.dependency_overrides.clear()
         db.close()

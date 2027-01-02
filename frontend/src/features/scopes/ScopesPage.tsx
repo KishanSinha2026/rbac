@@ -857,7 +857,7 @@ export function ScopesPage() {
                   {rsaQ.data.resourceActions.map(ra => (
                     <tr key={ra.resourceActionId} className="border-t border-slate-100 text-xs dark:border-slate-700">
                       <td className="px-4 py-2.5 font-mono font-semibold">{ra.resource}:{ra.action}</td>
-                      {rsaQ.data!.scopes.map(s => {
+                      {rsaQ.data.scopes.map(s => {
                         const checked = ra.allowedScopeIds.includes(s.id)
                         return (
                           <td key={s.id} className="px-4 py-2.5 text-center">

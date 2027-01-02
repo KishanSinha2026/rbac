@@ -194,9 +194,10 @@ export function IntegrationValidationPanel() {
     onSuccess: result => { setProbeToken(''); qc.invalidateQueries({ queryKey: ['application-validation'] }); qc.invalidateQueries({ queryKey: ['enforcement'] }); showToast(result.reason) },
     onError: (error: Error) => { setProbeToken(''); showToast(error.message) },
   })
+  if (!activeAppId) return <ErrorState message="Select an application workspace first." retry={() => query.refetch()} />
   if (query.isLoading) return <Loading />
-  if (query.isError) return <ErrorState message={query.error.message} retry={() => query.refetch()} />
-  const data = query.data!
+  if (query.isError || !query.data) return <ErrorState message={query.error?.message || 'Validation evidence could not be loaded.'} retry={() => query.refetch()} />
+  const data = query.data
   return <section className="surface space-y-4 rounded-lg p-6">
     <div className="flex items-center justify-between"><h2 className="text-sm font-bold">Independent integration validation</h2><Badge tone={data.ready ? 'success' : 'warning'}>{data.ready ? 'Ready for enforcement' : 'Runtime evidence incomplete'}</Badge></div>
     <p className="text-xs muted">Configuration saved: {data.configurationComplete ? 'Yes' : 'No'} · Connected app deployment verified: {data.deployed ? 'Yes' : 'No'}. Backend health never counts as SSO or authorization success.</p>

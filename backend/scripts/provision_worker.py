@@ -53,6 +53,7 @@ def _run_startup_migrations(SessionLocal) -> None:
     central_url = _privileged_central_url()
     ini_path = Path(__file__).resolve().parents[1] / "alembic.ini"
     cfg = Config(str(ini_path))
+    cfg.attributes["sqlalchemy_url"] = central_url
     cfg.set_main_option("sqlalchemy.url", central_url.replace("%", "%%"))
     log.info("Running central Alembic upgrade head")
     command.upgrade(cfg, "head")
@@ -163,9 +164,14 @@ def main() -> int:
             return 0
 
         log.info("Provisioning worker active (polling every %.1fs)", args.interval)
+        heartbeat_path = Path("/tmp/provisioner.heartbeat")
         while True:
             try:
                 process_once(SessionLocal)
+                try:
+                    heartbeat_path.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+                except OSError:
+                    pass
             except Exception as exc:
                 log.exception("Provisioning poll error: %s", exc)
             time.sleep(args.interval)

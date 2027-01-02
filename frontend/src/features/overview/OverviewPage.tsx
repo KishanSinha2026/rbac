@@ -27,12 +27,12 @@ export function OverviewPage() {
   }
 
   if (summary.isLoading || setup.isLoading || metrics.isLoading || audit.isLoading) return <Loading />
-  if (summary.isError || setup.isError || metrics.isError || audit.isError) {
+  if (summary.isError || setup.isError || metrics.isError || audit.isError || !summary.data || !setup.data) {
     return <ErrorState message="The overview could not be loaded." retry={() => { summary.refetch(); setup.refetch(); metrics.refetch(); audit.refetch() }} />
   }
 
-  const s = summary.data!
-  const w = setup.data!
+  const s = summary.data
+  const w = setup.data
   const points = metrics.data || []
   const total = points.reduce((sum, p) => sum + p.allow + p.deny, 0)
 

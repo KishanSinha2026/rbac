@@ -219,3 +219,57 @@ def test_runtime_probe_checks_real_allow_deny_and_cross_scope(monkeypatch):
     )
     assert denied["status"] == "Failed"
     assert "no new RBAC decision" in denied["reason"]
+
+
+def test_save_authorization_generate_and_zip_download_no_secrets(monkeypatch):
+    import io, zipfile
+    app = _app()
+    app.auth_config = {"clientId": "app-client-a", "jwtIssuer": "https://sso.example.test/realms/a", "jwtAudience": "app-api-a"}
+    central = SimpleNamespace(add=lambda *_: None, commit=lambda: None)
+    monkeypatch.setattr(application_integration, "resolve_target_application", lambda *args, **kwargs: app)
+    monkeypatch.setattr(application_integration, "encrypt", lambda secret: "enc:" + secret)
+
+    saved = application_integration.save_authorization(
+        application_integration.AuthorizationWrite(
+            integrationMethod="Middleware",
+            rbacApiUrl="https://rbac.example.test/api/v1",
+            trustedScopeSource="resource-resolver",
+            resolverUrl="https://app.example.test/internal/resolve-scope",
+            resolverAuthToken="super-secret-resolver-tok",
+            failClosed=True,
+        ),
+        central=central,
+        actor=_admin(),
+    )
+    assert saved["appId"] == app.id
+    assert saved["hasResolverToken"] is True
+    assert "super-secret-resolver-tok" not in str(saved)
+    assert saved["decisionEndpoint"] == "https://rbac.example.test/api/v1/decisions"
+
+    kit = application_integration.generate_integration_kit(central=central, actor=_admin())
+    assert kit["applicationId"] == app.id
+    assert "super-secret-resolver-tok" not in str(kit)
+
+    resp = application_integration.download_integration_kit_zip(mode="all", ui=False, central=central, actor=_admin())
+    assert resp.status_code == 200
+    zf = zipfile.ZipFile(io.BytesIO(resp.body))
+    names = zf.namelist()
+    assert not any(n.endswith(".env") or "/.env" in n for n in names)
+    combined = "".join(zf.read(n).decode("utf-8", errors="ignore") for n in names if n.endswith((".md", ".example", ".py")))
+    assert "super-secret-resolver-tok" not in combined
+    assert app.id in combined
+
+
+def test_alembic_ini_has_no_hardcoded_dev_url_and_precedence():
+    from pathlib import Path
+    from alembic.config import Config
+    import importlib.util
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    ini_text = (backend_dir / "alembic.ini").read_text(encoding="utf-8")
+    assert "nexyom_dev_only" not in ini_text
+    assert "localhost:5432" not in ini_text
+    spec = importlib.util.spec_from_file_location("central_env_check", backend_dir / "alembic" / "central" / "env.py")
+    src = (backend_dir / "alembic" / "central" / "env.py").read_text(encoding="utf-8")
+    assert "def _resolve_central_migration_url" in src
+    assert 'cfg.attributes.get("sqlalchemy_url")' in src

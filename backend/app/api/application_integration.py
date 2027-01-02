@@ -198,9 +198,7 @@ def save_authentication(body: AuthenticationWrite, request: Request = None, appI
     return {**app.auth_config, "hasClientSecret": bool(app.encrypted_auth_client_secret), "configured": True}
 
 
-@router.get("/authorization")
-def get_authorization(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
+def _serialize_authorization(app) -> dict:
     raw = dict(app.authorization_config or {})
     has_resolver_token = bool(raw.pop("encryptedResolverToken", None))
     raw.pop("resolverAuthToken", None)
@@ -208,6 +206,12 @@ def get_authorization(request: Request = None, appId: str | None = None, central
             **raw, "hasResolverToken": has_resolver_token, "failClosed": True, "appId": app.id,
             "configured": bool(raw.get("rbacApiUrl")),
             "decisionEndpoint": f"{raw.get('rbacApiUrl', '').rstrip('/')}/decisions" if raw.get("rbacApiUrl") else ""}
+
+
+@router.get("/authorization")
+def get_authorization(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
+    return _serialize_authorization(app)
 
 
 @router.put("/authorization")
@@ -237,7 +241,7 @@ def save_authorization(body: AuthorizationWrite, request: Request = None, appId:
     central.add(PlatformAuditLog(actor_subject=actor.subject, action="application:authorization-update", target=app.id,
                                  result="Changed", metadata_json={"integrationMethod": body.integrationMethod, "scopeSource": body.trustedScopeSource, "hasResolverUrl": bool(body.resolverUrl), "requireGatewaySignature": body.requireGatewaySignature}))
     central.commit()
-    return get_authorization(central, actor)
+    return _serialize_authorization(app)
 
 
 @router.get("/validation")
@@ -667,8 +671,8 @@ def require_permission(resource: str, action: str, scope_from_server=lambda requ
 
 @router.post("/integration-kit/generate")
 def generate_integration_kit(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    kit = integration_kit(central, actor)
     app = resolve_target_application(request, central, actor, explicit_app_id=appId)
+    kit = integration_kit(request=request, appId=app.id, central=central, actor=actor)
     _record(app, "kit", True, f"Generated {len(kit['files'])} integration files for {kit['framework']}", central, actor.subject)
     return kit
 
@@ -707,8 +711,8 @@ def download_integration_kit_zip(
     actor: Principal = Depends(require_admin),
 ):
     """Bundle integration kit files + RBAC backend API (and optional Console UI) into a clean secret-free ZIP."""
-    kit = integration_kit(central, actor)
     app = resolve_target_application(request, central, actor, explicit_app_id=appId)
+    kit = integration_kit(request=request, appId=app.id, central=central, actor=actor)
     gateway_files = {"apisix.gateway.example.yaml", "nexyom.env.example", "INTEGRATION.md"}
     direct_files = {k for k in kit["files"].keys() if k != "apisix.gateway.example.yaml"}
     selected = (

@@ -256,6 +256,7 @@ def provision_pending_database(app_id: str, db: Session) -> dict:
                 migration_url = _tenant_migration_url(name)
                 ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
                 config = Config(str(ini_path))
+                config.attributes["sqlalchemy_url"] = migration_url
                 config.set_main_option("sqlalchemy.url", migration_url.replace("%", "%%"))
                 expected_head = resolve_tenant_migration_head(config)
 
@@ -265,7 +266,9 @@ def provision_pending_database(app_id: str, db: Session) -> dict:
                     is_restricted = bool(mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user)
                     if is_restricted:
                         _apply_restricted_runtime_grants(migration_url, settings.tenant_database_user)
-                    applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version") or expected_head
+                    applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version")
+                    if not applied_rev:
+                        raise RuntimeError("Unable to verify applied Alembic revision after upgrade")
                     _verify_runtime_db_access(runtime_url, settings.tenant_database_user, expect_restricted=is_restricted)
                 except Exception:
                     # Never drop an existing database on failure; mark Failed only if not already Ready.
@@ -478,7 +481,12 @@ def resolve_target_application(
 
 
 def upgrade_application_database(app: Application, central: Session) -> dict:
-    """Apply pending tenant Alembic migrations to one application's PostgreSQL database."""
+    """Apply pending tenant Alembic migrations to one application's PostgreSQL database.
+
+    When running inside the restricted FastAPI container (no privileged migration/admin credentials),
+    enqueues the database as ``Pending`` for the isolated privileged ``provision_worker`` instead of
+    executing DDL inside the API process.
+    """
     from pathlib import Path
     database = central.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == app.id))
     if not database:
@@ -486,6 +494,11 @@ def upgrade_application_database(app: Application, central: Session) -> dict:
         central.commit()
         return {"applicationId": app.id, "databaseName": database.database_name, "revision": database.migration_revision, "status": database.status}
     settings = get_settings()
+    has_privileged = bool(settings.postgres_admin_url or getattr(settings, "migration_db_user", "") or getattr(settings, "migration_database_url", ""))
+    if not has_privileged:
+        database.status = "Pending"
+        central.commit()
+        return {"applicationId": app.id, "databaseName": database.database_name, "revision": database.migration_revision, "status": "Pending"}
     central_db_name = make_url(settings.central_database_url).database
     stored_url = decrypt(database.encrypted_url)
     parsed = make_url(stored_url)
@@ -493,17 +506,38 @@ def upgrade_application_database(app: Application, central: Session) -> dict:
     version_table = "alembic_version_tenant" if parsed.database == central_db_name else "alembic_version"
     ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
     config = Config(str(ini_path))
+    config.attributes["sqlalchemy_url"] = target_url
     config.set_main_option("sqlalchemy.url", target_url.replace("%", "%%"))
     expected_head = resolve_tenant_migration_head(config)
-    command.upgrade(config, "head")
-    mig_user = getattr(settings, "migration_db_user", "") or ""
-    if mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user:
-        _apply_restricted_runtime_grants(target_url, settings.tenant_database_user)
-    applied_rev = get_applied_db_revision(target_url, version_table=version_table) or expected_head
-    database.migration_revision = applied_rev
-    database.status = "Ready" if applied_rev == expected_head else "Pending"
-    central.commit()
-    return {"applicationId": app.id, "databaseName": database.database_name, "revision": applied_rev, "expectedHead": expected_head, "status": database.status}
+    lock_key = _provision_lock_id(app.id)
+    lock_eng = create_engine(settings.postgres_admin_url or target_url, isolation_level="AUTOCOMMIT")
+    try:
+        with lock_eng.connect() as lock_conn:
+            if not bool(lock_conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key}).scalar()):
+                return {"applicationId": app.id, "databaseName": database.database_name, "revision": database.migration_revision, "expectedHead": expected_head, "status": "Provisioning"}
+            try:
+                command.upgrade(config, "head")
+                mig_user = getattr(settings, "migration_db_user", "") or ""
+                if mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user:
+                    _apply_restricted_runtime_grants(target_url, settings.tenant_database_user)
+                applied_rev = get_applied_db_revision(target_url, version_table=version_table)
+                if not applied_rev:
+                    raise RuntimeError("Unable to verify applied Alembic revision after upgrade")
+                database.migration_revision = applied_rev
+                database.status = "Ready" if applied_rev == expected_head else "Pending"
+                central.commit()
+                return {"applicationId": app.id, "databaseName": database.database_name, "revision": applied_rev, "expectedHead": expected_head, "status": database.status}
+            except Exception:
+                central.rollback()
+                locked = central.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == app.id).with_for_update())
+                if locked:
+                    locked.status = "Failed"
+                    central.commit()
+                raise
+            finally:
+                lock_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
+    finally:
+        lock_eng.dispose()
 
 
 def upgrade_all_application_databases(central: Session) -> list[dict]:

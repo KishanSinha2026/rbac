@@ -77,9 +77,10 @@ export function ApplicationPage() {
     onError: (err: Error) => showToast(err.message),
   })
 
+  if (!activeAppId) return <ErrorState message="Select or register an application workspace before configuring application settings." retry={() => query.refetch()} />
   if (query.isLoading) return <Loading />
-  if (query.isError) return <ErrorState message={query.error.message} retry={() => query.refetch()} />
-  const app = query.data!
+  if (query.isError || !query.data) return <ErrorState message={query.error?.message || 'Application data could not be loaded.'} retry={() => query.refetch()} />
+  const app = query.data
   const workflow: { label: string; tab: Tab; complete: boolean; helpTitle: string; helpText: string; helpSteps: string[]; helpExample: string; helpTip?: string }[] = [
     {
       label: 'App connection',

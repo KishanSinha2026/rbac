@@ -78,6 +78,56 @@ def _single_user_id(links: list[UserIdentity], db: Session, actor: str, reason: 
     return next(iter(user_ids)) if user_ids else None
 
 
+def resolve_entra_provider_alias(
+    central: Session | None,
+    tenant_id: str | None,
+    *,
+    issuer: str | None = None,
+    app_id: str | None = None,
+) -> str:
+    """Resolve the exact server-side Entra provider_alias (`entra_id:<idp_id>`) from verified tenant/issuer.
+
+    Fails closed (HTTP 409) when multiple active Entra connections match the same tenant ambiguously.
+    Returns `"entra_id"` only when no active central connection matches (legacy single-connection mode).
+    """
+    eff_tid = (tenant_id or extract_entra_tenant_id(issuer) or "").strip()
+    if central is None or not eff_tid:
+        return "entra_id"
+    from app.models.central import ApplicationIdentityProvider, IdentityProvider
+
+    try:
+        rows = list(central.scalars(
+            select(IdentityProvider).where(
+                IdentityProvider.status == "Active",
+                IdentityProvider.type.ilike("%entra%"),
+            )
+        ).all())
+    except Exception:
+        return "entra_id"
+    if app_id:
+        try:
+            linked_ids = set(central.scalars(
+                select(ApplicationIdentityProvider.identity_provider_id).where(
+                    ApplicationIdentityProvider.application_id == app_id,
+                )
+            ).all())
+            if linked_ids:
+                rows = [r for r in rows if r.id in linked_ids]
+        except Exception:
+            pass
+    matched: list[IdentityProvider] = []
+    for row in rows:
+        cfg = row.config or {}
+        row_tid = str(cfg.get("tenantId") or "").strip() or (extract_entra_tenant_id(str(cfg.get("issuerUrl") or cfg.get("url") or "")) or "")
+        if row_tid and row_tid.lower() == eff_tid.lower():
+            matched.append(row)
+    if len(matched) > 1:
+        raise HTTPException(status_code=409, detail="Ambiguous Microsoft Entra ID provider connections for tenant; administrator reconciliation required")
+    if len(matched) == 1:
+        return f"entra_id:{matched[0].id}"
+    return "entra_id"
+
+
 def find_correlated_user(
     db: Session,
     subject: str,
@@ -100,19 +150,35 @@ def find_correlated_user(
 
     guid_uid = None
     if ad_guid:
-        guid_links = list(db.scalars(select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid)).all())
+        guid_q = select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid)
+        if norm_alias:
+            # Never silently match an AD objectGUID belonging to a different directory authority.
+            guid_q = guid_q.where((UserIdentity.provider_alias == norm_alias) | (UserIdentity.provider_alias.is_(None)))
+        if norm_tenant:
+            guid_q = guid_q.where((UserIdentity.tenant_id == norm_tenant) | (UserIdentity.tenant_id.is_(None)))
+        elif norm_issuer:
+            guid_q = guid_q.where((UserIdentity.issuer == norm_issuer) | (UserIdentity.issuer.is_(None)))
+        guid_links = list(db.scalars(guid_q).all())
         guid_uid = _single_user_id(guid_links, db, subject, "ad_object_guid", norm_issuer, norm_alias, norm_tenant)
 
     ext_uid = None
     if norm_ext and norm_alias:
-        ext_q = select(UserIdentity).where(
-            UserIdentity.provider_alias == norm_alias,
-            UserIdentity.external_id == norm_ext,
-        )
-        if norm_tenant:
-            ext_q = ext_q.where(UserIdentity.tenant_id == norm_tenant)
+        if norm_alias == "entra_id" and norm_tenant:
+            # Match both legacy `entra_id` and connection-scoped `entra_id:<idp_id>` strictly within verified tenant_id.
+            ext_q = select(UserIdentity).where(
+                ((UserIdentity.provider_alias == "entra_id") | (UserIdentity.provider_alias.like("entra_id:%"))),
+                UserIdentity.tenant_id == norm_tenant,
+                UserIdentity.external_id == norm_ext,
+            )
         else:
-            ext_q = ext_q.where(UserIdentity.tenant_id.is_(None))
+            ext_q = select(UserIdentity).where(
+                UserIdentity.provider_alias == norm_alias,
+                UserIdentity.external_id == norm_ext,
+            )
+            if norm_tenant:
+                ext_q = ext_q.where(UserIdentity.tenant_id == norm_tenant)
+            else:
+                ext_q = ext_q.where(UserIdentity.tenant_id.is_(None))
         ext_links = list(db.scalars(ext_q).all())
         ext_uid = _single_user_id(ext_links, db, subject, "provider+tenant+external_id", norm_issuer, norm_alias, norm_tenant)
     elif norm_ext and not norm_alias:
@@ -237,9 +303,23 @@ def link_verified_identity(
 
     if ad_guid:
         link = db.scalar(select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid))
-        if link and link.user_id != user.id:
-            _audit_identity_event(db, actor_subject, "identity:link-conflict", user.id, "Denied", "AD objectGUID already linked to another user", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
-            raise HTTPException(status_code=409, detail="Verified identity is already linked to another user")
-        if not link:
-            db.add(UserIdentity(user_id=user.id, ad_object_guid=ad_guid, verified_at=now))
+        if link:
+            if link.user_id != user.id:
+                _audit_identity_event(db, actor_subject, "identity:link-conflict", user.id, "Denied", "AD objectGUID already linked to another user", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+                raise HTTPException(status_code=409, detail="Verified identity is already linked to another user")
+            if norm_alias and link.provider_alias and link.provider_alias != norm_alias:
+                _audit_identity_event(db, actor_subject, "identity:link-conflict", user.id, "Denied", "AD objectGUID belongs to another directory authority", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+                raise HTTPException(status_code=409, detail="AD objectGUID belongs to another directory authority")
+            if norm_tenant and link.tenant_id and link.tenant_id != norm_tenant:
+                _audit_identity_event(db, actor_subject, "identity:link-conflict", user.id, "Denied", "AD objectGUID belongs to another tenant", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+                raise HTTPException(status_code=409, detail="AD objectGUID belongs to another tenant")
+        else:
+            db.add(UserIdentity(
+                user_id=user.id,
+                ad_object_guid=ad_guid,
+                provider_alias=norm_alias,
+                tenant_id=norm_tenant,
+                issuer=norm_issuer,
+                verified_at=now,
+            ))
             _audit_identity_event(db, actor_subject, "identity:linked", user.id, "Changed", "Linked ad_object_guid", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)

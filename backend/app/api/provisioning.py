@@ -209,11 +209,10 @@ def provision_on_login(body: LoginProvisionRequest | None = None, request: Reque
         raw_oid = str(actor.claims.get("oid") or "").strip() or None
         is_entra = bool(issuer and "login.microsoftonline.com" in issuer.lower())
         entra_oid = raw_oid if is_entra else None
-        from app.services.identity_correlation import extract_entra_tenant_id
+        from app.services.identity_correlation import extract_entra_tenant_id, resolve_entra_provider_alias
         entra_tid = (str(actor.claims.get("tid") or "").strip() or extract_entra_tenant_id(issuer)) if is_entra else None
-        # Keycloak-brokered tokens keep primary correlation strictly bound to verified Keycloak (iss, sub);
-        # upstream identity_provider is kept only as rule-matching metadata, never trusted for cross-provider merging.
-        corr_alias = "entra_id" if (entra_oid and entra_tid) else None
+        # Resolve exact server-side Entra connection ID (`entra_id:<idp_id>`) from verified tenant/issuer.
+        corr_alias = resolve_entra_provider_alias(central, entra_tid, issuer=issuer, app_id=app.id) if (entra_oid and entra_tid) else None
 
     with tenant_db(app.id, central) as db:
         return provision_user_on_login(

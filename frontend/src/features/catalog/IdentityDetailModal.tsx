@@ -11,15 +11,16 @@ type UserTab = 'overview'|'groups'|'roles'|'scoped'|'effective'|'activity'
 type GroupTab = 'overview'|'members'|'roles'|'scoped'|'effective'|'activity'
 
 export function UserDetailPanel({ userId, onChanged }: { userId: string; onChanged: () => void }) {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const qc = useQueryClient()
   const [tab, setTab] = useState<UserTab>('overview')
   const [scopeFilter, setScopeFilter] = useState('')
-  const q = useQuery({ queryKey: ['user-detail', userId, scopeFilter], queryFn: () => api.userDetail(userId, scopeFilter) })
+  const q = useQuery({ queryKey: ['user-detail', activeAppId, userId, scopeFilter], queryFn: () => api.userDetail(userId, scopeFilter), enabled: Boolean(activeAppId && userId) })
 
   const revokeAssign = useMutation({
     mutationFn: ({ kind, id }: { kind: string; id: string }) => api.revokeAssignment(kind, id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['user-detail', userId] }); onChanged(); showToast('Assignment revoked') },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['user-detail', activeAppId, userId] }); onChanged(); showToast('Assignment revoked') },
     onError: (e: Error) => showToast(e.message),
   })
 
@@ -169,11 +170,12 @@ export function UserDetailPanel({ userId, onChanged }: { userId: string; onChang
 }
 
 export function GroupDetailPanel({ groupId, onChanged }: { groupId: string; onChanged: () => void }) {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const qc = useQueryClient()
   const [tab, setTab] = useState<GroupTab>('overview')
   const [newUserIds, setNewUserIds] = useState<string[]>([])
-  const q = useQuery({ queryKey: ['group-detail', groupId], queryFn: () => api.groupDetail(groupId) })
+  const q = useQuery({ queryKey: ['group-detail', activeAppId, groupId], queryFn: () => api.groupDetail(groupId), enabled: Boolean(activeAppId && groupId) })
 
   const addMember = useMutation({
     mutationFn: async () => {

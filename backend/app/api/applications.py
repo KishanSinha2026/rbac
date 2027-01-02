@@ -343,14 +343,21 @@ def create_application(body: ApplicationCreate, central: Session = Depends(get_c
 
 @router.post("/migrate-all")
 def migrate_all_applications(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    """Apply pending tenant Alembic migrations across all registered application databases."""
-    results = upgrade_all_application_databases(central)
+    """Queue or apply pending tenant Alembic migrations across all registered application databases."""
+    try:
+        results = upgrade_all_application_databases(central)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception("Migrate-all failed: %s", exc)
+        raise HTTPException(status_code=503, detail="Database migration failed. Check server logs for details.") from exc
     central.add(PlatformAuditLog(
         actor_subject=actor.subject,
         action="application:migrate-all",
         target="all",
         result="Changed",
-        metadata_json={"count": len(results)},
+        metadata_json={"count": len(results), "statuses": [r.get("status") for r in results]},
     ))
     central.commit()
     return {"results": results}
@@ -456,10 +463,18 @@ def activate_application(app_id: str, central: Session = Depends(get_central_db)
 @router.post("/{app_id}/migrate")
 def migrate_application(app_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     resolved = resolve_app_id(app_id, central)
+    require_tenant_access(resolved, actor, central=central)
     app = central.get(Application, resolved)
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
-    result = upgrade_application_database(app, central)
+    try:
+        result = upgrade_application_database(app, central)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception("Migration failed for app=%s: %s", app.id, exc)
+        raise HTTPException(status_code=503, detail="Database migration failed. Check server logs for details.") from exc
     central.add(PlatformAuditLog(
         actor_subject=actor.subject,
         action="application:migrate",

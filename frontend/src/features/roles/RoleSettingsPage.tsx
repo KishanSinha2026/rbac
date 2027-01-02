@@ -86,6 +86,13 @@ export function RoleSettingsPage() {
   const [permFilter, setPermFilter] = useState<'all'|'selected'|'unselected'>('all')
   const [collapsedModules, setCollapsedModules] = useState<Record<string, boolean>>({})
 
+  // Reset selection and draft state whenever the active application workspace changes.
+  useEffect(() => {
+    setSelectedRoleId('')
+    setDirty(false)
+    setConfirmSaveOpen(false)
+  }, [activeAppId])
+
   useEffect(() => {
     if (!selectedRoleId && matrixQ.data?.roles.length) {
       setSelectedRoleId(matrixQ.data.roles[0].id)
@@ -93,19 +100,19 @@ export function RoleSettingsPage() {
   }, [matrixQ.data, selectedRoleId])
 
   const detailQ = useQuery({
-    queryKey: ['role-detail', selectedRoleId],
+    queryKey: ['role-detail', activeAppId, selectedRoleId],
     queryFn: () => api.roleDetail(selectedRoleId),
-    enabled: !!selectedRoleId,
+    enabled: Boolean(activeAppId) && !!selectedRoleId,
   })
 
   const impactQ = useQuery({
-    queryKey: ['role-impact-preview', selectedRoleId, draftScopeMode, draftScopeIds.join(','), draftPerms.join(',')],
+    queryKey: ['role-impact-preview', activeAppId, selectedRoleId, draftScopeMode, draftScopeIds.join(','), draftPerms.join(',')],
     queryFn: () => api.previewRoleImpact(selectedRoleId, {
       scopeAccessMode: draftScopeMode,
       scopeIds: draftScopeIds,
       permissions: draftPerms,
     }),
-    enabled: confirmSaveOpen && !!selectedRoleId,
+    enabled: Boolean(activeAppId) && confirmSaveOpen && !!selectedRoleId,
   })
 
   // Hydrate draft whenever a role loads

@@ -1079,13 +1079,15 @@ def test_legacy_directory_identities_survive_tenant_migration_isolated():
             assert conn.execute(text("SELECT count(*) FROM application_access_roles WHERE id = 'r-leg-1'")).scalar() == 1
             assert conn.execute(text("SELECT count(*) FROM user_roles WHERE user_id = 'u-leg-1' AND role_id = 'r-leg-1'")).scalar() == 1
 
-        # Verify subsequent directory resync and login correlation against migrated legacy records.
+        # Verify real provider-scoped resynchronization, Entra login correlation, idempotency, and cross-provider isolation.
         from datetime import datetime, timezone
         from sqlalchemy.orm import sessionmaker
-        from app.api.directory import _find_or_create_external_group
-        from app.services.identity_correlation import find_correlated_user
+        from app.api.directory import _conn_key, _find_or_create_external_group, sync_selected_groups
+        from app.services.identity_correlation import find_correlated_user, link_verified_identity
+        from app.models.tenant import User
         TSess = sessionmaker(bind=t_eng, expire_on_commit=False)
         with TSess() as ts:
+            # 1. Legacy migrated group reused & upgraded safely with provider_id
             matched_group = _find_or_create_external_group(
                 ts,
                 external_id="g-ext-1",
@@ -1095,6 +1097,63 @@ def test_legacy_directory_identities_survive_tenant_migration_isolated():
                 now=datetime.now(timezone.utc),
             )
             assert matched_group.id == "g-leg-1"
+            # 2. Second independent provider with identical external_id stays strictly isolated
+            other_group = _find_or_create_external_group(
+                ts,
+                external_id="g-ext-1",
+                name="Legacy Eng",
+                description="Independent provider group",
+                source_name="ldap",
+                provider_id="idp-second-222",
+                now=datetime.now(timezone.utc),
+            )
+            assert other_group.id != "g-leg-1"
+            # 3. Repeated sync is idempotent (no duplicate groups)
+            other_group_again = _find_or_create_external_group(
+                ts,
+                external_id="g-ext-1",
+                name="Legacy Eng",
+                description="Independent provider group",
+                source_name="ldap",
+                provider_id="idp-second-222",
+                now=datetime.now(timezone.utc),
+            )
+            assert other_group_again.id == other_group.id
+            # 4. Legacy Entra user synced as entra_id:<idp_id> correlates cleanly on login using generic entra_id + verified tid
+            entra_user = User(subject="entra_id:idp-entra-1:t-111:oid-999", name="Entra User", email="entra@corp.test", status="Active", type="Human", external_source="entra_id")
+            ts.add(entra_user)
+            ts.flush()
+            link_verified_identity(
+                ts,
+                entra_user,
+                issuer="https://login.microsoftonline.com/t-111/v2.0",
+                subject="entra_id:idp-entra-1:t-111:oid-999",
+                provider_alias=_conn_key("entra_id", "idp-entra-1"),
+                external_id="oid-999",
+                tenant_id="t-111",
+                allow_initial_link=True,
+            )
+            ts.commit()
+            via_generic = find_correlated_user(
+                ts,
+                subject="pairwise-different-sub",
+                issuer="https://login.microsoftonline.com/t-111/v2.0",
+                external_id="oid-999",
+                provider_alias="entra_id",
+                tenant_id="t-111",
+            )
+            assert via_generic is not None and via_generic.id == entra_user.id
+            # Different tenant with identical oid MUST stay isolated
+            wrong_tenant = find_correlated_user(
+                ts,
+                subject="pairwise-different-sub",
+                issuer="https://login.microsoftonline.com/t-222/v2.0",
+                external_id="oid-999",
+                provider_alias="entra_id",
+                tenant_id="t-222",
+            )
+            assert wrong_tenant is None
+            # 5. Legacy LDAP user login correlation preserved & isolated across tenants
             correlated = find_correlated_user(
                 ts,
                 subject=None,
@@ -1103,7 +1162,6 @@ def test_legacy_directory_identities_survive_tenant_migration_isolated():
                 external_id="leg-sub-1",
             )
             assert correlated is not None and correlated.id == "u-leg-1"
-            # Different tenant with identical external_id MUST stay isolated.
             other_tenant = find_correlated_user(
                 ts,
                 subject=None,

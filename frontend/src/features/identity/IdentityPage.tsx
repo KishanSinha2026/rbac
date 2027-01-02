@@ -216,9 +216,9 @@ export function IdentityPage() {
   }
 
   if (modeQ.isLoading || providersQ.isLoading) return <Loading />
-  if (modeQ.isError) return <ErrorState message={modeQ.error.message} retry={() => modeQ.refetch()} />
+  if (modeQ.isError || !modeQ.data) return <ErrorState message={modeQ.error?.message || 'Unable to load identity mode.'} retry={() => modeQ.refetch()} />
 
-  const mode = modeQ.data!
+  const mode = modeQ.data
   const setField = (key: string, value: string) => setCfg(cur => ({ ...cur, [key]: value }))
   const ldapTransport = cfg.startTls === 'true' ? 'starttls' : (cfg.useSsl === 'true' || cfg.url?.startsWith('ldaps://')) ? 'ldaps' : 'ldap'
   const matchingAdGroups = availableAdGroups.filter(group => `${group.name} ${group.dn}`.toLowerCase().includes(groupSearch.toLowerCase()))

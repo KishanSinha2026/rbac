@@ -1,3 +1,4 @@
+import os
 from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
@@ -6,17 +7,36 @@ from app.core.db import CentralBase
 from app.models import central
 
 
+def _resolve_central_migration_url(cfg) -> str:
+    """Deterministic precedence (no fragile hostname/substring sniffing):
+    1. Explicit programmatic target (cfg.attributes["sqlalchemy_url"]).
+    2. Non-empty sqlalchemy.url configured on the Config object (set programmatically or via -x/ini).
+    3. Privileged MIGRATION_DATABASE_URL env/setting.
+    4. CENTRAL_DATABASE_URL env/setting.
+    """
+    attr_url = str(cfg.attributes.get("sqlalchemy_url") or "").strip()
+    if attr_url:
+        return attr_url
+    ini_url = (cfg.get_main_option("sqlalchemy.url") or "").strip()
+    if ini_url:
+        return ini_url
+    env_mig = (os.environ.get("MIGRATION_DATABASE_URL") or "").strip()
+    if env_mig:
+        return env_mig
+    settings = get_settings()
+    if getattr(settings, "migration_database_url", ""):
+        return str(settings.migration_database_url).strip()
+    env_central = (os.environ.get("CENTRAL_DATABASE_URL") or "").strip()
+    if env_central:
+        return env_central
+    return str(settings.central_database_url).strip()
+
+
 config = context.config
-import os
-_explicit_url = (config.get_main_option("sqlalchemy.url") or "").strip()
-if not _explicit_url or _explicit_url.startswith("sqlite:///:memory:") or "@localhost:5432/postgres" in _explicit_url:
-    _settings = get_settings()
-    _fallback_url = (
-        os.environ.get("MIGRATION_DATABASE_URL")
-        or getattr(_settings, "migration_database_url", "")
-        or _settings.central_database_url
-    )
-    config.set_main_option("sqlalchemy.url", _fallback_url.replace("%", "%%"))
+_resolved_url = _resolve_central_migration_url(config)
+if not _resolved_url:
+    raise RuntimeError("No central database migration URL configured")
+config.set_main_option("sqlalchemy.url", _resolved_url.replace("%", "%%"))
 target_metadata = CentralBase.metadata
 
 

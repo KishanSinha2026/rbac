@@ -296,8 +296,46 @@ export const api = {
   remove: (kind: EntityKind, id: string, appId?: string) => request<{ success: boolean }>(`/records/${kind}/${id}${auth.live && appId && appId !== 'global' ? `?appId=${encodeURIComponent(appId)}` : ''}`, { method: 'DELETE' }),
   checkApplicationConnection: (appId: string) => request<{ success: boolean; message: string; statusCode: number | null }>(`/records/applications/${encodeURIComponent(appId)}/connection-check`, { method: 'POST' }),
 
-  // Endpoints
-  endpoints: (appId?: string) => request<Endpoint[]>(`/endpoints?appId=${encodeURIComponent(currentAppId(appId))}`),
+  // Endpoints (paginated fetch retrieving all pages without duplicates up to safety cap)
+  endpoints: async (appId?: string): Promise<Endpoint[]> => {
+    const resolved = currentAppId(appId)
+    if (!auth.live) {
+      return request<Endpoint[]>(`/endpoints?appId=${encodeURIComponent(resolved)}`)
+    }
+    const pageSize = 500
+    const all: Endpoint[] = []
+    const seen = new Set<string>()
+    let page = 1
+    while (page <= 20) {
+      const response = await fetch(`${base}/endpoints?appId=${encodeURIComponent(resolved)}&page=${page}&page_size=${pageSize}`, {
+        headers: {
+          'Content-Type': 'application/json',
+          ...(resolved && resolved !== 'global' ? { 'X-Nexyom-App-Id': resolved } : {}),
+          ...(auth.token ? { Authorization: `Bearer ${auth.token}` } : {}),
+        },
+      })
+      if (response.status === 401 && auth.live) {
+        sessionStorage.removeItem('nexyom-access-token')
+        location.reload()
+        throw new Error('Session expired')
+      }
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({ message: 'Request failed' })) as { message?: string; detail?: string }
+        throw new Error(error.detail || error.message || 'Request failed')
+      }
+      const batch = await response.json() as Endpoint[]
+      for (const item of batch) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id)
+          all.push(item)
+        }
+      }
+      const totalHeader = Number(response.headers.get('X-Total-Count') || 0)
+      if (batch.length < pageSize || (totalHeader > 0 && all.length >= totalHeader)) break
+      page += 1
+    }
+    return all
+  },
   createEndpoint: (endpoint: Partial<Endpoint> & { appId?: string }) => request<Endpoint>('/endpoints', { method: 'POST', body: json({ ...endpoint, appId: currentAppId(endpoint.appId) }) }),
   updateEndpoint: (id: string, endpoint: Partial<Endpoint>, appId?: string) => request<Endpoint>(`/endpoints/${id}?appId=${encodeURIComponent(currentAppId(appId))}`, { method: 'PATCH', body: json(endpoint) }),
   bulkMapEndpoints: (input: { appId: string; ids: string[]; resource: string; action: string }) => request<{ mapped: number; ids: string[]; resource: string; action: string }>('/endpoints/bulk-map', { method: 'POST', body: json(input) }),

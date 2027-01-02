@@ -26,9 +26,10 @@ export function EnforcementPage() {
     onError: (err: Error) => showToast(err.message),
   })
 
+  if (!targetApp) return <ErrorState message="Select or register an application workspace before configuring enforcement." retry={() => query.refetch()} />
   if (query.isLoading) return <Loading />
-  if (query.isError) return <ErrorState message={query.error.message} retry={() => query.refetch()} />
-  const data = query.data!
+  if (query.isError || !query.data) return <ErrorState message={query.error?.message || 'Enforcement status could not be loaded.'} retry={() => query.refetch()} />
+  const data = query.data
 
   const modes: { id: 'Disabled'|'Shadow'|'Enforced'; title: string; desc: string }[] = [
     { id: 'Disabled', title: 'Disabled', desc: 'Authorization checks are skipped. Use only during initial setup.' },

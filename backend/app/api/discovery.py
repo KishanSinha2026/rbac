@@ -1,6 +1,6 @@
 from urllib.parse import urlsplit
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.api.schemas import EndpointBulkMap, EndpointBulkMapMulti, EndpointPatch, EndpointWrite, OpenAPIImport, OpenAPIUrlImport
@@ -57,10 +57,16 @@ def to_endpoint(row: ResourceEndpoint, db: Session) -> dict:
 
 
 @router.get("")
-def list_endpoints(appId: str = "primary", page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=500), central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    resolved = resolve_app_id(appId, central)
+def list_endpoints(response: Response, request: Request = None, appId: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=500), central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    from sqlalchemy import func
+    from app.services.tenants import resolve_request_app_id
+    from app.core.security import require_tenant_access
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     with tenant_db(resolved, central) as db:
-        rows = db.scalars(select(ResourceEndpoint).order_by(ResourceEndpoint.path).offset((page - 1) * page_size).limit(page_size)).all()
+        total = db.scalar(select(func.count()).select_from(ResourceEndpoint)) or 0
+        response.headers["X-Total-Count"] = str(total)
+        rows = db.scalars(select(ResourceEndpoint).order_by(ResourceEndpoint.path.asc(), ResourceEndpoint.method.asc(), ResourceEndpoint.id.asc()).offset((page - 1) * page_size).limit(page_size)).all()
         return [to_endpoint(row, db) for row in rows]
 
 
@@ -207,20 +213,31 @@ def import_openapi_url(body: OpenAPIUrlImport, central: Session = Depends(get_ce
     if host in _BLOCKED_METADATA_HOSTS or host.startswith("169.254."):
         raise HTTPException(status_code=422, detail="Blocked metadata or link-local host")
 
+    # Stream response and abort immediately if it exceeds _MAX_OPENAPI_BYTES (never buffer unbounded payloads).
+    chunks: list[bytes] = []
+    total_bytes = 0
     try:
         with httpx.Client(timeout=10.0, follow_redirects=False, verify=body.verifyTls) as client:
-            resp = client.get(safe_url, headers={"Accept": "application/json"})
+            with client.stream("GET", safe_url, headers={"Accept": "application/json"}) as resp:
+                if resp.status_code >= 400:
+                    raise HTTPException(status_code=502, detail=f"OpenAPI URL returned HTTP {resp.status_code}")
+                content_length = resp.headers.get("content-length")
+                if content_length and content_length.isdigit() and int(content_length) > _MAX_OPENAPI_BYTES:
+                    raise HTTPException(status_code=413, detail="OpenAPI document exceeds 5 MB limit")
+                for chunk in resp.iter_bytes():
+                    total_bytes += len(chunk)
+                    if total_bytes > _MAX_OPENAPI_BYTES:
+                        raise HTTPException(status_code=413, detail="OpenAPI document exceeds 5 MB limit")
+                    chunks.append(chunk)
+    except HTTPException:
+        raise
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to fetch OpenAPI URL: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Failed to fetch OpenAPI URL") from exc
 
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=502, detail=f"OpenAPI URL returned HTTP {resp.status_code}")
-    if len(resp.content) > _MAX_OPENAPI_BYTES:
-        raise HTTPException(status_code=413, detail="OpenAPI document exceeds 5 MB limit")
-
+    import json as _json
     try:
-        document = resp.json()
-    except ValueError as exc:
+        document = _json.loads(b"".join(chunks).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=422, detail="URL did not return valid JSON") from exc
 
     discovered = _extract_openapi_endpoints(document)

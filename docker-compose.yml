@@ -37,6 +37,12 @@ services:
     build: ./backend
     env_file: ./backend/.env
     command: ["python", "scripts/provision_worker.py", "--interval", "1.0"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; p='/tmp/provisioner.heartbeat'; assert os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 30"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     depends_on:
       migrate: { condition: service_completed_successfully }
       postgres: { condition: service_healthy }
