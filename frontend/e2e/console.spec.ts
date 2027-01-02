@@ -143,7 +143,7 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     const uniqueAppName = `E2E-App-A-${ts}`
     const secondAppName = `E2E-App-B-${ts}`
     await page.goto('/applications')
-    await expect(page.getByRole('heading', { name: /applications/i })).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('heading', { name: 'Applications', exact: true })).toBeVisible({ timeout: 10_000 })
     await page.getByRole('button', { name: /register application/i }).first().click()
     let dlg = page.getByRole('dialog').first()
     await dlg.locator('input').first().fill(uniqueAppName)

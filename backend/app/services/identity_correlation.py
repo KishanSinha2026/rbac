@@ -148,6 +148,71 @@ def resolve_entra_provider_alias(
     return f"entra_id:{active_matches[0].id}"
 
 
+def resolve_ldap_provider_alias(
+    central: Session | None,
+    *,
+    app_id: str | None = None,
+    idp_alias: str | None = None,
+) -> str | None:
+    """Resolve the server-side LDAP provider_alias (`ldap:<idp_id>`) for AD objectGUID correlation.
+
+    Fail-closed contract:
+    - Database/infrastructure errors raise HTTP 503.
+    - In multi-application mode when app_id is provided, requires an explicit
+      ApplicationIdentityProvider link (empty link set raises HTTP 403).
+    - Disabled matching LDAP provider raises HTTP 403.
+    - Multiple active matching LDAP providers without unambiguous alias match raise HTTP 409.
+    - Returns None when no LDAP provider is configured in central (so callers cannot match legacy rows).
+    """
+    if central is None:
+        return None
+    from app.core.config import get_settings
+    from app.models.central import ApplicationIdentityProvider, IdentityProvider
+
+    try:
+        all_ldap = list(central.scalars(
+            select(IdentityProvider).where(IdentityProvider.protocol == "LDAP")
+        ).all())
+        linked_ids: set[str] | None = None
+        if app_id:
+            linked_ids = set(central.scalars(
+                select(ApplicationIdentityProvider.identity_provider_id).where(
+                    ApplicationIdentityProvider.application_id == app_id,
+                )
+            ).all())
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Directory provider resolution unavailable") from exc
+
+    if not all_ldap:
+        return None
+
+    candidates = all_ldap
+    if app_id and linked_ids is not None and not get_settings().single_application_mode:
+        candidates = [r for r in all_ldap if r.id in linked_ids]
+        if not candidates:
+            raise HTTPException(status_code=403, detail="LDAP directory provider is not authorized for this application")
+
+    active_matches = [r for r in candidates if r.status == "Active"]
+    if not active_matches:
+        raise HTTPException(status_code=403, detail="LDAP directory provider connection is disabled")
+
+    clean_alias = str(idp_alias or "").strip().lower()
+    if clean_alias:
+        exact = [
+            r for r in active_matches
+            if str(getattr(r, "alias", "") or "").strip().lower() == clean_alias
+            or str(getattr(r, "id", "") or "").strip().lower() == clean_alias
+        ]
+        if exact:
+            active_matches = exact
+
+    if len(active_matches) > 1:
+        raise HTTPException(status_code=409, detail="Ambiguous LDAP directory provider connections; administrator reconciliation required")
+    return f"ldap:{active_matches[0].id}"
+
+
 def find_correlated_user(
     db: Session,
     subject: str,

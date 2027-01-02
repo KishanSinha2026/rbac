@@ -353,6 +353,7 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
     migration_url = _tenant_migration_url(name)
     ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
     config = Config(str(ini_path))
+    config.attributes["sqlalchemy_url"] = migration_url
     config.set_main_option("sqlalchemy.url", migration_url.replace("%", "%%"))
     expected_head = resolve_tenant_migration_head(config)
     try:

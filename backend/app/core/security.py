@@ -124,8 +124,15 @@ def _assert_idp_enabled(token_issuer: str, broker_alias: str | None = None) -> N
                     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Identity provider has been deleted")
     except HTTPException:
         raise
-    except Exception:
-        # Offline unit tests without central DB tables skip DB lookup.
+    except Exception as exc:
+        from app.core.config import get_settings
+        is_prod = str(get_settings().environment).strip().lower() == "production"
+        if is_prod or "no such table" not in str(exc).lower():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Identity provider status verification unavailable",
+            ) from exc
+        # Offline SQLite unit tests without central DB tables skip DB lookup outside production.
         return
 
 

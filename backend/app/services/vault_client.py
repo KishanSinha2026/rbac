@@ -50,7 +50,9 @@ class VaultClient:
         self.secret_path = str(vault_config.get("secretPath") or "").strip().strip("/")
         self.namespace = str(vault_config.get("namespace") or "").strip()
         self.auth_method = str(vault_config.get("authMethod") or "Token")
-        self.verify_tls = bool(vault_config.get("verifyTls", True))
+        from app.core.config import get_settings
+        is_prod = str(get_settings().environment).strip().lower() == "production"
+        self.verify_tls = True if is_prod else bool(vault_config.get("verifyTls", True))
         self.role_id = str(vault_config.get("roleId") or vault_secrets.get("roleId") or "").strip()
         self.token = str(vault_secrets.get("token") or "").strip()
         self.secret_id = str(vault_secrets.get("secretId") or "").strip()

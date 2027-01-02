@@ -210,6 +210,8 @@ def update_application_credentials(body: ApplicationCredentialsUpdate, request: 
         "secretId": body.vaultSecretId if body.vaultSecretId else existing_vault.get("secretId", ""),
     }
 
+    if str(get_settings().environment).strip().lower() == "production" and not body.vaultVerifyTls:
+        raise HTTPException(status_code=422, detail="Vault TLS certificate verification cannot be disabled in production")
     app.auth_method = body.authMethod
     app.encrypted_credentials = encrypt_dict(new_creds)
     app.vault_enabled = body.vaultEnabled or (body.authMethod == "Vault")

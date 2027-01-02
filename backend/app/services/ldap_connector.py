@@ -113,7 +113,9 @@ class LDAPConnector:
 
         parsed = urlparse(self.url)
         port = parsed.port or (636 if self.use_ssl else 389)
-        validate = ssl.CERT_REQUIRED if self.tls_verify else ssl.CERT_NONE
+        from app.core.config import get_settings
+        eff_tls_verify = True if str(get_settings().environment).strip().lower() == "production" else self.tls_verify
+        validate = ssl.CERT_REQUIRED if eff_tls_verify else ssl.CERT_NONE
         tls_ver = ssl.PROTOCOL_TLSv1_2
         if self.tls_min_version == "TLSv1.3" and hasattr(ssl, "PROTOCOL_TLS_CLIENT"):
             tls_ver = ssl.PROTOCOL_TLS_CLIENT

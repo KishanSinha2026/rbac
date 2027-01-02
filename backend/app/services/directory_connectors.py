@@ -41,7 +41,9 @@ def _as_bool(value: object, default: bool = True) -> bool:
 
 
 def _client(verify_tls: bool = True, timeout: float = 15.0) -> httpx.Client:
-    return httpx.Client(timeout=timeout, verify=verify_tls, follow_redirects=False, trust_env=False)
+    from app.core.config import get_settings
+    eff_verify = True if str(get_settings().environment).strip().lower() == "production" else verify_tls
+    return httpx.Client(timeout=timeout, verify=eff_verify, follow_redirects=False, trust_env=False)
 
 
 def _next_link_header(link_header: str | None) -> str | None:

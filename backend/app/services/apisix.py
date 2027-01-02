@@ -123,9 +123,11 @@ class APISIXClient:
     """Optional Apache APISIX Admin API connector for hybrid route/service discovery."""
 
     def __init__(self, base_url: str, api_key: str = "", verify_tls: bool = True):
+        from app.core.config import get_settings
         self.base_url = base_url.strip().rstrip("/")
         self.api_key = api_key
-        self.verify_tls = verify_tls
+        is_prod = str(get_settings().environment).strip().lower() == "production"
+        self.verify_tls = True if is_prod else verify_tls
 
     def _headers(self) -> dict:
         headers = {"Accept": "application/json"}
@@ -143,7 +145,7 @@ class APISIXClient:
     def test_connection(self) -> dict:
         self._validate_url()
         try:
-            with httpx.Client(timeout=6, verify=self.verify_tls, follow_redirects=False) as client:
+            with httpx.Client(timeout=6, verify=self.verify_tls, follow_redirects=False, trust_env=False) as client:
                 resp = client.get(f"{self.base_url}/apisix/admin/routes", headers=self._headers())
             if resp.status_code == 401:
                 return {"success": False, "message": "APISIX Admin API rejected the X-API-KEY credential"}
@@ -160,7 +162,7 @@ class APISIXClient:
         """Fetch APISIX routes and services and normalize into RBAC endpoint records."""
         self._validate_url()
         try:
-            with httpx.Client(timeout=10, verify=self.verify_tls, follow_redirects=False) as client:
+            with httpx.Client(timeout=10, verify=self.verify_tls, follow_redirects=False, trust_env=False) as client:
                 routes_resp = client.get(f"{self.base_url}/apisix/admin/routes", headers=self._headers())
                 routes_resp.raise_for_status()
                 services_resp = client.get(f"{self.base_url}/apisix/admin/services", headers=self._headers())

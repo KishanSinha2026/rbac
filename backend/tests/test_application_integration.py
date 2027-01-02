@@ -406,3 +406,124 @@ def test_resolve_entra_provider_alias_denies_missing_app_provider_association():
             app_id="app-unlinked",
         )
     assert exc.value.status_code == 403
+
+
+def test_keycloak_ldap_login_passes_resolved_ldap_provider_alias(monkeypatch):
+    from app.services.identity_correlation import resolve_ldap_provider_alias
+
+    app = _app()
+    monkeypatch.setattr(provisioning_api, "resolve_target_application", lambda *args, **kwargs: app)
+    @contextmanager
+    def session(*_):
+        yield object()
+    monkeypatch.setattr(provisioning_api, "tenant_db", session)
+
+    ldap_idp = SimpleNamespace(id="ldap-conn-1", alias="corp-ad", protocol="LDAP", status="Active")
+    ldap_idp_2 = SimpleNamespace(id="ldap-conn-2", alias="other-ad", protocol="LDAP", status="Active")
+
+    class _LinkedCentral:
+        def __init__(self, providers, links):
+            self._providers = providers
+            self._links = links
+            self.calls = 0
+
+        def scalars(self, *a, **kw):
+            self.calls += 1
+            return SimpleNamespace(all=lambda: self._providers if self.calls == 1 else self._links)
+
+    # Unlinked app in multi-app mode fails closed (403).
+    with pytest.raises(HTTPException) as unlinked_exc:
+        resolve_ldap_provider_alias(_LinkedCentral([ldap_idp], []), app_id=app.id)
+    assert unlinked_exc.value.status_code == 403
+
+    # Two linked active LDAP providers without matching alias fails closed (409).
+    with pytest.raises(HTTPException) as ambig_exc:
+        resolve_ldap_provider_alias(_LinkedCentral([ldap_idp, ldap_idp_2], [ldap_idp.id, ldap_idp_2.id]), app_id=app.id)
+    assert ambig_exc.value.status_code == 409
+
+    # Self-provisioning Keycloak login carrying ad_object_guid forwards resolved `ldap:<idp_id>`.
+    guid = "12345678-1234-5678-1234-567812345678"
+    captured = {}
+    monkeypatch.setattr(provisioning_api, "provision_user_on_login", lambda **kwargs: captured.update(kwargs) or {"provisioned": True})
+    actor = Principal(
+        subject="kc-ldap-user",
+        email="ldap@corp.test",
+        client_id="ui",
+        platform_admin=False,
+        claims={"iss": "https://sso.example.test/realms/team", "ad_object_guid": guid, "identity_provider": "corp-ad"},
+    )
+    res = provisioning_api.provision_on_login(
+        provisioning_api.LoginProvisionRequest(),
+        central=_LinkedCentral([ldap_idp, ldap_idp_2], [ldap_idp.id, ldap_idp_2.id]),
+        actor=actor,
+    )
+    assert res["provisioned"] is True
+    assert captured["provider_alias"] == "ldap:ldap-conn-1"
+    assert captured["ad_object_guid"] == guid
+
+
+def test_apisix_discovery_rejects_disable_tls_in_production(monkeypatch):
+    from app.api import apisix_discovery
+
+    monkeypatch.setattr(apisix_discovery, "get_settings", lambda: SimpleNamespace(environment="production"))
+    with pytest.raises(HTTPException) as exc:
+        apisix_discovery.save_apisix_config(
+            apisix_discovery.APISIXConfigWrite(enabled=True, baseUrl="https://apisix-admin.corp.test", verifyTls=False),
+            central=object(),
+            actor=_admin(),
+        )
+    assert exc.value.status_code == 422
+
+    # Defense-in-depth: pre-existing DB row with verify_tls=False still enforces verify_tls=True in production.
+    seen_verify = []
+    class _FakeApisix:
+        def __init__(self, base_url, api_key, verify_tls):
+            seen_verify.append(verify_tls)
+        def test_connection(self):
+            return {"success": True, "message": "ok"}
+
+    monkeypatch.setattr(apisix_discovery, "_load_apisix", lambda _c: (True, "https://apisix-admin.corp.test", "k", False, None))
+    monkeypatch.setattr(apisix_discovery, "APISIXClient", _FakeApisix)
+    apisix_discovery.test_apisix(central=object(), actor=_admin())
+    assert seen_verify == [True]
+
+
+def test_production_enforces_tls_and_fail_closed_idp_status(monkeypatch):
+    from app.services import apisix, directory_connectors, vault_client
+    from app.core import security
+
+    monkeypatch.setattr("app.core.config.get_settings", lambda: SimpleNamespace(environment="production"))
+    assert vault_client.VaultClient({"url": "https://vault.corp.test", "verifyTls": False}, {}).verify_tls is True
+    assert apisix.APISIXClient("https://apisix.corp.test", "k", verify_tls=False).verify_tls is True
+
+    seen_verify = []
+    class _FakeHttpxClient:
+        def __init__(self, **kw):
+            seen_verify.append((kw.get("verify"), kw.get("trust_env"), kw.get("follow_redirects")))
+    monkeypatch.setattr(directory_connectors.httpx, "Client", _FakeHttpxClient)
+    directory_connectors._client(verify_tls=False)
+    assert seen_verify == [(True, False, False)]
+
+    # Vault credential save rejects verifyTls=False in production.
+    fake_app = _app()
+    fake_app.encrypted_credentials = None
+    fake_app.encrypted_vault_secret = None
+    monkeypatch.setattr(application, "resolve_target_application", lambda *a, **kw: fake_app)
+    monkeypatch.setattr(application, "get_settings", lambda: SimpleNamespace(environment="production"))
+    with pytest.raises(HTTPException) as v_exc:
+        application.update_application_credentials(
+            application.ApplicationCredentialsUpdate(authMethod="Vault", vaultEnabled=True, vaultUrl="https://vault.corp.test", vaultVerifyTls=False),
+            central=SimpleNamespace(add=lambda *_: None, commit=lambda: None),
+            actor=_admin(),
+        )
+    assert v_exc.value.status_code == 422
+
+    # _assert_idp_enabled fails closed (503) on DB outage in production.
+    class _BrokenSession:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def scalars(self, *a, **kw): raise RuntimeError("DB down")
+    monkeypatch.setattr("app.core.db.CentralSession", _BrokenSession)
+    with pytest.raises(HTTPException) as idp_exc:
+        security._assert_idp_enabled("https://idp.corp.test/realms/main")
+    assert idp_exc.value.status_code == 503

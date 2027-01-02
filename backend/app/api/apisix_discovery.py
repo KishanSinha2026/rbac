@@ -68,6 +68,8 @@ def get_apisix_config(central: Session = Depends(get_central_db), actor: Princip
 
 @router.put("/apisix/config")
 def save_apisix_config(body: APISIXConfigWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    if str(get_settings().environment).strip().lower() == "production" and not body.verifyTls:
+        raise HTTPException(status_code=422, detail="TLS certificate verification cannot be disabled in production")
     row = central.scalar(select(GatewayConnectorConfig).where(GatewayConnectorConfig.connector_type == "apisix"))
     if not row:
         row = GatewayConnectorConfig(connector_type="apisix")
@@ -85,6 +87,8 @@ def save_apisix_config(body: APISIXConfigWrite, central: Session = Depends(get_c
 @router.post("/apisix/test")
 def test_apisix(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     enabled, base_url, api_key, verify_tls, row = _load_apisix(central)
+    if str(get_settings().environment).strip().lower() == "production":
+        verify_tls = True
     result = APISIXClient(base_url, api_key, verify_tls).test_connection()
     if row:
         row.last_tested_at = datetime.now(timezone.utc)
@@ -97,6 +101,8 @@ def test_apisix(central: Session = Depends(get_central_db), actor: Principal = D
 @router.post("/apisix/sync")
 def sync_apisix(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     enabled, base_url, api_key, verify_tls, _ = _load_apisix(central)
+    if str(get_settings().environment).strip().lower() == "production":
+        verify_tls = True
     if not base_url:
         raise HTTPException(status_code=422, detail="Configure APISIX Admin URL first (APISIX is optional)")
     discovered = APISIXClient(base_url, api_key, verify_tls).discover_endpoints()
