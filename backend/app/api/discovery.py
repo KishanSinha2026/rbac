@@ -213,12 +213,26 @@ def import_openapi_url(body: OpenAPIUrlImport, central: Session = Depends(get_ce
     if host in _BLOCKED_METADATA_HOSTS or host.startswith("169.254."):
         raise HTTPException(status_code=422, detail="Blocked metadata or link-local host")
 
+    # Reuse trusted DNS-resolution + IP-pinning guard (blocks metadata, link-local, mapped IPv6, DNS rebinding).
+    from app.services.scope_resolution import _validate_and_pin_resolver_url
+    try:
+        pinned_url, host_header = _validate_and_pin_resolver_url(safe_url, allow_private=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    req_headers = {"Accept": "application/json"}
+    if host_header:
+        req_headers["Host"] = host_header
+    extensions = {}
+    if pinned_url.startswith("https://") and host_header:
+        extensions["sni_hostname"] = host_header.split(":", 1)[0]
+
     # Stream response and abort immediately if it exceeds _MAX_OPENAPI_BYTES (never buffer unbounded payloads).
     chunks: list[bytes] = []
     total_bytes = 0
     try:
-        with httpx.Client(timeout=10.0, follow_redirects=False, verify=body.verifyTls) as client:
-            with client.stream("GET", safe_url, headers={"Accept": "application/json"}) as resp:
+        with httpx.Client(timeout=10.0, follow_redirects=False, verify=body.verifyTls, trust_env=False) as client:
+            with client.stream("GET", pinned_url, headers=req_headers, extensions=extensions) as resp:
                 if resp.status_code >= 400:
                     raise HTTPException(status_code=502, detail=f"OpenAPI URL returned HTTP {resp.status_code}")
                 content_length = resp.headers.get("content-length")

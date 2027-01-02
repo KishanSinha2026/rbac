@@ -92,6 +92,11 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
 
         eff_req = body.model_copy(update={"scope": eff_scope}) if eff_scope != body.scope else body
         # Authoritative revision from PostgreSQL FIRST — DB errors fail closed (503), never serve stale cache.
+        from app.services.identity_correlation import resolve_entra_provider_alias
+        verified_provider_alias = (
+            resolve_entra_provider_alias(central, verified_tid, issuer=verified_issuer, app_id=app_id)
+            if verified_oid else None
+        )
         try:
             authz_rev = read_authoritative_revision(db, app_record)
             cache_ttl = 0 if body.context else compute_decision_ttl(
@@ -99,13 +104,13 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
                 body.principal,
                 issuer=verified_issuer,
                 external_id=verified_oid,
-                provider_alias="entra_id" if verified_oid else None,
+                provider_alias=verified_provider_alias,
                 tenant_id=verified_tid,
             )
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Authorization service unavailable") from exc
 
-        key = cache.key(app_id, body.principal, body.resource, body.action, eff_scope, policy_version=authz_rev, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_oid or ''}|{verified_tid or ''}")
+        key = cache.key(app_id, body.principal, body.resource, body.action, eff_scope, policy_version=authz_rev, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_provider_alias or ''}|{verified_oid or ''}|{verified_tid or ''}")
         cached = None
         redis_available = True
         if cache_ttl > 0:
@@ -124,16 +129,16 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
                         subject=body.principal,
                         issuer=verified_issuer,
                         external_id=verified_oid,
-                        provider_alias="entra_id" if verified_oid else None,
+                        provider_alias=verified_provider_alias,
                         tenant_id=verified_tid,
                     )
                 except HTTPException:
                     u_row = None
                 if not u_row or u_row.status != "Active" or getattr(u_row, "access_revoked", False) or getattr(u_row, "deleted_in_source", False):
                     cached = None
-                    result, matched_policy_id = evaluate(db, eff_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_tenant_id=verified_tid)
+                    result, matched_policy_id = evaluate(db, eff_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_provider_alias=verified_provider_alias, verified_tenant_id=verified_tid)
         else:
-            result, matched_policy_id = evaluate(db, eff_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_tenant_id=verified_tid)
+            result, matched_policy_id = evaluate(db, eff_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_provider_alias=verified_provider_alias, verified_tenant_id=verified_tid)
         duration_ms = int((time.monotonic() - started) * 1000)
         db.add(AuthorizationDecision(
             actor=actor.subject,
@@ -316,6 +321,11 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
         verified_tid = (str(actor.claims.get("tid") or "").strip() or extract_entra_tenant_id(verified_issuer)) if is_entra else actor.tenant_id
         verified_scopes = extract_verified_oauth_scopes(actor.claims)
         scopes_sig = ",".join(sorted(verified_scopes))
+        from app.services.identity_correlation import resolve_entra_provider_alias
+        verified_provider_alias = (
+            resolve_entra_provider_alias(central, verified_tid, issuer=verified_issuer, app_id=app_id)
+            if verified_oid else None
+        )
         try:
             ep_version = read_authoritative_revision(db, app)
             ep_ttl = 0 if body.context else compute_decision_ttl(
@@ -323,12 +333,12 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
                 principal_id,
                 issuer=verified_issuer,
                 external_id=verified_oid,
-                provider_alias="entra_id" if verified_oid else None,
+                provider_alias=verified_provider_alias,
                 tenant_id=verified_tid,
             )
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Authorization service unavailable") from exc
-        ep_key = cache.key(app_id, principal_id, resource.name, action.name, eff_scope, policy_version=ep_version, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_oid or ''}|{verified_tid or ''}")
+        ep_key = cache.key(app_id, principal_id, resource.name, action.name, eff_scope, policy_version=ep_version, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_provider_alias or ''}|{verified_oid or ''}|{verified_tid or ''}")
         ep_cached = None
         ep_redis_ok = True
         if ep_ttl > 0:
@@ -347,7 +357,7 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
                         subject=principal_id,
                         issuer=verified_issuer,
                         external_id=verified_oid,
-                        provider_alias="entra_id" if verified_oid else None,
+                        provider_alias=verified_provider_alias,
                         tenant_id=verified_tid,
                     )
                 except HTTPException:
@@ -355,9 +365,9 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
                     ep_cached = None
                 if not u_row or u_row.status != "Active" or getattr(u_row, "access_revoked", False) or getattr(u_row, "deleted_in_source", False):
                     ep_cached = None
-                    result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_tenant_id=verified_tid)
+                    result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_provider_alias=verified_provider_alias, verified_tenant_id=verified_tid)
         else:
-            result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_tenant_id=verified_tid)
+            result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_provider_alias=verified_provider_alias, verified_tenant_id=verified_tid)
         duration_ms = int((time.monotonic() - started) * 1000)
         db.add(AuthorizationDecision(
             actor=actor.subject,
@@ -511,16 +521,21 @@ def apisix_forward_auth(request: Request, response: Response = None, central: Se
             verified_tid = (str(actor.claims.get("tid") or "").strip() or extract_entra_tenant_id(verified_issuer)) if is_entra else actor.tenant_id
             verified_scopes = extract_verified_oauth_scopes(actor.claims)
             scopes_sig = ",".join(sorted(verified_scopes))
+            from app.services.identity_correlation import resolve_entra_provider_alias
+            verified_provider_alias = (
+                resolve_entra_provider_alias(central, verified_tid, issuer=verified_issuer, app_id=app.id)
+                if verified_oid else None
+            )
             gw_version = read_authoritative_revision(db, app)
             gw_ttl = compute_decision_ttl(
                 db,
                 actor.subject,
                 issuer=verified_issuer,
                 external_id=verified_oid,
-                provider_alias="entra_id" if verified_oid else None,
+                provider_alias=verified_provider_alias,
                 tenant_id=verified_tid,
             )
-            cache_key = cache.key(app.id, actor.subject, resource.name, action.name, scope, policy_version=gw_version, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_oid or ''}|{verified_tid or ''}")
+            cache_key = cache.key(app.id, actor.subject, resource.name, action.name, scope, policy_version=gw_version, extra=f"{verified_issuer or ''}|{scopes_sig}|{verified_provider_alias or ''}|{verified_oid or ''}|{verified_tid or ''}")
             cached = None
             gw_redis_ok = True
             if gw_ttl > 0:
@@ -539,18 +554,18 @@ def apisix_forward_auth(request: Request, response: Response = None, central: Se
                             subject=actor.subject,
                             issuer=verified_issuer,
                             external_id=verified_oid,
-                            provider_alias="entra_id" if verified_oid else None,
+                            provider_alias=verified_provider_alias,
                             tenant_id=verified_tid,
                         )
                     except HTTPException:
                         u_row = None
                     if not u_row or u_row.status != "Active" or getattr(u_row, "access_revoked", False) or getattr(u_row, "deleted_in_source", False):
                         cached = None
-                        result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_tenant_id=verified_tid)
+                        result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_provider_alias=verified_provider_alias, verified_tenant_id=verified_tid)
                         if gw_ttl > 0 and gw_redis_ok:
                             cache.set_for_db_revision(app.id, gw_version, cache_key, result.model_dump(), ttl_seconds=gw_ttl)
             else:
-                result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_tenant_id=verified_tid)
+                result, policy_id = evaluate(db, dec_req, return_policy_id=True, verified_issuer=verified_issuer, verified_oauth_scopes=verified_scopes, verified_external_id=verified_oid, verified_provider_alias=verified_provider_alias, verified_tenant_id=verified_tid)
                 if gw_ttl > 0 and gw_redis_ok:
                     cache.set_for_db_revision(app.id, gw_version, cache_key, result.model_dump(), ttl_seconds=gw_ttl)
             db.add(AuthorizationDecision(

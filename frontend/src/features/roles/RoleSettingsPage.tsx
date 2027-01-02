@@ -137,20 +137,24 @@ export function RoleSettingsPage() {
   }, [detailQ.data])
 
   const saveSettings = useMutation({
-    mutationFn: () =>
-      api.saveRoleSettings(selectedRoleId, {
+    mutationFn: async () => {
+      const targetAppId = activeAppId
+      const targetRoleId = selectedRoleId
+      const res = await api.saveRoleSettings(targetRoleId, {
         description: draftDesc,
         status: draftStatus,
         scopeAccessMode: draftScopeMode,
         scopeIds: draftScopeMode === 'scoped' ? draftScopeIds : (draftScopeMode === 'none' ? [] : draftScopeIds),
         permissions: draftPerms,
         assignmentSettings: draftAssignSettings,
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['role-detail', selectedRoleId] })
-      qc.invalidateQueries({ queryKey: ['role-settings-matrix'] })
-      qc.invalidateQueries({ queryKey: ['records', 'roles'] })
-      qc.invalidateQueries({ queryKey: ['role-scope-toggles'] })
+      })
+      return { res, targetAppId, targetRoleId }
+    },
+    onSuccess: ({ targetAppId, targetRoleId }) => {
+      qc.invalidateQueries({ queryKey: ['role-detail', targetAppId, targetRoleId] })
+      qc.invalidateQueries({ queryKey: ['role-settings-matrix', targetAppId] })
+      qc.invalidateQueries({ queryKey: ['records', 'roles', targetAppId] })
+      qc.invalidateQueries({ queryKey: ['role-scope-toggles', targetAppId] })
       setDirty(false)
       setConfirmSaveOpen(false)
       showToast('Role configuration saved')
@@ -159,34 +163,47 @@ export function RoleSettingsPage() {
   })
 
   const toggleDelegated = useMutation({
-    mutationFn: ({ roleId, capability, enabled }: { roleId: string; capability: string; enabled: boolean }) =>
-      api.toggleDelegatedPolicy(roleId, capability, enabled),
-    onSuccess: res => {
-      qc.invalidateQueries({ queryKey: ['role-detail', selectedRoleId] })
-      qc.invalidateQueries({ queryKey: ['role-settings-matrix'] })
-      qc.invalidateQueries({ queryKey: ['records', 'policies'] })
+    mutationFn: async ({ roleId, capability, enabled }: { roleId: string; capability: string; enabled: boolean }) => {
+      const targetAppId = activeAppId
+      const res = await api.toggleDelegatedPolicy(roleId, capability, enabled)
+      return { res, targetAppId, roleId }
+    },
+    onSuccess: ({ res, targetAppId, roleId }) => {
+      qc.invalidateQueries({ queryKey: ['role-detail', targetAppId, roleId] })
+      qc.invalidateQueries({ queryKey: ['role-settings-matrix', targetAppId] })
+      qc.invalidateQueries({ queryKey: ['records', 'policies', targetAppId] })
       showToast(res.enabled ? `Enabled capability '${res.capability}'` : `Disabled capability '${res.capability}'`)
     },
     onError: (err: Error) => showToast(err.message),
   })
 
   const revokeAssign = useMutation({
-    mutationFn: ({ kind, id }: { kind: string; id: string }) => api.revokeAssignment(kind, id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['role-detail', selectedRoleId] })
-      qc.invalidateQueries({ queryKey: ['role-settings-matrix'] })
-      qc.invalidateQueries({ queryKey: ['assignments'] })
+    mutationFn: async ({ kind, id }: { kind: string; id: string }) => {
+      const targetAppId = activeAppId
+      const targetRoleId = selectedRoleId
+      await api.revokeAssignment(kind, id)
+      return { targetAppId, targetRoleId }
+    },
+    onSuccess: ({ targetAppId, targetRoleId }) => {
+      qc.invalidateQueries({ queryKey: ['role-detail', targetAppId, targetRoleId] })
+      qc.invalidateQueries({ queryKey: ['role-settings-matrix', targetAppId] })
+      qc.invalidateQueries({ queryKey: ['assignments', targetAppId] })
       showToast('Assignment revoked immediately')
     },
     onError: (err: Error) => showToast(err.message),
   })
 
   const deleteAssign = useMutation({
-    mutationFn: ({ kind, id }: { kind: string; id: string }) => api.deleteAssignment(kind, id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['role-detail', selectedRoleId] })
-      qc.invalidateQueries({ queryKey: ['role-settings-matrix'] })
-      qc.invalidateQueries({ queryKey: ['assignments'] })
+    mutationFn: async ({ kind, id }: { kind: string; id: string }) => {
+      const targetAppId = activeAppId
+      const targetRoleId = selectedRoleId
+      await api.deleteAssignment(kind, id)
+      return { targetAppId, targetRoleId }
+    },
+    onSuccess: ({ targetAppId, targetRoleId }) => {
+      qc.invalidateQueries({ queryKey: ['role-detail', targetAppId, targetRoleId] })
+      qc.invalidateQueries({ queryKey: ['role-settings-matrix', targetAppId] })
+      qc.invalidateQueries({ queryKey: ['assignments', targetAppId] })
       showToast('Assignment removed')
     },
     onError: (err: Error) => showToast(err.message),

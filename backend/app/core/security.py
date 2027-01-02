@@ -303,7 +303,7 @@ def _resolve_actor_user_in_tenant(db, principal: Principal):
     from fastapi import HTTPException
     from sqlalchemy import select
     from app.models.tenant import User, UserIdentity
-    from app.services.identity_correlation import extract_entra_tenant_id, find_correlated_user
+    from app.services.identity_correlation import extract_entra_tenant_id, find_correlated_user, resolve_entra_provider_alias
 
     issuer = str(principal.claims.get("iss") or "").strip().rstrip("/") or None
     raw_oid = str(principal.claims.get("oid") or "").strip() or None
@@ -311,13 +311,28 @@ def _resolve_actor_user_in_tenant(db, principal: Principal):
     entra_oid = raw_oid if is_entra else None
     entra_tid = (str(principal.claims.get("tid") or "").strip() or extract_entra_tenant_id(issuer)) if is_entra else None
     if issuer:
+        resolved_alias = None
+        if entra_oid and entra_tid:
+            try:
+                from app.core.db import CentralSession
+                with CentralSession() as c_db:
+                    resolved_alias = resolve_entra_provider_alias(
+                        c_db,
+                        entra_tid,
+                        issuer=issuer,
+                        app_id=str(principal.claims.get("application_id") or "").strip() or None,
+                    )
+            except HTTPException:
+                return None
+            except Exception:
+                return None
         try:
             user = find_correlated_user(
                 db,
                 subject=principal.subject,
                 issuer=issuer,
                 external_id=entra_oid,
-                provider_alias="entra_id" if entra_oid else None,
+                provider_alias=resolved_alias,
                 tenant_id=entra_tid or principal.tenant_id,
             )
         except HTTPException:

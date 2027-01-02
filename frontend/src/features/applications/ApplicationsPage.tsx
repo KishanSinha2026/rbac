@@ -21,7 +21,14 @@ export function ApplicationsPage() {
   const [integrationMethod, setIntegrationMethod] = useState<'Middleware' | 'Gateway'>('Middleware')
   const [isolatedDatabase, setIsolatedDatabase] = useState(true)
 
-  const appsQ = useQuery({ queryKey: ['applications'], queryFn: api.listApplications })
+  const appsQ = useQuery({
+    queryKey: ['applications'],
+    queryFn: api.listApplications,
+    refetchInterval: query => {
+      const list = query.state.data || []
+      return list.some(a => a.database?.status === 'Pending' || a.database?.status === 'Provisioning') ? 1500 : false
+    },
+  })
 
   const createApp = useMutation({
     mutationFn: () =>
@@ -64,7 +71,17 @@ export function ApplicationsPage() {
     mutationFn: api.migrateAllApplications,
     onSuccess: res => {
       qc.invalidateQueries({ queryKey: ['applications'] })
-      showToast(`Migrated ${res.results.length} application database(s)`)
+      const statuses = res.results.map(r => String((r as { status?: string }).status || 'Unknown'))
+      const readyCount = statuses.filter(s => s === 'Ready').length
+      const pendingCount = statuses.filter(s => s === 'Pending' || s === 'Provisioning').length
+      const failedCount = statuses.filter(s => s === 'Failed').length
+      if (failedCount > 0) {
+        showToast(`Migration status: ${readyCount} Ready, ${pendingCount} queued, ${failedCount} Failed`)
+      } else if (pendingCount > 0) {
+        showToast(`Queued ${pendingCount} migration(s) for provisioning worker (${readyCount} already Ready)`)
+      } else {
+        showToast(`Verified ${readyCount} application database(s) Ready at head`)
+      }
     },
     onError: (err: Error) => showToast(err.message),
   })

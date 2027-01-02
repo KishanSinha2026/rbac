@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.security import decrypt
-from app.core.url_validation import validate_http_url
+from app.core.url_validation import is_blocked_ip, validate_http_url
 from app.models.tenant import AuditEvent, Resource, ResourceEndpoint, ScopeInstance
 
 
@@ -57,11 +57,7 @@ class ScopeResolutionResult:
 
 
 def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> bool:
-    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
-        return True
-    if not allow_private and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved):
-        return True
-    return False
+    return is_blocked_ip(ip_obj, allow_private=allow_private)
 
 
 def validate_resolver_url(raw_url: str, *, allow_private: bool = False) -> str:

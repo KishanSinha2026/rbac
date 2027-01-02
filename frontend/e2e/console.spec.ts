@@ -191,9 +191,19 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     const appBRoles = await appBRolesResp.json() as Array<{ name: string }>
     expect(appBRoles.some(r => r.name === roleName)).toBe(false)
 
-    // Switch to App A via UI context and verify role displays in UI
-    await page.evaluate((id) => localStorage.setItem('nexyom-app-id', id), createdApp!.id)
+    // Switch to App A using the real header app-switcher UI (never localStorage manipulation)
+    const appSwitcher = page.locator('header select').first()
+    await appSwitcher.waitFor({ state: 'visible', timeout: 10_000 })
+    await appSwitcher.selectOption(createdApp!.id)
     await page.goto('/roles')
+    await expect(page.locator('main').getByText(roleName).first()).toBeVisible({ timeout: 10_000 })
+
+    // Switch to App B via the real UI selector and confirm App A's role is NOT visible
+    await appSwitcher.selectOption(secondApp!.id)
+    await expect(page.locator('main').getByText(roleName)).toHaveCount(0)
+
+    // Switch back to App A via the real UI selector for remaining checks
+    await appSwitcher.selectOption(createdApp!.id)
     await expect(page.locator('main').getByText(roleName).first()).toBeVisible({ timeout: 10_000 })
 
     // Create a user, revoke access, confirm Paused, then restore access

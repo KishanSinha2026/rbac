@@ -273,3 +273,75 @@ def test_alembic_ini_has_no_hardcoded_dev_url_and_precedence():
     src = (backend_dir / "alembic" / "central" / "env.py").read_text(encoding="utf-8")
     assert "def _resolve_central_migration_url" in src
     assert 'cfg.attributes.get("sqlalchemy_url")' in src
+
+
+def test_admin_provisioning_another_user_no_unbound_local_error(monkeypatch):
+    app = _app()
+    monkeypatch.setattr(provisioning_api, "resolve_target_application", lambda *args, **kwargs: app)
+    @contextmanager
+    def session(*_):
+        yield object()
+    monkeypatch.setattr(provisioning_api, "tenant_db", session)
+    captured = {}
+    monkeypatch.setattr(provisioning_api, "provision_user_on_login", lambda **kwargs: captured.update(kwargs) or {"provisioned": True})
+
+    admin_actor = Principal(subject="admin-1", email="admin@example.test", client_id="ui", platform_admin=True, claims={"iss": "https://idp.example.test"})
+    res = provisioning_api.provision_on_login(
+        provisioning_api.LoginProvisionRequest(subject="new-user-1", email="new@example.test", displayName="New User"),
+        central=object(),
+        actor=admin_actor,
+    )
+    assert res["provisioned"] is True
+    assert captured["subject"] == "new-user-1"
+    assert captured["external_id"] is None
+    assert captured["provider_alias"] is None
+    assert captured["tenant_id"] is None
+
+    # Non-admin trying to provision another user is rejected with 403
+    regular_actor = Principal(subject="user-1", email="u@example.test", client_id="ui", platform_admin=False, claims={"iss": "https://idp.example.test"})
+    with pytest.raises(HTTPException) as exc:
+        provisioning_api.provision_on_login(
+            provisioning_api.LoginProvisionRequest(subject="other-user", email="other@example.test"),
+            central=object(),
+            actor=regular_actor,
+        )
+    assert exc.value.status_code == 403
+
+
+def test_resolve_entra_provider_alias_fails_closed_on_db_error_and_disabled():
+    from app.services.identity_correlation import resolve_entra_provider_alias
+
+    class _BrokenCentral:
+        def scalars(self, *a, **kw):
+            raise RuntimeError("DB connection dropped")
+
+    with pytest.raises(HTTPException) as db_exc:
+        resolve_entra_provider_alias(_BrokenCentral(), "tenant-abc", issuer="https://login.microsoftonline.com/tenant-abc/v2.0")
+    assert db_exc.value.status_code == 503
+
+    disabled_idp = SimpleNamespace(id="idp-1", status="Paused", type="Microsoft Entra ID", config={"tenantId": "tenant-abc"})
+    class _DisabledCentral:
+        def __init__(self): self.calls = 0
+        def scalars(self, *a, **kw):
+            self.calls += 1
+            return SimpleNamespace(all=lambda: [disabled_idp] if self.calls == 1 else [])
+
+    with pytest.raises(HTTPException) as dis_exc:
+        resolve_entra_provider_alias(_DisabledCentral(), "tenant-abc", issuer="https://login.microsoftonline.com/tenant-abc/v2.0", app_id="app-1")
+    assert dis_exc.value.status_code == 403
+
+
+def test_ad_object_guid_isolated_across_independent_authorities():
+    from app.services.identity_correlation import find_correlated_user, link_verified_identity
+    db = _db()
+    u1 = t.User(subject="ldap:dir-a:u1", name="Dir A User", email="a@corp.test", status="Active", type="Human", external_source="ldap")
+    u2 = t.User(subject="ldap:dir-b:u1", name="Dir B User", email="b@corp.test", status="Active", type="Human", external_source="ldap")
+    db.add_all([u1, u2])
+    db.flush()
+    shared_guid = "11111111-2222-3333-4444-555555555555"
+    link_verified_identity(db, u1, provider_alias="ldap:dir-a", external_id="u1", ad_guid=shared_guid, allow_initial_link=True)
+    link_verified_identity(db, u2, provider_alias="ldap:dir-b", external_id="u1", ad_guid=shared_guid, allow_initial_link=True)
+    db.commit()
+    assert find_correlated_user(db, subject="ldap:dir-a:u1", ad_guid=shared_guid, provider_alias="ldap:dir-a", external_id="u1").id == u1.id
+    assert find_correlated_user(db, subject="ldap:dir-b:u1", ad_guid=shared_guid, provider_alias="ldap:dir-b", external_id="u1").id == u2.id
+    assert u1.id != u2.id

@@ -56,7 +56,7 @@ class _FakeClient:
     def get(self, url, headers=None):
         return self.response
 
-    def stream(self, method, url, headers=None):
+    def stream(self, method, url, headers=None, **kwargs):
         return self.response
 
 
@@ -83,6 +83,7 @@ def test_import_openapi_url_auto_maps_verbs_and_blocks_metadata(monkeypatch):
         },
     }
     monkeypatch.setattr(discovery.httpx, "Client", lambda **kwargs: _FakeClient(_FakeResp(200, sample_spec)))
+    monkeypatch.setattr("app.services.scope_resolution.socket.getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))])
 
     actor = Principal(subject="admin", email=None, client_id=None, platform_admin=True, claims={})
     app.dependency_overrides[require_admin] = lambda: actor
@@ -286,6 +287,7 @@ def test_endpoints_pagination_over_400_and_url_streaming_security(monkeypatch):
             def stream(self, *a, **kw): return _OversizedStream()
 
         monkeypatch.setattr(discovery.httpx, "Client", _FakeClient)
+        monkeypatch.setattr("app.services.scope_resolution.socket.getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))])
         big = client.post("/api/v1/endpoints/import-url", json={"appId": "app-a", "url": "https://example.com/openapi.json"})
         assert big.status_code == 413
     finally:

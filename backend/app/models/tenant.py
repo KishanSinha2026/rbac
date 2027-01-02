@@ -25,6 +25,7 @@ class UserIdentity(IdMixin, TimestampMixin, TenantBase):
     __table_args__ = (
         UniqueConstraint("issuer", "subject", name="uq_user_identity_issuer_subject"),
         UniqueConstraint("provider_alias", "tenant_id", "external_id", name="uq_user_identity_provider_tenant_external"),
+        UniqueConstraint("provider_alias", "tenant_id", "ad_object_guid", name="uq_user_identity_authority_ad_guid"),
     )
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     issuer: Mapped[str | None] = mapped_column(String(500))
@@ -32,7 +33,7 @@ class UserIdentity(IdMixin, TimestampMixin, TenantBase):
     provider_alias: Mapped[str | None] = mapped_column(String(120))
     tenant_id: Mapped[str | None] = mapped_column(String(180), index=True)
     external_id: Mapped[str | None] = mapped_column(String(180))
-    ad_object_guid: Mapped[str | None] = mapped_column(String(36), unique=True)
+    ad_object_guid: Mapped[str | None] = mapped_column(String(36), index=True)
     verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

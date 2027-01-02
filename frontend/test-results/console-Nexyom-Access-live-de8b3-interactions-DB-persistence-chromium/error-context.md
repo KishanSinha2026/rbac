@@ -1,0 +1,201 @@
+# Instructions
+
+- Following Playwright test failed.
+- Explain why, be concise, respect Playwright best practices.
+- Provide a snippet of code with the fix, if possible.
+
+# Test info
+
+- Name: console.spec.ts >> Nexyom Access live console & Keycloak OIDC E2E >> authenticated Keycloak E2E: full RBAC console interactions & DB persistence
+- Location: e2e\console.spec.ts:102:3
+
+# Error details
+
+```
+Test timeout of 30000ms exceeded.
+```
+
+```
+Error: apiRequestContext.get: Target page, context or browser has been closed
+```
+
+# Page snapshot
+
+```yaml
+- generic [ref=f12e3]:
+  - complementary [ref=f12e4]:
+    - link "nexyom. Enterprise RBAC" [ref=f12e5] [cursor=pointer]:
+      - /url: /
+      - generic [ref=f12e10]:
+        - generic [ref=f12e11]: nexyom.
+        - generic [ref=f12e12]: Enterprise RBAC
+    - navigation "Primary navigation" [ref=f12e14]:
+      - link "Dashboard" [ref=f12e15] [cursor=pointer]:
+        - /url: /
+      - button "Integration Management" [ref=f12e23] [cursor=pointer]
+      - link "Scope Management" [ref=f12e29] [cursor=pointer]:
+        - /url: /scopes
+      - link "Resource & Action Management" [ref=f12e35] [cursor=pointer]:
+        - /url: /resources
+      - button "Roles & Permissions" [ref=f12e42] [cursor=pointer]
+      - button "User & Group Management" [ref=f12e49] [cursor=pointer]
+      - generic [ref=f12e58]:
+        - button "Monitoring & Audit" [expanded] [ref=f12e59] [cursor=pointer]
+        - generic [ref=f12e65]:
+          - link "Audit logs" [ref=f12e66] [cursor=pointer]:
+            - /url: ""
+          - link "Monitoring" [ref=f12e68] [cursor=pointer]:
+            - /url: /monitoring
+          - link "Enforcement" [ref=f12e70] [cursor=pointer]:
+            - /url: /enforcement
+          - link "Governance" [ref=f12e72] [cursor=pointer]:
+            - /url: /governance
+          - link "Policy simulator" [ref=f12e74] [cursor=pointer]:
+            - /url: /simulator
+      - link "Settings" [ref=f12e76] [cursor=pointer]:
+        - /url: /settings
+    - button "Collapse sidebar" [ref=f12e82] [cursor=pointer]
+  - generic [ref=f12e86]:
+    - banner [ref=f12e87]:
+      - generic [ref=f12e88]:
+        - combobox "Switch active application" [ref=f12e95]:
+          - option "E2E-App-A-1798890288111 (Draft)" [selected]
+          - option "E2E-App-B-1798890288111 (Draft)"
+        - link "Disabled" [ref=f12e96] [cursor=pointer]:
+          - /url: /enforcement
+        - generic [ref=f12e98]: Local / SaaS
+      - generic [ref=f12e99]:
+        - button "Search anything ⌘ K" [ref=f12e100] [cursor=pointer]:
+          - text: Search anything
+          - generic [ref=f12e104]: ⌘ K
+        - button "Switch to dark theme" [ref=f12e105] [cursor=pointer]
+        - button "Notifications" [ref=f12e109] [cursor=pointer]
+        - button "Profile menu" [ref=f12e114] [cursor=pointer]: NX
+    - main [ref=f12e115]:
+      - generic [ref=f12e116]:
+        - link "E2E-App-A-1798890288111" [ref=f12e117] [cursor=pointer]:
+          - /url: /
+        - generic [ref=f12e120]: Audit logs
+      - generic [ref=f12e121]:
+        - generic [ref=f12e122]:
+          - paragraph [ref=f12e123]: Continuous append-only audit logging
+          - heading "Audit Logs" [level=1] [ref=f12e124]
+          - paragraph [ref=f12e125]: Searchable, secret-redacted trail across authentication, sync, configuration, policy updates, and authorization decisions with 12-month retention protection.
+        - generic [ref=f12e127]:
+          - 'button "User manual: Audit & exports" [ref=f12e129] [cursor=pointer]'
+          - button "Access review CSV" [ref=f12e133] [cursor=pointer]
+          - button "Export all CSV" [ref=f12e137] [cursor=pointer]
+      - generic [ref=f12e141]:
+        - generic [ref=f12e142]:
+          - textbox "Search actor, action, target, source" [ref=f12e147]
+          - combobox [ref=f12e148]:
+            - option "All results" [selected]
+            - option "Allowed"
+            - option "Denied"
+            - option "Changed"
+          - combobox [ref=f12e149]:
+            - option "All categories" [selected]
+            - option "Authorization"
+            - option "RBAC"
+            - option "Configuration"
+            - option "Discovery"
+            - option "DirectorySync"
+            - option "Enforcement"
+            - option "Security"
+            - option "Lifecycle"
+            - option "Compliance"
+            - option "Platform"
+        - table [ref=f12e151]:
+          - rowgroup [ref=f12e152]:
+            - row [ref=f12e153]:
+              - columnheader "Time" [ref=f12e154]
+              - columnheader "Actor" [ref=f12e155]
+              - columnheader "Category" [ref=f12e156]
+              - columnheader "Action" [ref=f12e157]
+              - columnheader "Target" [ref=f12e158]
+              - columnheader "Result" [ref=f12e159]
+              - columnheader "Source" [ref=f12e160]
+          - rowgroup [ref=f12e161]:
+            - row [ref=f12e162]:
+              - cell "1/2/2027, 5:15:10 PM" [ref=f12e163]
+              - cell "73e6e73b-98f3-4710-991d-89e44faf3798" [ref=f12e164]
+              - cell "Security" [ref=f12e165]
+              - cell "user:access-restored" [ref=f12e167]
+              - cell "e2e-rev-1798890310042@ci.test" [ref=f12e168]
+              - cell "Changed" [ref=f12e169]
+              - cell "Admin API" [ref=f12e171]
+            - row [ref=f12e172]:
+              - cell "1/2/2027, 5:15:10 PM" [ref=f12e173]
+              - cell "73e6e73b-98f3-4710-991d-89e44faf3798" [ref=f12e174]
+              - cell "Security" [ref=f12e175]
+              - cell "user:access-revoked" [ref=f12e177]
+              - cell "e2e-rev-1798890310042@ci.test" [ref=f12e178]
+              - cell "Denied" [ref=f12e179]
+              - cell "Admin API" [ref=f12e181]
+            - row [ref=f12e182]:
+              - cell "1/2/2027, 5:15:10 PM" [ref=f12e183]
+              - cell "73e6e73b-98f3-4710-991d-89e44faf3798" [ref=f12e184]
+              - cell "Configuration" [ref=f12e185]
+              - cell "users:create" [ref=f12e187]
+              - cell "843f8ff4-6b5f-4860-a73a-5259107ef238" [ref=f12e188]
+              - cell "Changed" [ref=f12e189]
+              - cell "Admin API" [ref=f12e191]
+            - row [ref=f12e192]:
+              - cell "1/2/2027, 5:15:06 PM" [ref=f12e193]
+              - cell "73e6e73b-98f3-4710-991d-89e44faf3798" [ref=f12e194]
+              - cell "Configuration" [ref=f12e195]
+              - cell "roles:update" [ref=f12e197]
+              - cell "af62c23d-fdfc-4f0a-a67a-5b68dff072f7" [ref=f12e198]
+              - cell "Changed" [ref=f12e199]
+              - cell "Admin API" [ref=f12e201]
+            - row [ref=f12e202]:
+              - cell "1/2/2027, 5:15:06 PM" [ref=f12e203]
+              - cell "73e6e73b-98f3-4710-991d-89e44faf3798" [ref=f12e204]
+              - cell "Configuration" [ref=f12e205]
+              - cell "roles:create" [ref=f12e207]
+              - cell "af62c23d-fdfc-4f0a-a67a-5b68dff072f7" [ref=f12e208]
+              - cell "Changed" [ref=f12e209]
+              - cell "Admin API" [ref=f12e211]
+            - row [ref=f12e212]:
+              - cell "1/2/2027, 5:14:58 PM" [ref=f12e213]
+              - cell "73e6e73b-98f3-4710-991d-89e44faf3798" [ref=f12e214]
+              - cell "Platform" [ref=f12e215]
+              - cell "application:register" [ref=f12e217]
+              - cell "d5b923c0-5ea7-4c7b-8f5e-89b868511524" [ref=f12e218]
+              - cell "Changed" [ref=f12e219]
+              - cell "Admin API" [ref=f12e221]
+            - row [ref=f12e222]:
+              - cell "1/2/2027, 5:14:50 PM" [ref=f12e223]
+              - cell "73e6e73b-98f3-4710-991d-89e44faf3798" [ref=f12e224]
+              - cell "Platform" [ref=f12e225]
+              - cell "application:register" [ref=f12e227]
+              - cell "769f40ef-6b18-4872-82dd-04c61560cabc" [ref=f12e228]
+              - cell "Changed" [ref=f12e229]
+              - cell "Admin API" [ref=f12e231]
+        - generic [ref=f12e232]:
+          - generic [ref=f12e233]: Showing 7 of 7 total events (append-only · secrets redacted)
+          - generic [ref=f12e234]:
+            - button "Previous" [disabled] [ref=f12e235]
+            - generic [ref=f12e236]: 1 / 1
+            - button "Next" [disabled] [ref=f12e237]
+      - generic [ref=f12e238]:
+        - generic [ref=f12e239]:
+          - generic [ref=f12e240]:
+            - heading "Retention & Verified Archives" [level=2] [ref=f12e241]
+            - paragraph [ref=f12e245]: "Policy: 365 days (minimum 365 days) · Last success: 1/2/2027, 5:14:24 PM"
+          - generic [ref=f12e246]:
+            - generic [ref=f12e247]: Success
+            - button "Run archival" [ref=f12e248] [cursor=pointer]
+        - table [ref=f12e250]:
+          - rowgroup [ref=f12e251]:
+            - row [ref=f12e252]:
+              - columnheader "Window" [ref=f12e253]
+              - columnheader "Records" [ref=f12e254]
+              - columnheader "SHA-256" [ref=f12e255]
+              - columnheader "Integrity" [ref=f12e256]
+              - columnheader "Created by" [ref=f12e257]
+              - columnheader "Actions" [ref=f12e258]
+          - rowgroup [ref=f12e259]:
+            - row [ref=f12e260]:
+              - cell "No audit archives created yet." [ref=f12e261]
+```

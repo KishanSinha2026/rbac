@@ -361,7 +361,9 @@ def provision_database(app: Application, db: Session, *, force_isolated: bool = 
         is_restricted = bool(mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user)
         if is_restricted:
             _apply_restricted_runtime_grants(migration_url, settings.tenant_database_user)
-        applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version") or expected_head
+        applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version")
+        if not applied_rev:
+            raise RuntimeError("Unable to verify applied Alembic revision after provisioning")
         if is_restricted:
             _verify_runtime_db_access(runtime_url, settings.tenant_database_user, expect_restricted=True)
     except Exception:

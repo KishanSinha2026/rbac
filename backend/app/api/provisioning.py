@@ -185,6 +185,10 @@ def provision_on_login(body: LoginProvisionRequest | None = None, request: Reque
     """
     opts = body or LoginProvisionRequest()
     app = resolve_target_application(request, central, actor, explicit_app_id=appId)
+    is_entra = False
+    entra_oid: str | None = None
+    entra_tid: str | None = None
+    corr_alias: str | None = None
     if opts.subject and opts.subject != actor.subject:
         if not actor.platform_admin and actor.claims.get("service_account") is not True:
             raise HTTPException(status_code=403, detail="Cannot provision another user")
