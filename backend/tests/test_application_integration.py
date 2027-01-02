@@ -62,7 +62,7 @@ def test_verified_guid_correlates_ad_user_and_keycloak_subject_without_email_mer
 
     result = provisioning.provision_user_on_login(
         db, "app-1", subject="keycloak-sub", issuer="https://sso.example.test/realms/team",
-        ad_object_guid=guid, email="same@example.test",
+        ad_object_guid=guid, provider_alias="ldap", email="same@example.test",
     )
     assert result["userId"] == ad_user.id
     assert db.scalar(select(t.UserIdentity).where(t.UserIdentity.subject == "keycloak-sub")).user_id == ad_user.id

@@ -231,7 +231,7 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     await expect(detailDlg.getByRole('button', { name: /restore access/i })).toBeVisible({ timeout: 10_000 })
     await detailDlg.getByRole('button', { name: /restore access/i }).click()
     await expect(detailDlg.getByRole('button', { name: /revoke access/i })).toBeVisible({ timeout: 10_000 })
-    await detailDlg.getByRole('button', { name: /^close$/i }).click()
+    await detailDlg.getByRole('button', { name: /^close$/i }).last().click()
 
     // 4. Verify real authenticated reads across console pages (strict multi-app header resolution!)
     for (const [route, heading] of [

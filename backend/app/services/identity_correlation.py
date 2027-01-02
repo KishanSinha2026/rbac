@@ -164,34 +164,31 @@ def find_correlated_user(
     norm_ext = external_id.strip() if external_id else None
 
     subject_uid = None
+    guid_uid = None
+    ext_uid = None
     if norm_issuer and subject:
         sub_links = list(db.scalars(select(UserIdentity).where(UserIdentity.issuer == norm_issuer, UserIdentity.subject == subject)).all())
         subject_uid = _single_user_id(sub_links, db, subject, "issuer+subject", norm_issuer, norm_alias, norm_tenant)
 
-    guid_uid = None
     if ad_guid:
         if not norm_alias and not norm_tenant and not norm_issuer:
             _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "ad_object_guid lookup without authority", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
             raise HTTPException(status_code=409, detail="Directory authority is required for AD objectGUID correlation")
         guid_q = select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid)
-        # Strict equality on every authority column — never match legacy rows with NULL authority fields.
+        # Strict equality on provider_alias and tenant_id — never match legacy rows with NULL authority fields.
         guid_q = guid_q.where(UserIdentity.provider_alias == norm_alias) if norm_alias else guid_q.where(UserIdentity.provider_alias.is_(None))
         guid_q = guid_q.where(UserIdentity.tenant_id == norm_tenant) if norm_tenant else guid_q.where(UserIdentity.tenant_id.is_(None))
-        guid_q = guid_q.where(UserIdentity.issuer == norm_issuer) if norm_issuer else guid_q.where(UserIdentity.issuer.is_(None))
+        if norm_issuer:
+            # LDAP-synced directory rows legitimately store issuer=NULL under an explicit ldap[:<id>] authority.
+            if norm_alias and (norm_alias == "ldap" or norm_alias.startswith("ldap:")):
+                guid_q = guid_q.where((UserIdentity.issuer == norm_issuer) | (UserIdentity.issuer.is_(None)))
+            else:
+                guid_q = guid_q.where(UserIdentity.issuer == norm_issuer)
+        else:
+            guid_q = guid_q.where(UserIdentity.issuer.is_(None))
         guid_links = list(db.scalars(guid_q).all())
         guid_uid = _single_user_id(guid_links, db, subject, "ad_object_guid", norm_issuer, norm_alias, norm_tenant)
-        if not guid_uid and not (subject_uid or ext_uid):
-            legacy_q = select(UserIdentity).where(
-                UserIdentity.ad_object_guid == ad_guid,
-                UserIdentity.provider_alias.is_(None),
-                UserIdentity.tenant_id.is_(None),
-                UserIdentity.issuer.is_(None),
-            )
-            if db.scalars(legacy_q).first() is not None:
-                _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "Ambiguous legacy AD objectGUID without authority binding", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
-                raise HTTPException(status_code=409, detail="Ambiguous legacy AD objectGUID without authority binding; administrator reconciliation required")
 
-    ext_uid = None
     if norm_ext and norm_alias:
         if norm_alias == "entra_id" and norm_tenant:
             # Match both legacy `entra_id` and connection-scoped `entra_id:<idp_id>` strictly within verified tenant_id.
@@ -215,6 +212,18 @@ def find_correlated_user(
         # Refuse unscoped external_id matching across providers.
         _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "external_id lookup without provider_alias", issuer=norm_issuer, tenant_id=norm_tenant)
         raise HTTPException(status_code=409, detail="Provider alias is required for external identifier correlation")
+
+    if ad_guid and not guid_uid and not (subject_uid or ext_uid):
+        # Fail closed if a legacy row with this GUID lacks all authority fields.
+        legacy_q = select(UserIdentity).where(
+            UserIdentity.ad_object_guid == ad_guid,
+            UserIdentity.provider_alias.is_(None),
+            UserIdentity.tenant_id.is_(None),
+            UserIdentity.issuer.is_(None),
+        )
+        if db.scalars(legacy_q).first() is not None:
+            _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "Ambiguous legacy AD objectGUID without authority binding", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+            raise HTTPException(status_code=409, detail="Ambiguous legacy AD objectGUID without authority binding; administrator reconciliation required")
 
     matched_ids = {uid for uid in (subject_uid, guid_uid, ext_uid) if uid}
     if len(matched_ids) > 1:
@@ -335,7 +344,8 @@ def link_verified_identity(
         guid_q = select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid)
         guid_q = guid_q.where(UserIdentity.provider_alias == norm_alias) if norm_alias else guid_q.where(UserIdentity.provider_alias.is_(None))
         guid_q = guid_q.where(UserIdentity.tenant_id == norm_tenant) if norm_tenant else guid_q.where(UserIdentity.tenant_id.is_(None))
-        guid_q = guid_q.where(UserIdentity.issuer == norm_issuer) if norm_issuer else guid_q.where(UserIdentity.issuer.is_(None))
+        if not (norm_alias and (norm_alias == "ldap" or norm_alias.startswith("ldap:"))):
+            guid_q = guid_q.where(UserIdentity.issuer == norm_issuer) if norm_issuer else guid_q.where(UserIdentity.issuer.is_(None))
         link = db.scalar(guid_q)
         if link:
             if link.user_id != user.id:
