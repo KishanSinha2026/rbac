@@ -40,23 +40,37 @@ def mint_delegated_token(
     tenant_key: str | None = None,
     application_id: str | None = None,
     ttl_seconds: int = 300,
+    max_exp: int | None = None,
     token_type: str = "exchanged-access-token",
+    origin_issuer: str | None = None,
+    origin_provider_alias: str | None = None,
+    origin_external_id: str | None = None,
+    origin_tenant_id: str | None = None,
     extra_claims: dict | None = None,
 ) -> tuple[str, dict]:
     """Mint a short-lived HS256-signed Nexyom delegated/exchanged token."""
-    ttl = max(60, min(int(ttl_seconds), 3600))
+    ttl = max(1, min(int(ttl_seconds), 3600))
     now = datetime.now(timezone.utc)
-    exp = now + timedelta(seconds=ttl)
+    now_ts = int(now.timestamp())
+    exp_ts = now_ts + ttl
+    if max_exp is not None:
+        exp_ts = min(exp_ts, int(max_exp))
+        if exp_ts <= now_ts:
+            raise ValueError("Source token has expired")
     jti = secrets.token_urlsafe(18)
     header = {"alg": "HS256", "typ": "JWT"}
+    reserved = {
+        "iss", "sub", "aud", "jti", "iat", "exp", "application_id", "token_use",
+        "origin_iss", "origin_provider_alias", "origin_external_id", "origin_tenant_id",
+    }
     payload: dict = {
         "iss": "nexyom-access",
         "sub": subject,
         "aud": audience,
         "scope": " ".join(dict.fromkeys(s for s in scopes if s)),
         "jti": jti,
-        "iat": int(now.timestamp()),
-        "exp": int(exp.timestamp()),
+        "iat": now_ts,
+        "exp": exp_ts,
         "token_use": token_type,
     }
     if application_id:
@@ -65,9 +79,17 @@ def mint_delegated_token(
         payload["act"] = {"sub": actor_subject}
     if tenant_key:
         payload["tenant_id"] = tenant_key
+    if origin_issuer:
+        payload["origin_iss"] = str(origin_issuer).strip().rstrip("/")
+    if origin_provider_alias:
+        payload["origin_provider_alias"] = str(origin_provider_alias).strip()
+    if origin_external_id:
+        payload["origin_external_id"] = str(origin_external_id).strip()
+    if origin_tenant_id:
+        payload["origin_tenant_id"] = str(origin_tenant_id).strip()
     if extra_claims:
         for k, v in extra_claims.items():
-            if k not in {"iss", "sub", "aud", "jti", "iat", "exp", "application_id", "token_use"}:
+            if k not in reserved:
                 payload[k] = v
 
     header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))

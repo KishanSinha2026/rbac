@@ -537,31 +537,33 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
     reverse_type_map = {v: k for k, v in type_match_map.items()}
     effective_source = opts.source
 
-    def _app_idp_scope_clause(app_id_val: str):
-        from sqlalchemy import or_
-        from app.models.central import ApplicationIdentityProvider
-        linked_ids = list(central.scalars(
-            select(ApplicationIdentityProvider.identity_provider_id).where(
-                ApplicationIdentityProvider.application_id == app_id_val,
+    def _authorized_provider_rows(stmt, *, usage: str = "sync") -> list:
+        from app.services.identity_correlation import authorize_application_providers
+        if not hasattr(central, "scalars"):
+            single = central.scalar(stmt)
+            rows = [single] if single is not None else []
+        else:
+            rows = list(central.scalars(stmt).all())
+        return authorize_application_providers(central, resolved, rows, usage=usage, require_active=True)
+
+    def _pick_single_provider(rows: list, label: str):
+        if len(rows) > 1:
+            primary = [r for r in rows if getattr(r, "is_primary", False)]
+            if len(primary) == 1:
+                return primary[0]
+            raise HTTPException(
+                status_code=409,
+                detail=f"Multiple active {label} providers are authorized for this application; mark one primary or remove unused links.",
             )
-        ).all()) if hasattr(central, "scalars") else []
-        if not getattr(settings, "single_application_mode", False):
-            if linked_ids:
-                return or_(IdentityProvider.application_id == app_id_val, IdentityProvider.id.in_(linked_ids))
-            return IdentityProvider.application_id == app_id_val
-        if linked_ids:
-            return or_(IdentityProvider.application_id == app_id_val, IdentityProvider.application_id.is_(None), IdentityProvider.id.in_(linked_ids))
-        return or_(IdentityProvider.application_id == app_id_val, IdentityProvider.application_id.is_(None))
+        return rows[0] if rows else None
 
     if effective_source == "auto" and settings.is_on_premises:
-        active_idps = central.scalars(
+        active_idps = _authorized_provider_rows(
             select(IdentityProvider)
-            .where(
-                IdentityProvider.status == "Active",
-                _app_idp_scope_clause(resolved),
-            )
-            .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc())
-        ).all()
+            .where(IdentityProvider.status == "Active")
+            .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc()),
+            usage="sync",
+        )
         ldap_idp = next((p for p in active_idps if p.protocol == "LDAP"), None)
         if ldap_idp:
             effective_source = "ldap"
@@ -601,25 +603,27 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
 
     if effective_source in type_match_map:
         target_type = type_match_map[effective_source]
-        idp = central.scalar(
+        api_candidates = _authorized_provider_rows(
             select(IdentityProvider)
             .where(
                 IdentityProvider.type == target_type,
                 IdentityProvider.status == "Active",
                 IdentityProvider.protocol != "SCIM",
-                _app_idp_scope_clause(resolved),
             )
-            .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc())
+            .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc()),
+            usage="sync",
         )
+        idp = _pick_single_provider(api_candidates, target_type)
         if not idp:
-            scim_only = central.scalar(
+            scim_candidates = _authorized_provider_rows(
                 select(IdentityProvider).where(
                     IdentityProvider.type == target_type,
                     IdentityProvider.status == "Active",
                     IdentityProvider.protocol == "SCIM",
-                    _app_idp_scope_clause(resolved),
-                )
+                ),
+                usage="provisioning",
             )
+            scim_only = scim_candidates[0] if scim_candidates else None
             if scim_only:
                 raise HTTPException(
                     status_code=422,
@@ -730,25 +734,25 @@ def sync_directory(app_id: str = "primary", body: DirectorySyncRequest | None = 
         return {"status": sync_status, "source": effective_source, "scope": effective_scope, "groups": group_count, "users": user_count, "disabled": disabled, "deletedGroups": paused_groups, "imported": group_count + user_count, "complete": is_complete, "errors": sync_errors}
 
     if use_ldap:
-        scope_clause = _app_idp_scope_clause(resolved)
         if effective_source == "active_directory":
-            idp = central.scalar(
+            ldap_stmt = (
                 select(IdentityProvider)
-                .where(IdentityProvider.type.in_(["Active Directory", "AD / LDAP / LDAPS"]), IdentityProvider.status == "Active", scope_clause)
+                .where(IdentityProvider.type.in_(["Active Directory", "AD / LDAP / LDAPS"]), IdentityProvider.status == "Active")
                 .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc())
             )
         elif effective_source == "ldap":
-            idp = central.scalar(
+            ldap_stmt = (
                 select(IdentityProvider)
-                .where(IdentityProvider.type.in_(["LDAP / LDAPS", "AD / LDAP / LDAPS"]), IdentityProvider.status == "Active", scope_clause)
+                .where(IdentityProvider.type.in_(["LDAP / LDAPS", "AD / LDAP / LDAPS"]), IdentityProvider.status == "Active")
                 .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc())
             )
         else:
-            idp = central.scalar(
+            ldap_stmt = (
                 select(IdentityProvider)
-                .where(IdentityProvider.protocol == "LDAP", IdentityProvider.status == "Active", scope_clause)
+                .where(IdentityProvider.protocol == "LDAP", IdentityProvider.status == "Active")
                 .order_by(IdentityProvider.is_primary.desc(), IdentityProvider.updated_at.desc())
             )
+        idp = _pick_single_provider(_authorized_provider_rows(ldap_stmt, usage="sync"), "AD/LDAP")
         cfg = dict(idp.config) if (idp and idp.config) else {}
         if not idp:
             raise HTTPException(

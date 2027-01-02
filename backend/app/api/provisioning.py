@@ -282,6 +282,7 @@ def revoke_user_access(
             category="Security",
             metadata_json={"reason": body.reason, "userId": user.id},
         ))
+        rev_epoch = int(now.timestamp() * 1_000_000)
         kc_entry = None
         if do_kc:
             kc_entry = enqueue_outbox_operation(
@@ -289,8 +290,8 @@ def revoke_user_access(
                 event_type="user.logout",
                 target_system="keycloak_logout",
                 target_ref=user_subject,
-                payload={"userId": user.id, "subject": user_subject, "reason": body.reason},
-                idempotency_key=f"kc-logout:{user.id}:{rev_ts}",
+                payload={"userId": user.id, "subject": user_subject, "reason": body.reason, "revokedAt": now.isoformat(), "revocationEpoch": rev_epoch},
+                idempotency_key=f"kc-logout:{user.id}:{rev_epoch}",
             )
         wh_entries = enqueue_webhook_outbox_events(
             db,
@@ -385,6 +386,30 @@ def restore_user_access(
             category="Security",
             metadata_json={"userId": user.id},
         ))
+        # Atomically supersede any queued keycloak_logout operations from prior revocations.
+        from app.models.tenant import LifecycleOutbox
+        pending_logouts = list(db.scalars(
+            select(LifecycleOutbox).where(
+                LifecycleOutbox.target_system == "keycloak_logout",
+                LifecycleOutbox.status == "Pending",
+                LifecycleOutbox.target_ref == user.subject,
+            )
+        ).all())
+        for pl in pending_logouts:
+            pl.status = "Completed"
+            pl.completed_at = now
+            pl.last_error = "Superseded by user access restoration"
+            pl.updated_at = now
+            db.add(AuditEvent(
+                actor=actor.subject,
+                subject=user.subject,
+                action="outbox:superseded:user.logout",
+                target=f"keycloak_logout:{user.subject}",
+                result="Changed",
+                source="Lifecycle Outbox",
+                category="Lifecycle",
+                metadata_json={"outboxId": pl.id, "userId": user.id},
+            ))
         wh_entries = enqueue_webhook_outbox_events(
             db,
             "user.restored",

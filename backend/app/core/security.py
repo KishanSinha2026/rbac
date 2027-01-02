@@ -776,8 +776,8 @@ def _is_platform_admin_in_db(subject: str, issuer: str | None = None) -> bool:
 
     norm_subject = str(subject or "").strip()
     norm_issuer = str(issuer or "").strip().rstrip("/")
-    if not norm_subject or not norm_issuer:
-        # Provider-bound check: NEVER grant platform admin from subject alone without verified issuer.
+    if not norm_subject or not norm_issuer or norm_issuer == "nexyom-access":
+        # Provider-bound check: NEVER grant platform admin from subject alone or internal delegated tokens.
         return False
 
     with CentralSession() as db:
@@ -797,11 +797,48 @@ def _is_platform_admin_in_db(subject: str, issuer: str | None = None) -> bool:
 
 
 def require_admin(principal: Principal = Depends(current_principal)) -> Principal:
+    if principal.claims.get("iss") == "nexyom-access" or principal.claims.get("token_use") in {"service-account-token", "exchanged-access-token"}:
+        raise HTTPException(status_code=403, detail="Internal delegated tokens cannot acquire platform administrator privileges")
     if not principal.platform_admin:
         if not _is_platform_admin_in_db(principal.subject, principal.claims.get("iss")):
             raise HTTPException(status_code=403, detail="Platform administrator role required")
         return replace(principal, platform_admin=True)
     return principal
+
+
+def extract_verified_identity(principal: Principal, central=None, app_id: str | None = None) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return canonical (verified_issuer, verified_external_id, verified_tenant_id, verified_provider_alias).
+
+    For internally signed exchanged-access tokens, unwraps the preserved original identity claims
+    so every decision/cache/effective-permission path resolves the exact same directory/OIDC user record.
+    """
+    from app.services.identity_correlation import extract_entra_tenant_id, resolve_entra_provider_alias
+
+    claims = principal.claims or {}
+    if claims.get("iss") == "nexyom-access" and claims.get("token_use") == "exchanged-access-token":
+        origin_iss = str(claims.get("origin_iss") or "").strip().rstrip("/") or None
+        is_entra = bool(origin_iss and "login.microsoftonline.com" in origin_iss.lower())
+        origin_ext = str(claims.get("origin_external_id") or "").strip() or None
+        origin_tid = (
+            str(claims.get("origin_tenant_id") or claims.get("tenant_id") or "").strip()
+            or (extract_entra_tenant_id(origin_iss) if is_entra else None)
+            or principal.tenant_id
+        )
+        origin_alias = str(claims.get("origin_provider_alias") or "").strip() or None
+        if not origin_alias and is_entra and origin_ext and central is not None:
+            origin_alias = resolve_entra_provider_alias(central, origin_tid, issuer=origin_iss, app_id=app_id)
+        return origin_iss, origin_ext, origin_tid, origin_alias
+
+    verified_issuer = str(claims.get("iss") or "").strip().rstrip("/") or None
+    is_entra = bool(verified_issuer and "login.microsoftonline.com" in verified_issuer.lower())
+    verified_oid = str(claims.get("oid") or "").strip() or None if is_entra else None
+    verified_tid = (
+        str(claims.get("tid") or "").strip() or extract_entra_tenant_id(verified_issuer)
+    ) if is_entra else principal.tenant_id
+    verified_alias = None
+    if verified_oid and central is not None:
+        verified_alias = resolve_entra_provider_alias(central, verified_tid, issuer=verified_issuer, app_id=app_id)
+    return verified_issuer, verified_oid, verified_tid, verified_alias
 
 
 def _token_audiences(principal: Principal) -> set[str]:
@@ -926,12 +963,42 @@ def require_tenant_access(app_id: str, principal: Principal, central=None) -> No
     if principal.platform_admin:
         return
     token_app = str(principal.claims.get("application_id") or "").strip()
+    # Internally signed Nexyom tokens follow the internal verification contract (never external OIDC binding).
+    if principal.claims.get("iss") == "nexyom-access":
+        tok_use = principal.claims.get("token_use")
+        if tok_use not in {"service-account-token", "exchanged-access-token"}:
+            raise HTTPException(status_code=403, detail="Unsupported internal token type")
+        if not token_app or token_app != app_id:
+            raise HTTPException(status_code=403, detail="Application boundary violation")
+        if tok_use == "exchanged-access-token":
+            origin_iss = str(principal.claims.get("origin_iss") or "").strip().rstrip("/")
+            if origin_iss:
+                from app.models.central import Application
+                def _verify_origin(c_db) -> None:
+                    app_row = c_db.get(Application, app_id) if hasattr(c_db, "get") else None
+                    if not app_row:
+                        raise HTTPException(status_code=403, detail="Application not found for token binding verification")
+                    # Ensure original identity's issuer matches app's configured issuer when app configures one.
+                    cfg = getattr(app_row, "auth_config", None) or {}
+                    app_iss = str(cfg.get("jwtIssuer") or "").strip().rstrip("/")
+                    if app_iss and origin_iss != app_iss:
+                        raise HTTPException(status_code=403, detail="Exchanged token origin issuer does not match application binding")
+                if central is not None and hasattr(central, "get"):
+                    _verify_origin(central)
+                elif central is None:
+                    try:
+                        from app.core.db import CentralSession
+                        with CentralSession() as c_db:
+                            _verify_origin(c_db)
+                    except HTTPException:
+                        raise
+                    except Exception as exc:
+                        raise HTTPException(status_code=403, detail="Unable to verify exchanged token origin binding") from exc
+        return
+
     if token_app:
         if token_app != app_id:
             raise HTTPException(status_code=403, detail="Application boundary violation")
-        # Service-account tokens are already HMAC-verified against the target app DB's ServiceAccount row.
-        if principal.claims.get("token_use") == "service-account-token":
-            return
         # Never bypass server-side OIDC issuer/audience/client binding when central session is absent.
         from app.models.central import Application
 

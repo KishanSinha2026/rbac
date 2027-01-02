@@ -243,13 +243,64 @@ def issue_service_account_token(body: ServiceAccountTokenRequest, request: Reque
 
 # --- OAuth Token Exchange (RFC 8693), Introspection & Revocation ---
 
+def _allowed_exchange_audiences(app, source_sa: ServiceAccount | None = None) -> set[str]:
+    """Compute the explicit set of target audiences permitted for token exchange in this application."""
+    from app.core.config import get_settings
+    allowed: set[str] = set()
+    if source_sa is not None and source_sa.allowed_audiences:
+        allowed.update(str(a).strip() for a in source_sa.allowed_audiences if str(a).strip())
+    auth_cfg = getattr(app, "auth_config", None) or {}
+    authz_cfg = getattr(app, "authorization_config", None) or {}
+    if isinstance(auth_cfg, dict) and auth_cfg.get("jwtAudience"):
+        allowed.add(str(auth_cfg["jwtAudience"]).strip())
+    if isinstance(authz_cfg, dict) and isinstance(authz_cfg.get("allowedAudiences"), list):
+        allowed.update(str(a).strip() for a in authz_cfg["allowedAudiences"] if str(a).strip())
+    kc_aud = str(get_settings().keycloak_audience or "").strip()
+    if kc_aud:
+        allowed.add(kc_aud)
+    return allowed
+
+
+def _assert_active_subject_in_tenant(db: Session, subject: str, *, issuer: str | None, external_id: str | None, tenant_id: str | None, provider_alias: str | None) -> None:
+    """Reject token exchange when the correlated identity is disabled, revoked, or deleted."""
+    from app.models.tenant import User
+    from app.services.identity_correlation import find_correlated_user
+    user = None
+    if issuer and issuer != "nexyom-access" or external_id:
+        user = find_correlated_user(
+            db,
+            subject=subject,
+            issuer=None if issuer == "nexyom-access" else issuer,
+            external_id=external_id,
+            provider_alias=provider_alias,
+            tenant_id=tenant_id,
+        )
+    else:
+        user = db.scalar(select(User).where(User.subject == subject))
+    if user is not None and (user.status != "Active" or getattr(user, "access_revoked", False) or getattr(user, "deleted_in_source", False)):
+        raise HTTPException(status_code=403, detail="Source identity is revoked, disabled, or deleted")
+
+
 @router.post("/oauth/token-exchange")
 def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
-    """RFC 8693 token exchange narrowing a verified subject token to a target audience and subset of scopes."""
+    """RFC 8693 token exchange narrowing a verified subject token to an authorized app/audience/scope/lifetime."""
     if body.grantType != "urn:ietf:params:oauth:grant-type:token-exchange":
         raise HTTPException(status_code=400, detail="Unsupported grant_type; expected urn:ietf:params:oauth:grant-type:token-exchange")
 
+    from app.core.security import extract_verified_identity, extract_verified_oauth_scopes, require_tenant_access
     app = resolve_target_application(request, central, actor, explicit_app_id=appId)
+    # Requesting actor must independently be authorized for the target application.
+    require_tenant_access(app.id, actor, central=central)
+    actor_scopes = extract_verified_oauth_scopes(actor.claims)
+
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    origin_iss: str | None = None
+    origin_ext: str | None = None
+    origin_tid: str | None = None
+    origin_alias: str | None = None
+    source_exp: int | None = None
+    source_sa: ServiceAccount | None = None
+
     with tenant_db(app.id, central) as db:
         if body.subjectToken:
             if body.subjectToken.count(".") != 2:
@@ -273,19 +324,64 @@ def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, ap
                 subject = str(verified_local["sub"])
                 tenant_key = verified_local.get("tenant_id") or actor.tenant_id
                 source_scopes = str(verified_local.get("scope") or "").split()
+                source_exp = int(verified_local.get("exp")) if verified_local.get("exp") else None
+                origin_iss = str(verified_local.get("origin_iss") or "").strip().rstrip("/") or None
+                origin_ext = str(verified_local.get("origin_external_id") or "").strip() or None
+                origin_tid = str(verified_local.get("origin_tenant_id") or tenant_key or "").strip() or None
+                origin_alias = str(verified_local.get("origin_provider_alias") or "").strip() or None
+                if verified_local.get("token_use") == "service-account-token":
+                    source_sa = db.scalar(select(ServiceAccount).where(ServiceAccount.client_id == subject))
+                    if not source_sa or source_sa.status != "Active":
+                        raise HTTPException(status_code=401, detail="Source service account is inactive or removed")
+                    if source_sa.allowed_audiences and body.audience not in source_sa.allowed_audiences:
+                        raise HTTPException(status_code=403, detail=f"Audience '{body.audience}' is not permitted for source service account")
             else:
                 # Externally signed OIDC token: verify directly via configured IdP JWKS/issuer/audience.
                 subject_principal = decode_token(body.subjectToken)
-                subj_app_id = str(subject_principal.claims.get("application_id") or "").strip()
-                if subj_app_id and subj_app_id != app.id:
-                    raise HTTPException(status_code=403, detail="Subject token application mismatch")
+                # Enforce FULL server-side application binding (handles tokens both WITH and WITHOUT application_id claim).
+                require_tenant_access(app.id, subject_principal, central=central)
                 subject = subject_principal.subject
-                tenant_key = subject_principal.tenant_id or actor.tenant_id
-                source_scopes = str(subject_principal.claims.get("scope") or "").split()
+                origin_iss, origin_ext, origin_tid, origin_alias = extract_verified_identity(subject_principal, central=central, app_id=app.id)
+                tenant_key = origin_tid or subject_principal.tenant_id or actor.tenant_id
+                source_scopes = sorted(extract_verified_oauth_scopes(subject_principal.claims))
+                raw_exp = subject_principal.claims.get("exp")
+                source_exp = int(raw_exp) if raw_exp is not None else None
+
+            # Reject unauthorized delegation of another principal.
+            if subject != actor.subject and not actor.platform_admin:
+                if not (actor.claims.get("service_account") is True and ({"decisions:delegate", "rbac:delegate", "tokens:exchange"} & actor_scopes)):
+                    raise HTTPException(status_code=403, detail="Not authorized to exchange another principal's token")
         else:
             subject = actor.subject
-            tenant_key = actor.tenant_id
-            source_scopes = str(actor.claims.get("scope") or "").split()
+            origin_iss, origin_ext, origin_tid, origin_alias = extract_verified_identity(actor, central=central, app_id=app.id)
+            tenant_key = origin_tid or actor.tenant_id
+            source_scopes = sorted(actor_scopes)
+            raw_exp = actor.claims.get("exp")
+            source_exp = int(raw_exp) if raw_exp is not None else None
+            if actor.claims.get("token_use") == "service-account-token":
+                source_sa = db.scalar(select(ServiceAccount).where(ServiceAccount.client_id == subject))
+                if not source_sa or source_sa.status != "Active":
+                    raise HTTPException(status_code=401, detail="Service account is inactive or removed")
+
+        # Reject expired source tokens before minting.
+        if source_exp is not None and source_exp <= now_ts:
+            raise HTTPException(status_code=401, detail="Source token has expired")
+
+        # Enforce active, non-revoked source identity (unless service account already verified above).
+        if source_sa is None and not (actor.platform_admin and not body.subjectToken):
+            _assert_active_subject_in_tenant(
+                db,
+                subject,
+                issuer=origin_iss,
+                external_id=origin_ext,
+                tenant_id=origin_tid,
+                provider_alias=origin_alias,
+            )
+
+        # Enforce explicit authorized audience policy.
+        allowed_auds = _allowed_exchange_audiences(app, source_sa=source_sa)
+        if body.audience not in allowed_auds:
+            raise HTTPException(status_code=403, detail=f"Target audience '{body.audience}' is not authorized for this application")
 
         requested_scopes = [s.strip() for s in body.scope.split() if s.strip()]
         if requested_scopes:
@@ -296,16 +392,25 @@ def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, ap
         else:
             narrowed_scopes = source_scopes
 
-        token, payload = mint_delegated_token(
-            subject=subject,
-            audience=body.audience,
-            scopes=narrowed_scopes,
-            actor_subject=actor.subject,
-            tenant_key=tenant_key,
-            application_id=app.id,
-            ttl_seconds=body.ttlSeconds,
-            token_type="exchanged-access-token",
-        )
+        effective_ttl = min(body.ttlSeconds, source_exp - now_ts) if source_exp is not None else body.ttlSeconds
+        try:
+            token, payload = mint_delegated_token(
+                subject=subject,
+                audience=body.audience,
+                scopes=narrowed_scopes,
+                actor_subject=actor.subject,
+                tenant_key=tenant_key,
+                application_id=app.id,
+                ttl_seconds=effective_ttl,
+                max_exp=source_exp,
+                token_type="exchanged-access-token",
+                origin_issuer=origin_iss if origin_iss != "nexyom-access" else None,
+                origin_provider_alias=origin_alias,
+                origin_external_id=origin_ext,
+                origin_tenant_id=origin_tid,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
         db.add(AuditEvent(
             actor=actor.subject,
             subject=subject,
@@ -315,14 +420,14 @@ def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, ap
             result="Allowed",
             source="Token Exchange",
             category="Authentication",
-            metadata_json={"jti": payload["jti"], "scope": payload["scope"], "ttlSeconds": body.ttlSeconds},
+            metadata_json={"jti": payload["jti"], "scope": payload["scope"], "ttlSeconds": effective_ttl, "originIssuer": origin_iss},
         ))
         db.commit()
     return {
         "access_token": token,
         "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
         "token_type": "Bearer",
-        "expires_in": body.ttlSeconds,
+        "expires_in": payload["exp"] - now_ts,
         "scope": payload["scope"],
         "audience": payload["aud"],
         "jti": payload["jti"],

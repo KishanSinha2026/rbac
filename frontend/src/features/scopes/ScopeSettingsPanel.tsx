@@ -21,10 +21,10 @@ export function ScopeSettingsPanel({ scope, instances, roles }: Props) {
   const qc = useQueryClient()
   const [tab, setTab] = useState<ScopeTab>('permissions')
 
-  const assignmentsQ = useQuery({ queryKey: ['assignments', activeAppId], queryFn: () => api.listAssignments(), enabled: Boolean(activeAppId) })
-  const rsaQ = useQuery({ queryKey: ['resource-scope-actions', activeAppId], queryFn: api.resourceScopeActions, enabled: Boolean(activeAppId) })
-  const roleTogglesQ = useQuery({ queryKey: ['role-scope-toggles', activeAppId], queryFn: api.roleScopeToggles, enabled: Boolean(activeAppId) })
-  const policiesQ = useQuery({ queryKey: ['scope-policies', activeAppId, scope.id], queryFn: () => api.listScopePolicies(scope.id), enabled: Boolean(activeAppId) })
+  const assignmentsQ = useQuery({ queryKey: ['assignments', activeAppId], queryFn: () => api.listAssignments({}, activeAppId), enabled: Boolean(activeAppId) })
+  const rsaQ = useQuery({ queryKey: ['resource-scope-actions', activeAppId], queryFn: () => api.resourceScopeActions(activeAppId), enabled: Boolean(activeAppId) })
+  const roleTogglesQ = useQuery({ queryKey: ['role-scope-toggles', activeAppId], queryFn: () => api.roleScopeToggles(activeAppId), enabled: Boolean(activeAppId) })
+  const policiesQ = useQuery({ queryKey: ['scope-policies', activeAppId, scope.id], queryFn: () => api.listScopePolicies(scope.id, activeAppId), enabled: Boolean(activeAppId) })
 
   const instanceIds = new Set(instances.map(i => i.id))
   const isSystemLocked = ['system', 'built-in'].includes(String(scope.type || '').toLowerCase())
@@ -58,42 +58,79 @@ export function ScopeSettingsPanel({ scope, instances, roles }: Props) {
   const [polAllowNoRole, setPolAllowNoRole] = useState(false)
 
   const togglePerm = useMutation({
-    mutationFn: ({ raId, scopeIds }: { raId: string; scopeIds: string[] }) => api.saveResourceScopeActions(raId, scopeIds),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['resource-scope-actions'] }); showToast(`Updated permission boundary for ${scope.name}`) },
+    mutationFn: async ({ raId, scopeIds }: { raId: string; scopeIds: string[] }) => {
+      const targetAppId = activeAppId
+      await api.saveResourceScopeActions(raId, scopeIds, targetAppId)
+      return { targetAppId }
+    },
+    onSuccess: ({ targetAppId }) => { qc.invalidateQueries({ queryKey: ['resource-scope-actions', targetAppId] }); showToast(`Updated permission boundary for ${scope.name}`) },
     onError: (e: Error) => showToast(e.message),
   })
 
   const addInstance = useMutation({
-    mutationFn: () => api.createScopeInstance(scope.id, { value: instValue, displayName: instValue, parentId: instParentId || null, inheritFromParent: instInherit }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['scope-instances', scope.id] }); setInstValue(''); setInstParentId(''); showToast('Scope instance added') },
+    mutationFn: async () => {
+      const targetAppId = activeAppId
+      const targetScopeId = scope.id
+      await api.createScopeInstance(targetScopeId, { value: instValue, displayName: instValue, parentId: instParentId || null, inheritFromParent: instInherit }, targetAppId)
+      return { targetAppId, targetScopeId }
+    },
+    onSuccess: ({ targetAppId, targetScopeId }) => {
+      qc.invalidateQueries({ queryKey: ['scope-instances', targetAppId, targetScopeId] })
+      qc.invalidateQueries({ queryKey: ['all-scope-instances', targetAppId] })
+      setInstValue('')
+      setInstParentId('')
+      showToast('Scope instance added')
+    },
     onError: (e: Error) => showToast(e.message),
   })
 
   const delInstance = useMutation({
-    mutationFn: (id: string) => api.deleteScopeInstance(id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['scope-instances', scope.id] }); showToast('Scope instance deleted') },
+    mutationFn: async (id: string) => {
+      const targetAppId = activeAppId
+      const targetScopeId = scope.id
+      await api.deleteScopeInstance(id, targetAppId)
+      return { targetAppId, targetScopeId }
+    },
+    onSuccess: ({ targetAppId, targetScopeId }) => {
+      qc.invalidateQueries({ queryKey: ['scope-instances', targetAppId, targetScopeId] })
+      qc.invalidateQueries({ queryKey: ['all-scope-instances', targetAppId] })
+      showToast('Scope instance deleted')
+    },
     onError: (e: Error) => showToast(e.message),
   })
 
   const toggleScopeRole = useMutation({
-    mutationFn: ({ roleId, enabled }: { roleId: string; enabled: boolean }) => api.toggleScopeRole(scope.id, roleId, enabled),
-    onSuccess: (_res, vars) => {
-      qc.invalidateQueries({ queryKey: ['role-scope-toggles'] })
-      showToast(vars.enabled ? `Role enabled in ${scope.name}` : `Role removed from ${scope.name}`)
+    mutationFn: async ({ roleId, enabled }: { roleId: string; enabled: boolean }) => {
+      const targetAppId = activeAppId
+      const targetScopeId = scope.id
+      await api.toggleScopeRole(targetScopeId, roleId, enabled, targetAppId)
+      return { targetAppId, enabled }
+    },
+    onSuccess: ({ targetAppId, enabled }) => {
+      qc.invalidateQueries({ queryKey: ['role-scope-toggles', targetAppId] })
+      showToast(enabled ? `Role enabled in ${scope.name}` : `Role removed from ${scope.name}`)
     },
     onError: (e: Error) => showToast(e.message),
   })
 
   const createRole = useMutation({
-    mutationFn: () => api.create('roles', { name: newRoleName.trim(), description: `Role for ${scope.name} scope`, type: newRoleType, status: 'Active' }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['records', 'roles'] }); setNewRoleName(''); setNewRoleType('Custom'); showToast(newRoleType === 'System' ? 'System role created (locked)' : 'Role created') },
+    mutationFn: async () => {
+      const targetAppId = activeAppId
+      await api.create('roles', { name: newRoleName.trim(), description: `Role for ${scope.name} scope`, type: newRoleType, status: 'Active', appId: targetAppId })
+      return { targetAppId }
+    },
+    onSuccess: ({ targetAppId }) => { qc.invalidateQueries({ queryKey: ['records', 'roles', targetAppId] }); setNewRoleName(''); setNewRoleType('Custom'); showToast(newRoleType === 'System' ? 'System role created (locked)' : 'Role created') },
     onError: (e: Error) => showToast(e.message),
   })
 
   const lockScopeAsSystem = useMutation({
-    mutationFn: () => api.update('scopes', scope.id, { type: 'System' }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['records', 'scopes'] })
+    mutationFn: async () => {
+      const targetAppId = activeAppId
+      await api.update('scopes', scope.id, { type: 'System' }, targetAppId)
+      return { targetAppId }
+    },
+    onSuccess: ({ targetAppId }) => {
+      qc.invalidateQueries({ queryKey: ['records', 'scopes', targetAppId] })
       setConfirmLockOpen(false)
       showToast(`'${scope.name}' is now a System scope (locked)`)
     },
@@ -102,44 +139,55 @@ export function ScopeSettingsPanel({ scope, instances, roles }: Props) {
 
   const assignUser = useMutation({
     mutationFn: async () => {
-      await Promise.all(userIds.map(uid => api.assignUserRole({ userId: uid, roleId: userRoleId, scopeInstanceId: roleInstId })))
-      return userIds.length
+      const targetAppId = activeAppId
+      await Promise.all(userIds.map(uid => api.assignUserRole({ userId: uid, roleId: userRoleId, scopeInstanceId: roleInstId }, targetAppId)))
+      return { count: userIds.length, targetAppId }
     },
-    onSuccess: count => { qc.invalidateQueries({ queryKey: ['assignments'] }); setUserIds([]); setUserRoleId(''); showToast(`Assigned ${count} user(s) to scope`) },
+    onSuccess: ({ count, targetAppId }) => { qc.invalidateQueries({ queryKey: ['assignments', targetAppId] }); setUserIds([]); setUserRoleId(''); showToast(`Assigned ${count} user(s) to scope`) },
     onError: (e: Error) => showToast(e.message),
   })
 
   const assignGroup = useMutation({
     mutationFn: async () => {
-      await Promise.all(groupIds.map(gid => api.assignGroupRole({ groupId: gid, roleId: groupRoleId, scopeInstanceId: roleInstId })))
-      return groupIds.length
+      const targetAppId = activeAppId
+      await Promise.all(groupIds.map(gid => api.assignGroupRole({ groupId: gid, roleId: groupRoleId, scopeInstanceId: roleInstId }, targetAppId)))
+      return { count: groupIds.length, targetAppId }
     },
-    onSuccess: count => { qc.invalidateQueries({ queryKey: ['assignments'] }); setGroupIds([]); setGroupRoleId(''); showToast(`Assigned ${count} group(s) to scope`) },
+    onSuccess: ({ count, targetAppId }) => { qc.invalidateQueries({ queryKey: ['assignments', targetAppId] }); setGroupIds([]); setGroupRoleId(''); showToast(`Assigned ${count} group(s) to scope`) },
     onError: (e: Error) => showToast(e.message),
   })
 
   const revokeAssignment = useMutation({
-    mutationFn: ({ kind, id }: { kind: string; id: string }) => api.deleteAssignment(kind, id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['assignments'] }); showToast('Assignment revoked') },
+    mutationFn: async ({ kind, id }: { kind: string; id: string }) => {
+      const targetAppId = activeAppId
+      await api.deleteAssignment(kind, id, targetAppId)
+      return { targetAppId }
+    },
+    onSuccess: ({ targetAppId }) => { qc.invalidateQueries({ queryKey: ['assignments', targetAppId] }); showToast('Assignment revoked') },
     onError: (e: Error) => showToast(e.message),
   })
 
   const createPolicy = useMutation({
-    mutationFn: () => api.createScopePolicy(scope.id, {
-      name: polName.trim(),
-      effect: polEffect,
-      type: polType,
-      priority: Number(polPriority) || 100,
-      unconditional: true,
-      allowWithoutRole: polAllowNoRole,
-      scopeInstanceId: polInstId || null,
-      resourceId: polResourceId || null,
-      roleId: polRoleId || null,
-      groupId: polGroupId || null,
-    }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['scope-policies', scope.id] })
-      qc.invalidateQueries({ queryKey: ['records', 'policies'] })
+    mutationFn: async () => {
+      const targetAppId = activeAppId
+      const targetScopeId = scope.id
+      await api.createScopePolicy(targetScopeId, {
+        name: polName.trim(),
+        effect: polEffect,
+        type: polType,
+        priority: Number(polPriority) || 100,
+        unconditional: true,
+        allowWithoutRole: polAllowNoRole,
+        scopeInstanceId: polInstId || null,
+        resourceId: polResourceId || null,
+        roleId: polRoleId || null,
+        groupId: polGroupId || null,
+      }, targetAppId)
+      return { targetAppId, targetScopeId }
+    },
+    onSuccess: ({ targetAppId, targetScopeId }) => {
+      qc.invalidateQueries({ queryKey: ['scope-policies', targetAppId, targetScopeId] })
+      qc.invalidateQueries({ queryKey: ['records', 'policies', targetAppId] })
       setPolName('')
       showToast(`Policy created for ${scope.name}`)
     },
@@ -147,10 +195,15 @@ export function ScopeSettingsPanel({ scope, instances, roles }: Props) {
   })
 
   const deletePolicy = useMutation({
-    mutationFn: (id: string) => api.deleteScopePolicy(scope.id, id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['scope-policies', scope.id] })
-      qc.invalidateQueries({ queryKey: ['records', 'policies'] })
+    mutationFn: async (id: string) => {
+      const targetAppId = activeAppId
+      const targetScopeId = scope.id
+      await api.deleteScopePolicy(targetScopeId, id, targetAppId)
+      return { targetAppId, targetScopeId }
+    },
+    onSuccess: ({ targetAppId, targetScopeId }) => {
+      qc.invalidateQueries({ queryKey: ['scope-policies', targetAppId, targetScopeId] })
+      qc.invalidateQueries({ queryKey: ['records', 'policies', targetAppId] })
       showToast('Policy deleted')
     },
     onError: (e: Error) => showToast(e.message),

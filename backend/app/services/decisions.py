@@ -412,6 +412,14 @@ def evaluate(
 
     user = None
     norm_issuer = verified_issuer.strip().rstrip("/") if verified_issuer else None
+    if norm_issuer == "nexyom-access":
+        resp = DecisionResponse(
+            decision="DENY",
+            reason="Internal token issuer must be resolved to verified origin identity",
+            matchedPolicy="Identity correlation guard",
+            trace=trace + ["Unwrapped internal token issuer rejected"],
+        )
+        return (resp, None) if return_policy_id else resp
     is_entra = bool(norm_issuer and "login.microsoftonline.com" in norm_issuer.lower())
     eff_alias = verified_provider_alias or ("entra_id" if (is_entra and verified_external_id) else None)
     eff_tenant = verified_tenant_id or (extract_entra_tenant_id(norm_issuer) if is_entra else None)

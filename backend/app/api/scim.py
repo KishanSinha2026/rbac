@@ -253,14 +253,20 @@ def _resolve_scim_app_id(central: Session, actor: Principal, x_nexyom_app_id: st
     else:
         raise HTTPException(status_code=400, detail="Explicit application identifier is required for SCIM operations in multi-application mode")
     if scim_idp_id and not actor.platform_admin:
-        linked = central.scalar(
-            select(ApplicationIdentityProvider.id).where(
-                ApplicationIdentityProvider.application_id == target_app_id,
-                ApplicationIdentityProvider.identity_provider_id == scim_idp_id,
+        from app.services.identity_correlation import authorize_application_providers
+        idp_row = central.get(IdentityProvider, scim_idp_id) if hasattr(central, "get") else None
+        if idp_row is not None:
+            if not authorize_application_providers(central, target_app_id, [idp_row], usage="provisioning", require_active=True):
+                raise HTTPException(status_code=403, detail="SCIM credential is not authorized for the requested application")
+        else:
+            linked = central.scalar(
+                select(ApplicationIdentityProvider.id).where(
+                    ApplicationIdentityProvider.application_id == target_app_id,
+                    ApplicationIdentityProvider.identity_provider_id == scim_idp_id,
+                )
             )
-        )
-        if not linked:
-            raise HTTPException(status_code=403, detail="SCIM credential is not authorized for the requested application")
+            if not linked:
+                raise HTTPException(status_code=403, detail="SCIM credential is not authorized for the requested application")
     return target_app_id
 
 

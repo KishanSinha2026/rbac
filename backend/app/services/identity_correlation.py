@@ -78,6 +78,68 @@ def _single_user_id(links: list[UserIdentity], db: Session, actor: str, reason: 
     return next(iter(user_ids)) if user_ids else None
 
 
+def authorize_application_providers(
+    central: Session | None,
+    app_id: str | None,
+    candidates: list,
+    *,
+    usage: str = "auth",
+    require_active: bool = True,
+) -> list:
+    """Single source of truth for authorizing IdentityProvider rows against a target application.
+
+    Enforces:
+    - Explicit application binding via direct ownership (row.application_id == app_id) OR
+      an explicit ApplicationIdentityProvider link in multi-application mode.
+    - Active provider status when require_active=True.
+    - Usage eligibility for provisioning (SCIM/supports_provisioning) vs sync/auth.
+    - Fails closed with HTTP 503 if central DB association lookup fails.
+    """
+    from app.core.config import get_settings
+    from app.models.central import ApplicationIdentityProvider
+
+    if not candidates:
+        return []
+    settings = get_settings()
+    is_single = bool(getattr(settings, "single_application_mode", False))
+
+    linked_ids: set[str] = set()
+    if app_id and central is not None and hasattr(central, "scalars"):
+        try:
+            linked_ids = set(central.scalars(
+                select(ApplicationIdentityProvider.identity_provider_id).where(
+                    ApplicationIdentityProvider.application_id == app_id,
+                )
+            ).all())
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Identity provider authorization unavailable") from exc
+
+    authorized: list = []
+    for row in candidates:
+        if require_active and getattr(row, "status", None) != "Active":
+            continue
+        if usage == "provisioning":
+            is_prov = (
+                getattr(row, "protocol", None) == "SCIM"
+                or getattr(row, "type", None) == "SCIM 2.0"
+                or bool(getattr(row, "supports_provisioning", False))
+            )
+            if not is_prov:
+                continue
+        if app_id and not is_single:
+            direct_app = getattr(row, "application_id", None)
+            if not (direct_app == app_id or getattr(row, "id", None) in linked_ids):
+                continue
+        elif app_id and is_single:
+            direct_app = getattr(row, "application_id", None)
+            if direct_app is not None and direct_app != app_id and getattr(row, "id", None) not in linked_ids:
+                continue
+        authorized.append(row)
+    return authorized
+
+
 def resolve_entra_provider_alias(
     central: Session | None,
     tenant_id: str | None,
@@ -88,12 +150,11 @@ def resolve_entra_provider_alias(
     """Resolve the exact server-side Entra provider_alias (`entra_id:<idp_id>`) from verified tenant/issuer.
 
     Fail-closed contract:
-    - Database/infrastructure errors raise HTTP 503 (never fall back to generic alias).
-    - Multiple matching active Entra connections for the same tenant raise HTTP 409.
+    - Database/infrastructure errors raise HTTP 503.
     - Disabled matching Entra connection raises HTTP 403.
-    - In multi-application mode, enforces application-provider association when links exist
-      and rejects unauthorized providers with HTTP 403.
-    - Returns `"entra_id"` only when central is None (isolated unit tests) or in single-application
+    - Multiple matching active Entra connections for the same tenant raise HTTP 409.
+    - In multi-application mode, requires direct ownership or explicit ApplicationIdentityProvider link (403 otherwise).
+    - Returns legacy `"entra_id"` only when central is None (isolated unit tests) or in single-application
       mode when no matching Entra connection row is configured yet.
     """
     eff_tid = (tenant_id or extract_entra_tenant_id(issuer) or "").strip()
@@ -102,19 +163,12 @@ def resolve_entra_provider_alias(
     if central is None:
         return "entra_id"
     from app.core.config import get_settings
-    from app.models.central import ApplicationIdentityProvider, IdentityProvider
+    from app.models.central import IdentityProvider
 
     try:
         all_entra = list(central.scalars(
             select(IdentityProvider).where(IdentityProvider.type.ilike("%entra%"))
         ).all())
-        linked_ids: set[str] | None = None
-        if app_id:
-            linked_ids = set(central.scalars(
-                select(ApplicationIdentityProvider.identity_provider_id).where(
-                    ApplicationIdentityProvider.application_id == app_id,
-                )
-            ).all())
     except HTTPException:
         raise
     except Exception as exc:
@@ -131,14 +185,12 @@ def resolve_entra_provider_alias(
     if not active_matches:
         if tenant_matches:
             raise HTTPException(status_code=403, detail="Microsoft Entra ID provider connection is disabled")
-        if not get_settings().single_application_mode:
-            # In multi-app mode, only allow generic fallback when the platform has zero Entra connections configured.
-            if all_entra:
-                raise HTTPException(status_code=403, detail="Microsoft Entra tenant is not registered for this deployment")
+        if not getattr(get_settings(), "single_application_mode", False) and all_entra:
+            raise HTTPException(status_code=403, detail="Microsoft Entra tenant is not registered for this deployment")
         return "entra_id"
 
-    if app_id and linked_ids is not None and not get_settings().single_application_mode:
-        scoped = [r for r in active_matches if r.id in linked_ids]
+    if app_id:
+        scoped = authorize_application_providers(central, app_id, active_matches, usage="auth", require_active=True)
         if not scoped:
             raise HTTPException(status_code=403, detail="Microsoft Entra provider is not authorized for this application")
         active_matches = scoped
@@ -158,28 +210,20 @@ def resolve_ldap_provider_alias(
 
     Fail-closed contract:
     - Database/infrastructure errors raise HTTP 503.
-    - In multi-application mode when app_id is provided, requires an explicit
-      ApplicationIdentityProvider link (empty link set raises HTTP 403).
+    - Uses shared authorize_application_providers() for direct ownership or explicit link verification (403).
     - Disabled matching LDAP provider raises HTTP 403.
+    - Mismatched supplied idp_alias raises HTTP 403.
     - Multiple active matching LDAP providers without unambiguous alias match raise HTTP 409.
     - Returns None when no LDAP provider is configured in central (so callers cannot match legacy rows).
     """
     if central is None:
         return None
-    from app.core.config import get_settings
-    from app.models.central import ApplicationIdentityProvider, IdentityProvider
+    from app.models.central import IdentityProvider
 
     try:
         all_ldap = list(central.scalars(
             select(IdentityProvider).where(IdentityProvider.protocol == "LDAP")
         ).all())
-        linked_ids: set[str] | None = None
-        if app_id:
-            linked_ids = set(central.scalars(
-                select(ApplicationIdentityProvider.identity_provider_id).where(
-                    ApplicationIdentityProvider.application_id == app_id,
-                )
-            ).all())
     except HTTPException:
         raise
     except Exception as exc:
@@ -188,13 +232,11 @@ def resolve_ldap_provider_alias(
     if not all_ldap:
         return None
 
-    candidates = all_ldap
-    if app_id and linked_ids is not None and not get_settings().single_application_mode:
-        candidates = [r for r in all_ldap if r.id in linked_ids]
-        if not candidates:
-            raise HTTPException(status_code=403, detail="LDAP directory provider is not authorized for this application")
+    app_candidates = authorize_application_providers(central, app_id, all_ldap, usage="auth", require_active=False)
+    if app_id and not app_candidates:
+        raise HTTPException(status_code=403, detail="LDAP directory provider is not authorized for this application")
 
-    active_matches = [r for r in candidates if r.status == "Active"]
+    active_matches = [r for r in app_candidates if r.status == "Active"]
     if not active_matches:
         raise HTTPException(status_code=403, detail="LDAP directory provider connection is disabled")
 

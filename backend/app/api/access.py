@@ -7,7 +7,7 @@ from app.api.schemas import AssignmentWrite, DecisionRequest, DecisionResponse, 
 from app.core.audit import redact_sensitive
 from app.core.config import get_settings
 from app.core.db import get_central_db
-from app.core.security import Principal, current_principal, extract_verified_oauth_scopes, require_admin, require_tenant_access
+from app.core.security import Principal, current_principal, extract_verified_identity, extract_verified_oauth_scopes, require_admin, require_tenant_access
 from app.models.central import Application
 from app.models.tenant import AuditEvent, AuthorizationDecision, Group, GroupRoleMapping, Permission, Resource, Role, RolePermission, RoleScopeAssignment, Scope, ScopeInstance, User, UserRole
 from app.services.authz_revision import compute_decision_ttl, read_authoritative_revision
@@ -59,10 +59,7 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
     elif not actor.platform_admin and actor.subject != body.principal:
         raise HTTPException(status_code=403, detail="Cannot evaluate another principal")
 
-    verified_issuer = actor.claims.get("iss") or None
-    is_entra = bool(verified_issuer and "login.microsoftonline.com" in verified_issuer.lower())
-    verified_oid = str(actor.claims.get("oid") or "").strip() or None if is_entra else None
-    verified_tid = (str(actor.claims.get("tid") or "").strip() or extract_entra_tenant_id(verified_issuer)) if is_entra else actor.tenant_id
+    verified_issuer, verified_oid, verified_tid, verified_provider_alias = extract_verified_identity(actor, central=central, app_id=app_id)
     scopes_sig = ",".join(sorted(verified_scopes))
 
     app_record = central.get(Application, app_id) if central is not None else None
@@ -92,11 +89,6 @@ def decide(body: DecisionRequest, request: Request, central: Session = Depends(g
 
         eff_req = body.model_copy(update={"scope": eff_scope}) if eff_scope != body.scope else body
         # Authoritative revision from PostgreSQL FIRST — DB errors fail closed (503), never serve stale cache.
-        from app.services.identity_correlation import resolve_entra_provider_alias
-        verified_provider_alias = (
-            resolve_entra_provider_alias(central, verified_tid, issuer=verified_issuer, app_id=app_id)
-            if verified_oid else None
-        )
         try:
             authz_rev = read_authoritative_revision(db, app_record)
             cache_ttl = 0 if body.context else compute_decision_ttl(
@@ -315,17 +307,9 @@ def decide_endpoint(body: EndpointDecisionRequest, request: Request, central: Se
             return result
 
         dec_req = DecisionRequest(appId=app_id, principal=principal_id, resource=resource.name, action=action.name, scope=eff_scope, context=body.context)
-        verified_issuer = actor.claims.get("iss")
-        is_entra = bool(verified_issuer and "login.microsoftonline.com" in verified_issuer.lower())
-        verified_oid = str(actor.claims.get("oid") or "").strip() or None if is_entra else None
-        verified_tid = (str(actor.claims.get("tid") or "").strip() or extract_entra_tenant_id(verified_issuer)) if is_entra else actor.tenant_id
+        verified_issuer, verified_oid, verified_tid, verified_provider_alias = extract_verified_identity(actor, central=central, app_id=app_id)
         verified_scopes = extract_verified_oauth_scopes(actor.claims)
         scopes_sig = ",".join(sorted(verified_scopes))
-        from app.services.identity_correlation import resolve_entra_provider_alias
-        verified_provider_alias = (
-            resolve_entra_provider_alias(central, verified_tid, issuer=verified_issuer, app_id=app_id)
-            if verified_oid else None
-        )
         try:
             ep_version = read_authoritative_revision(db, app)
             ep_ttl = 0 if body.context else compute_decision_ttl(
@@ -515,17 +499,9 @@ def apisix_forward_auth(request: Request, response: Response = None, central: Se
 
             scope = resolved_scope.scope
             dec_req = DecisionRequest(appId=app.id, principal=actor.subject, resource=resource.name, action=action.name, scope=scope)
-            verified_issuer = actor.claims.get("iss")
-            is_entra = bool(verified_issuer and "login.microsoftonline.com" in verified_issuer.lower())
-            verified_oid = str(actor.claims.get("oid") or "").strip() or None if is_entra else None
-            verified_tid = (str(actor.claims.get("tid") or "").strip() or extract_entra_tenant_id(verified_issuer)) if is_entra else actor.tenant_id
+            verified_issuer, verified_oid, verified_tid, verified_provider_alias = extract_verified_identity(actor, central=central, app_id=app.id)
             verified_scopes = extract_verified_oauth_scopes(actor.claims)
             scopes_sig = ",".join(sorted(verified_scopes))
-            from app.services.identity_correlation import resolve_entra_provider_alias
-            verified_provider_alias = (
-                resolve_entra_provider_alias(central, verified_tid, issuer=verified_issuer, app_id=app.id)
-                if verified_oid else None
-            )
             gw_version = read_authoritative_revision(db, app)
             gw_ttl = compute_decision_ttl(
                 db,

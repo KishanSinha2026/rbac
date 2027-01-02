@@ -30,6 +30,7 @@ from app.models.tenant import (
     ScopeType,
     User,
     UserGroup,
+    UserIdentity,
     UserRole,
 )
 from app.services.cache import cache
@@ -1452,12 +1453,26 @@ def _compute_effective_permissions(db: Session, user: User | None = None, group:
     results = []
     if user:
         principal_key = user.subject
+        ident = db.scalar(select(UserIdentity).where(UserIdentity.user_id == user.id).order_by(UserIdentity.verified_at.desc()))
+        v_iss = ident.issuer if ident else None
+        v_ext = ident.external_id if ident else None
+        v_tid = ident.tenant_id if ident else None
+        v_alias = ident.provider_alias if ident else None
+        if ident and ident.subject:
+            principal_key = ident.subject
         for link in links:
             res = db.get(Resource, link.resource_id)
             act = db.get(Action, link.action_id)
             if not res or not act or res.status != "Active" or act.status != "Active":
                 continue
-            dec = evaluate(db, DecisionRequest(appId="primary", principal=principal_key, resource=res.name, action=act.name, scope=scope_value))
+            dec = evaluate(
+                db,
+                DecisionRequest(appId="primary", principal=principal_key, resource=res.name, action=act.name, scope=scope_value),
+                verified_issuer=v_iss,
+                verified_external_id=v_ext,
+                verified_tenant_id=v_tid,
+                verified_provider_alias=v_alias,
+            )
             results.append({
                 "resource": res.name,
                 "action": act.name,

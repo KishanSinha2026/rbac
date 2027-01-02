@@ -66,7 +66,7 @@ export function ScopesPage() {
   const qc = useQueryClient()
   const [tab, setTab] = useState<MainTab>('hierarchy')
 
-  const scopeTypesQ = useQuery({ queryKey: ['scope-types', appId], queryFn: api.listScopeTypes })
+  const scopeTypesQ = useQuery({ queryKey: ['scope-types', appId], queryFn: () => api.listScopeTypes(appId) })
   const scopesQ = useQuery({ queryKey: ['records', 'scopes', appId], queryFn: () => api.list('scopes', appId) })
   const rolesQ = useQuery({ queryKey: ['records', 'roles', appId], queryFn: () => api.list('roles', appId) })
   // Assignments state + server-side search/filter/pagination
@@ -93,16 +93,32 @@ export function ScopesPage() {
       kind: assignKindFilter !== 'All' ? assignKindFilter : undefined,
       page: assignPage,
       pageSize: assignPageSize,
-    }),
+    }, appId),
   })
-  const allInstancesQ = useQuery({ queryKey: ['all-scope-instances', appId], queryFn: api.listAllScopeInstances })
-  const membershipsQ = useQuery({ queryKey: ['group-memberships', appId], queryFn: api.listGroupMemberships })
-  const rsaQ = useQuery({ queryKey: ['resource-scope-actions', appId], queryFn: api.resourceScopeActions })
+  const allInstancesQ = useQuery({ queryKey: ['all-scope-instances', appId], queryFn: () => api.listAllScopeInstances(appId) })
+  const membershipsQ = useQuery({ queryKey: ['group-memberships', appId], queryFn: () => api.listGroupMemberships(appId) })
+  const rsaQ = useQuery({ queryKey: ['resource-scope-actions', appId], queryFn: () => api.resourceScopeActions(appId) })
 
   const [selectedScopeId, setSelectedScopeId] = useState('')
+  useEffect(() => {
+    setSelectedScopeId('')
+    setRootInstValue('')
+    setAddingInstChildOf(null)
+    setChildInstValue('')
+    setTargetInstId('')
+    setTargetPrincipalIds([])
+    setTargetRoleId('')
+    setTargetExpiresAt('')
+    setConfirmRevoke(null)
+    setConfirmRemoveMember(null)
+    setMemberUserIds([])
+    setMemberGroupId('')
+    setAddingChildOf(null)
+    setChildName('')
+  }, [appId])
   const instancesQ = useQuery({
     queryKey: ['scope-instances', appId, selectedScopeId],
-    queryFn: () => api.listScopeInstances(selectedScopeId),
+    queryFn: () => api.listScopeInstances(selectedScopeId, appId),
     enabled: !!selectedScopeId,
   })
 
@@ -213,16 +229,20 @@ export function ScopesPage() {
   })
 
   const addInstance = useMutation({
-    mutationFn: (payload: { value: string; parentId?: string | null; inheritFromParent: boolean }) =>
-      api.createScopeInstance(selectedScopeId, {
+    mutationFn: async (payload: { value: string; parentId?: string | null; inheritFromParent: boolean }) => {
+      const targetAppId = appId
+      const targetScopeId = selectedScopeId
+      const res = await api.createScopeInstance(targetScopeId, {
         value: payload.value.trim(),
         displayName: payload.value.trim(),
         parentId: payload.parentId || null,
         inheritFromParent: payload.inheritFromParent,
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['scope-instances', selectedScopeId] })
-      qc.invalidateQueries({ queryKey: ['all-scope-instances'] })
+      }, targetAppId)
+      return { res, targetAppId, targetScopeId }
+    },
+    onSuccess: ({ targetAppId, targetScopeId }) => {
+      qc.invalidateQueries({ queryKey: ['scope-instances', targetAppId, targetScopeId] })
+      qc.invalidateQueries({ queryKey: ['all-scope-instances', targetAppId] })
       setRootInstValue('')
       setAddingInstChildOf(null)
       setChildInstValue('')
@@ -232,49 +252,72 @@ export function ScopesPage() {
   })
 
   const deleteInstance = useMutation({
-    mutationFn: (id: string) => api.deleteScopeInstance(id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['scope-instances', selectedScopeId] }); qc.invalidateQueries({ queryKey: ['all-scope-instances'] }); showToast('Instance deleted') },
+    mutationFn: async (id: string) => {
+      const targetAppId = appId
+      const targetScopeId = selectedScopeId
+      const res = await api.deleteScopeInstance(id, targetAppId)
+      return { res, targetAppId, targetScopeId }
+    },
+    onSuccess: ({ targetAppId, targetScopeId }) => {
+      qc.invalidateQueries({ queryKey: ['scope-instances', targetAppId, targetScopeId] })
+      qc.invalidateQueries({ queryKey: ['all-scope-instances', targetAppId] })
+      showToast('Instance deleted')
+    },
     onError: (err: Error) => showToast(err.message),
   })
 
   const assign = useMutation({
     mutationFn: async () => {
+      const targetAppId = appId
       const expiresIso = targetExpiresAt ? new Date(`${targetExpiresAt}T23:59:59Z`).toISOString() : null
       if (assignKind === 'user') {
-        await Promise.all(targetPrincipalIds.map(uid => api.assignUserRole({ userId: uid, roleId: targetRoleId, scopeInstanceId: targetInstId || null, expiresAt: expiresIso })))
+        await Promise.all(targetPrincipalIds.map(uid => api.assignUserRole({ userId: uid, roleId: targetRoleId, scopeInstanceId: targetInstId || null, expiresAt: expiresIso }, targetAppId)))
       } else {
-        await Promise.all(targetPrincipalIds.map(gid => api.assignGroupRole({ groupId: gid, roleId: targetRoleId, scopeInstanceId: targetInstId || null, expiresAt: expiresIso })))
+        await Promise.all(targetPrincipalIds.map(gid => api.assignGroupRole({ groupId: gid, roleId: targetRoleId, scopeInstanceId: targetInstId || null, expiresAt: expiresIso }, targetAppId)))
       }
-      return targetPrincipalIds.length
+      return { count: targetPrincipalIds.length, targetAppId }
     },
-    onSuccess: count => { qc.invalidateQueries({ queryKey: ['assignments'] }); qc.invalidateQueries({ queryKey: ['setup-status'] }); setTargetPrincipalIds([]); setTargetExpiresAt(''); showToast(`Role assigned to ${count} ${assignKind}(s)`) },
+    onSuccess: ({ count, targetAppId }) => { qc.invalidateQueries({ queryKey: ['assignments', targetAppId] }); qc.invalidateQueries({ queryKey: ['setup-status'] }); setTargetPrincipalIds([]); setTargetExpiresAt(''); showToast(`Role assigned to ${count} ${assignKind}(s)`) },
     onError: (err: Error) => showToast(err.message),
   })
 
   const revoke = useMutation({
-    mutationFn: ({ kind, id }: { kind: string; id: string }) => api.deleteAssignment(kind, id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['assignments'] }); setConfirmRevoke(null); showToast('Assignment revoked') },
+    mutationFn: async ({ kind, id }: { kind: string; id: string }) => {
+      const targetAppId = appId
+      await api.deleteAssignment(kind, id, targetAppId)
+      return { targetAppId }
+    },
+    onSuccess: ({ targetAppId }) => { qc.invalidateQueries({ queryKey: ['assignments', targetAppId] }); setConfirmRevoke(null); showToast('Assignment revoked') },
     onError: (err: Error) => showToast(err.message),
   })
 
   const toggleScopeAction = useMutation({
-    mutationFn: ({ raId, scopeIds }: { raId: string; scopeIds: string[] }) => api.saveResourceScopeActions(raId, scopeIds),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['resource-scope-actions'] }); showToast('Permission updated') },
+    mutationFn: async ({ raId, scopeIds }: { raId: string; scopeIds: string[] }) => {
+      const targetAppId = appId
+      await api.saveResourceScopeActions(raId, scopeIds, targetAppId)
+      return { targetAppId }
+    },
+    onSuccess: ({ targetAppId }) => { qc.invalidateQueries({ queryKey: ['resource-scope-actions', targetAppId] }); showToast('Permission updated') },
     onError: (err: Error) => showToast(err.message),
   })
 
   const addMember = useMutation({
     mutationFn: async () => {
-      await Promise.all(memberUserIds.map(uid => api.addGroupMember(uid, memberGroupId)))
-      return memberUserIds.length
+      const targetAppId = appId
+      await Promise.all(memberUserIds.map(uid => api.addGroupMember(uid, memberGroupId, targetAppId)))
+      return { count: memberUserIds.length, targetAppId }
     },
-    onSuccess: count => { qc.invalidateQueries({ queryKey: ['group-memberships'] }); qc.invalidateQueries({ queryKey: ['setup-status'] }); setMemberUserIds([]); setMemberGroupId(''); showToast(`Added ${count} user(s) to group`) },
+    onSuccess: ({ count, targetAppId }) => { qc.invalidateQueries({ queryKey: ['group-memberships', targetAppId] }); qc.invalidateQueries({ queryKey: ['setup-status'] }); setMemberUserIds([]); setMemberGroupId(''); showToast(`Added ${count} user(s) to group`) },
     onError: (err: Error) => showToast(err.message),
   })
 
   const removeMember = useMutation({
-    mutationFn: (id: string) => api.removeGroupMember(id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['group-memberships'] }); setConfirmRemoveMember(null); showToast('User removed from group') },
+    mutationFn: async (id: string) => {
+      const targetAppId = appId
+      await api.removeGroupMember(id, targetAppId)
+      return { targetAppId }
+    },
+    onSuccess: ({ targetAppId }) => { qc.invalidateQueries({ queryKey: ['group-memberships', targetAppId] }); setConfirmRemoveMember(null); showToast('User removed from group') },
     onError: (err: Error) => showToast(err.message),
   })
 

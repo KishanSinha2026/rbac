@@ -134,10 +134,33 @@ def _release_advisory_lock(lock_conn, scope: str) -> None:
             pass
 
 
-def _write_verified_archive_file(target_dir: Path, filename: str, row_iter) -> tuple[Path, str, int, int, datetime | None, datetime | None]:
-    """Stream JSONL rows in bounded batches into a 0600 temp file, verify gzip+SHA256, and atomically replace."""
+def _verify_existing_archive_file(path: Path, expected_sha256: str | None, expected_count: int | None) -> bool:
+    """Verify an existing archive file exists, matches its SHA-256 digest, and has readable gzip lines."""
+    if not path or not path.is_file() or not expected_sha256:
+        return False
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as rf:
+            while chunk := rf.read(65536):
+                h.update(chunk)
+        if h.hexdigest() != expected_sha256:
+            return False
+        lines = 0
+        with gzip.open(path, "rb") as gz_check:
+            for _ in gz_check:
+                lines += 1
+        if expected_count is not None and lines != expected_count:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _write_verified_archive_file(target_dir: Path, filename: str, row_iter) -> tuple[Path, str, int, int, datetime | None, datetime | None, Path | None]:
+    """Stream JSONL rows in bounded batches into a 0600 temp file, verify gzip+SHA256, preserve prior file as backup, and atomically replace."""
     tmp_path = target_dir / f"{filename}.tmp.{os.getpid()}.{uuid4().hex[:8]}"
     final_path = (target_dir / filename).resolve()
+    backup_path: Path | None = None
     if target_dir.resolve() not in final_path.parents:
         raise HTTPException(status_code=400, detail="Invalid archive file path")
 
@@ -161,9 +184,9 @@ def _write_verified_archive_file(target_dir: Path, filename: str, row_iter) -> t
 
         if count == 0:
             tmp_path.unlink(missing_ok=True)
-            return final_path, "", 0, 0, None, None
+            return final_path, "", 0, 0, None, None, None
 
-        # Verify persisted gzip stream + compute authoritative SHA-256.
+        # Verify persisted gzip stream + compute authoritative SHA-256 BEFORE touching any existing archive.
         h = hashlib.sha256()
         total_bytes = 0
         with open(tmp_path, "rb") as rf:
@@ -179,11 +202,31 @@ def _write_verified_archive_file(target_dir: Path, filename: str, row_iter) -> t
         if verified_lines != count:
             raise RuntimeError("Archive integrity verification failed (line count mismatch)")
 
+        if final_path.is_file():
+            backup_path = target_dir / f"{filename}.prev.{os.getpid()}.{uuid4().hex[:8]}"
+            os.replace(str(final_path), str(backup_path))
         os.replace(str(tmp_path), str(final_path))
-        return final_path, digest, count, total_bytes, first_ts, last_ts
+        return final_path, digest, count, total_bytes, first_ts, last_ts, backup_path
     except Exception:
         tmp_path.unlink(missing_ok=True)
+        if backup_path is not None and backup_path.is_file() and not final_path.is_file():
+            try:
+                os.replace(str(backup_path), str(final_path))
+            except Exception:
+                pass
         raise
+
+
+def _finalize_archive_swap(final_path: Path, backup_path: Path | None, *, committed: bool) -> None:
+    """Drop backup on DB commit success, or restore prior verified archive on DB commit failure."""
+    if committed:
+        if backup_path is not None:
+            backup_path.unlink(missing_ok=True)
+        return
+    if backup_path is not None and backup_path.is_file():
+        os.replace(str(backup_path), str(final_path))
+    else:
+        final_path.unlink(missing_ok=True)
 
 
 def _tenant_day_row_iter(db: Session, win_start: datetime, win_end: datetime):
@@ -297,16 +340,18 @@ def archive_tenant_audit_events(
                 continue
             wkey = f"tenant-reset:{app_id}:{day_str}" if force_all else f"tenant:{app_id}:{day_str}"
             existing = db.scalar(select(AuditArchive).where(AuditArchive.window_key == wkey))
-            if existing and existing.status == "Archived" and existing.storage_location and Path(existing.storage_location).is_file():
+            if existing and existing.status == "Archived" and existing.storage_location:
                 eligible_count = db.scalar(
                     select(func.count()).select_from(AuditEvent).where(AuditEvent.time >= win_start, AuditEvent.time < win_end)
                 ) or 0
-                if existing.record_count == eligible_count:
+                if existing.record_count == eligible_count and _verify_existing_archive_file(
+                    Path(existing.storage_location), existing.sha256_checksum, existing.record_count
+                ):
                     skipped_windows += 1
                     continue
 
             fname = f"audit-{'reset-' if force_all else ''}{day_str}.jsonl.gz"
-            final_path, digest, count, total_bytes, first_ts, last_ts = _write_verified_archive_file(
+            final_path, digest, count, total_bytes, first_ts, last_ts, backup_path = _write_verified_archive_file(
                 app_dir, fname, _tenant_day_row_iter(db, win_start, win_end)
             )
             if count == 0:
@@ -330,7 +375,13 @@ def archive_tenant_audit_events(
                 category="Compliance",
                 metadata_json={"windowKey": wkey, "recordCount": count, "sha256": digest, "bytes": total_bytes, "retentionDays": retention_days},
             ))
-            db.commit()
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                _finalize_archive_swap(final_path, backup_path, committed=False)
+                raise
+            _finalize_archive_swap(final_path, backup_path, committed=True)
             total_archived += count
             created_archives.append({
                 "archiveId": archive.id,
@@ -398,16 +449,18 @@ def archive_central_audit_logs(central: Session, *, retention_days: int, actor_s
                 continue
             wkey = f"central:{day_str}"
             existing = central.scalar(select(PlatformAuditArchive).where(PlatformAuditArchive.window_key == wkey))
-            if existing and existing.status == "Archived" and existing.storage_location and Path(existing.storage_location).is_file():
+            if existing and existing.status == "Archived" and existing.storage_location:
                 eligible_count = central.scalar(
                     select(func.count()).select_from(PlatformAuditLog).where(PlatformAuditLog.time >= win_start, PlatformAuditLog.time < win_end)
                 ) or 0
-                if existing.record_count == eligible_count:
+                if existing.record_count == eligible_count and _verify_existing_archive_file(
+                    Path(existing.storage_location), existing.sha256_checksum, existing.record_count
+                ):
                     skipped_windows += 1
                     continue
 
             fname = f"platform-audit-{day_str}.jsonl.gz"
-            final_path, digest, count, total_bytes, first_ts, last_ts = _write_verified_archive_file(
+            final_path, digest, count, total_bytes, first_ts, last_ts, backup_path = _write_verified_archive_file(
                 c_dir, fname, _central_day_row_iter(central, win_start, win_end)
             )
             if count == 0:
@@ -429,7 +482,13 @@ def archive_central_audit_logs(central: Session, *, retention_days: int, actor_s
                 result="Allowed",
                 metadata_json={"windowKey": wkey, "recordCount": count, "sha256": digest, "bytes": total_bytes, "retentionDays": retention_days},
             ))
-            central.commit()
+            try:
+                central.commit()
+            except Exception:
+                central.rollback()
+                _finalize_archive_swap(final_path, backup_path, committed=False)
+                raise
+            _finalize_archive_swap(final_path, backup_path, committed=True)
             total_archived += count
             created_archives.append({
                 "archiveId": archive.id,
