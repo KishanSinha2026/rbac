@@ -23,7 +23,8 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
 
   test('live API blocks unauthenticated access to protected endpoints', async ({ request }) => {
     const apiBase = process.env.E2E_API_URL || 'http://127.0.0.1:8000/api/v1'
-    const live = await request.get('http://127.0.0.1:8000/health/live')
+    const apiOrigin = new URL(apiBase).origin
+    const live = await request.get(`${apiOrigin}/health/live`)
     expect(live.status()).toBe(200)
     const liveJson = await live.json()
     expect(liveJson.status).toBe('ok')
