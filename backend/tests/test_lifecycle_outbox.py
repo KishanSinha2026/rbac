@@ -780,3 +780,67 @@ def test_outbox_idempotency_and_processing(_er_tenant_db, monkeypatch):
     summary = outbox.process_pending_outbox(_er_tenant_db)
     assert summary["completed"] == 1
     assert _er_tenant_db.get(LifecycleOutbox, e1.id).status == "Completed"
+
+
+def test_revoke_restore_epoch_ordering_and_supersede(_er_tenant_db, monkeypatch):
+    """FIX 07: restore supersedes queued logouts and monotonic revocationEpoch skips stale revocations."""
+    ctx = _rf_seed_two_orgs(_er_tenant_db)
+    target = ctx["target_a"]
+    admin = Principal(subject="super-admin", email=None, client_id=None, platform_admin=True, claims={})
+
+    @contextmanager
+    def fake_tdb(_app_id, _central):
+        yield _er_tenant_db
+
+    kc_calls: list[str] = []
+    class FailThenOkKC:
+        fail = True
+        def logout_user_sessions(self, subject):
+            kc_calls.append(subject)
+            if self.fail:
+                raise RuntimeError("KC down")
+            return {"revoked": True, "message": "ok"}
+
+    monkeypatch.setattr(provisioning, "resolve_target_application", lambda *a, **kw: SimpleNamespace(id="app-1"))
+    monkeypatch.setattr(provisioning, "tenant_db", fake_tdb)
+    monkeypatch.setattr(provisioning, "get_settings", lambda: SimpleNamespace(is_on_premises=False, keycloak_admin_client_secret="sec"))
+    monkeypatch.setattr(provisioning, "KeycloakAdminClient", FailThenOkKC)
+    monkeypatch.setattr(provisioning, "dispatch_lifecycle_event", lambda *a, **kw: None)
+    monkeypatch.setattr(provisioning.cache, "invalidate_app", lambda _app_id: None)
+    monkeypatch.setattr(outbox, "KeycloakAdminClient", FailThenOkKC)
+
+    # 1. Revoke while KC is down -> creates Pending keycloak_logout with revocationEpoch
+    provisioning.revoke_user_access(target.id, provisioning.RevokeAccessRequest(reason="r1"), central=None, actor=admin)
+    row1 = _er_tenant_db.scalar(select(LifecycleOutbox).where(LifecycleOutbox.target_system == "keycloak_logout", LifecycleOutbox.target_ref == target.subject))
+    assert row1 is not None and row1.status == "Pending"
+    epoch1 = row1.payload_json["revocationEpoch"]
+
+    # 2. Restore atomically supersedes pending logout + writes audit event
+    provisioning.restore_user_access(target.id, central=None, actor=admin)
+    _er_tenant_db.refresh(row1)
+    assert row1.status == "Completed"
+    assert "superseded" in (row1.last_error or "").lower()
+    assert _er_tenant_db.scalar(select(AuditEvent).where(AuditEvent.action == "outbox:superseded:user.logout")) is not None
+
+    # 3. Second revoke at newer epoch -> stale epoch1 delivery MUST be skipped while epoch2 delivers!
+    import time
+    time.sleep(0.01)
+    FailThenOkKC.fail = False
+    kc_calls.clear()
+    provisioning.revoke_user_access(target.id, provisioning.RevokeAccessRequest(reason="r2"), central=None, actor=admin)
+    _er_tenant_db.refresh(target)
+    assert target.access_revoked is True
+    assert kc_calls == [target.subject]
+
+    stale_entry = LifecycleOutbox(
+        event_type="user.logout",
+        target_system="keycloak_logout",
+        target_ref=target.subject,
+        payload_json={"userId": target.id, "subject": target.subject, "revocationEpoch": epoch1},
+        status="Pending",
+        idempotency_key="stale-epoch1-test",
+    )
+    kc_calls.clear()
+    ok, msg = outbox._execute_delivery(_er_tenant_db, stale_entry, datetime.now(timezone.utc))
+    assert ok is True and "superseded" in msg.lower()
+    assert kc_calls == []

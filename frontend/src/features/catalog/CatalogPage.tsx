@@ -215,13 +215,17 @@ export function CatalogPage({ kind }: { kind:EntityKind }) {
 }
 
 function RoleScopeToggles({ role }: { role: RecordItem }) {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
   const qc = useQueryClient()
-  const togglesQ = useQuery({ queryKey: ['role-scope-toggles'], queryFn: api.roleScopeToggles, enabled: auth.live })
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : undefined
+  const togglesQ = useQuery({ queryKey: ['role-scope-toggles', activeAppId], queryFn: () => api.roleScopeToggles(activeAppId), enabled: auth.live })
   const save = useMutation({
-    mutationFn: (scopeIds: string[]) => api.saveRoleScopes(role.id, scopeIds),
-    onSuccess: res => {
-      qc.invalidateQueries({ queryKey: ['role-scope-toggles'] })
+    mutationFn: (scopeIds: string[]) => {
+      const targetAppId = activeAppId
+      return api.saveRoleScopes(role.id, scopeIds, targetAppId).then(res => ({ res, targetAppId }))
+    },
+    onSuccess: ({ res, targetAppId }) => {
+      qc.invalidateQueries({ queryKey: ['role-scope-toggles', targetAppId] })
       showToast(res.enabledScopeIds.length ? `Restricted '${role.name}' to ${res.enabledScopeIds.length} scope(s)` : `'${role.name}' enabled for all scopes`)
     },
     onError: (err: Error) => showToast(err.message),

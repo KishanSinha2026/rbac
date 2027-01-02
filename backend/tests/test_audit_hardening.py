@@ -951,3 +951,72 @@ def test_audit_retention_archive_and_complete_export_over_100_records(_er_centra
     assert arch["checksum"]
     assert _er_tenant_db.query(AuditArchive).count() == 1
     assert _er_tenant_db.query(AuditEvent).count() == 136  # 135 + 1 retention audit event
+
+
+def test_audit_archive_integrity_corrupted_missing_and_commit_rollback(tmp_path, monkeypatch):
+    """FIX 06: partial-day growth, corrupted gzip w/ same count, missing file, FS failure, and DB rollback restore .prev."""
+    import gzip
+    import json
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.core.db import TenantBase
+    from app.models.tenant import AuditArchive, AuditEvent
+    from app.services import audit_archive
+
+    monkeypatch.setenv("AUDIT_ARCHIVE_DIR", str(tmp_path))
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    TenantBase.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    app_id = "app-arch-int"
+    try:
+        old_day = (datetime.now(timezone.utc) - timedelta(days=400)).replace(hour=10, minute=0, second=0, microsecond=0)
+        db.add(AuditEvent(time=old_day, actor="a1", action="ev:1", target="t1", result="Allowed", source="T", category="Auth"))
+        db.commit()
+
+        # 1. Archive initial partial day (1 record)
+        r1 = audit_archive.archive_tenant_audit_events(db, app_id, retention_days=365, actor_subject="worker")
+        assert r1["archived"] == 1
+        arch_path = Path(r1["storageLocation"])
+        valid_bytes_1 = arch_path.read_bytes()
+
+        # 2. Corrupted gzip keeping exact same DB record_count MUST be detected & regenerated!
+        arch_path.write_bytes(b"not-a-valid-gzip-stream")
+        r_fix = audit_archive.archive_tenant_audit_events(db, app_id, retention_days=365, actor_subject="worker")
+        assert r_fix["archived"] == 1 and r_fix["skippedWindows"] == 0
+        lines = gzip.decompress(arch_path.read_bytes()).decode("utf-8").splitlines()
+        assert len(lines) == 1
+
+        # 3. Missing archive file on disk MUST be detected & regenerated!
+        arch_path.unlink()
+        r_regen = audit_archive.archive_tenant_audit_events(db, app_id, retention_days=365, actor_subject="worker")
+        assert r_regen["archived"] == 1 and arch_path.is_file()
+        valid_bytes_after_regen = arch_path.read_bytes()
+
+        # 4. Second record becomes eligible on the SAME UTC day -> partial day re-archived with 2 records!
+        db.add(AuditEvent(time=old_day + timedelta(minutes=5), actor="a2", action="ev:2", target="t2", result="Allowed", source="T", category="Auth"))
+        db.commit()
+
+        # 5. DB commit failure AFTER atomic replace MUST roll back DB and restore previous verified archive file!
+        orig_commit = db.commit
+        def _boom_commit():
+            raise RuntimeError("simulated db commit failure")
+        monkeypatch.setattr(db, "commit", _boom_commit)
+        with pytest.raises(RuntimeError, match="simulated db commit failure"):
+            audit_archive.archive_tenant_audit_events(db, app_id, retention_days=365, actor_subject="worker")
+        monkeypatch.setattr(db, "commit", orig_commit)
+        assert arch_path.read_bytes() == valid_bytes_after_regen
+        assert list(arch_path.parent.glob("*.prev.*")) == []
+
+        # 6. Retry succeeds and updates archive to contain BOTH records!
+        r2 = audit_archive.archive_tenant_audit_events(db, app_id, retention_days=365, actor_subject="worker")
+        assert r2["archived"] == 2
+        parsed = [json.loads(line) for line in gzip.decompress(arch_path.read_bytes()).decode("utf-8").splitlines() if line]
+        assert {p["actor"] for p in parsed} == {"a1", "a2"}
+        assert db.scalar(select(AuditArchive)).record_count == 2
+        assert valid_bytes_1 != b""
+    finally:
+        db.close()
+        eng.dispose()

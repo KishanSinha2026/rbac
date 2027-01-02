@@ -181,6 +181,32 @@ def decode_token(token: str) -> Principal:
                     elif tok_use == "exchanged-access-token":
                         if not verified.get("application_id"):
                             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Exchanged token missing application_id claim")
+                        origin_iss = str(verified.get("origin_iss") or "").strip().rstrip("/") or None
+                        origin_ext = str(verified.get("origin_external_id") or "").strip() or None
+                        origin_tid = str(verified.get("origin_tenant_id") or "").strip() or None
+                        origin_alias = str(verified.get("origin_provider_alias") or "").strip() or None
+                        if origin_iss:
+                            _assert_idp_enabled(origin_iss, origin_alias)
+                        from app.models.tenant import User
+                        from app.services.identity_correlation import find_correlated_user
+                        orig_user = (
+                            find_correlated_user(
+                                db,
+                                subject=str(verified["sub"]),
+                                issuer=origin_iss,
+                                external_id=origin_ext,
+                                provider_alias=origin_alias,
+                                tenant_id=origin_tid,
+                            )
+                            if (origin_iss or origin_ext)
+                            else db.scalar(select(User).where(User.subject == str(verified["sub"])))
+                        )
+                        if orig_user is not None and (
+                            orig_user.status != "Active"
+                            or getattr(orig_user, "access_revoked", False)
+                            or getattr(orig_user, "deleted_in_source", False)
+                        ):
+                            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Original identity is revoked, disabled, or deleted")
                     else:
                         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported Nexyom token type")
         except HTTPException:

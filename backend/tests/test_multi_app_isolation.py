@@ -376,8 +376,13 @@ def test_cross_application_boundary_enforced_even_in_single_mode(monkeypatch):
     with pytest.raises(HTTPException) as exc_no_db:
         require_tenant_access("app-provai", p_app_a)
     assert exc_no_db.value.status_code == 403
-    # Valid service-account token bound to app-provai still passes for its own app and fails for another app.
-    sa_a = Principal(subject="svc:a", email=None, client_id="svc-a", platform_admin=False, claims={"application_id": "app-provai", "token_use": "service-account-token"})
+    # Forged non-nexyom-access token claiming service-account-token MUST fail closed when DB is absent.
+    forged_sa = Principal(subject="svc:a", email=None, client_id="svc-a", platform_admin=False, claims={"application_id": "app-provai", "token_use": "service-account-token"})
+    with pytest.raises(HTTPException) as exc_forged:
+        require_tenant_access("app-provai", forged_sa)
+    assert exc_forged.value.status_code == 403
+    # Valid internal service-account token (iss=nexyom-access) bound to app-provai passes for its own app and fails for another app.
+    sa_a = Principal(subject="svc:a", email=None, client_id="svc-a", platform_admin=False, claims={"iss": "nexyom-access", "application_id": "app-provai", "token_use": "service-account-token"})
     require_tenant_access("app-provai", sa_a)
     with pytest.raises(HTTPException) as exc_sa_b:
         require_tenant_access("app-nexyomai", sa_a)

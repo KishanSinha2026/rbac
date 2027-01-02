@@ -212,6 +212,42 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     await appSwitcher.selectOption(createdApp!.id)
     await expect(page.locator('main').getByText(roleName).first()).toBeVisible({ timeout: 10_000 })
 
+    // Create a custom scope + scope instance in App A via UI, verify persistence across reload, cross-app isolation, rapid switching, and UI deletion
+    const scopeName = `E2E_Scope_${ts}`
+    const instValue = `e2e-inst-${ts}`
+    await page.goto('/scopes')
+    await expect(page.getByRole('heading', { name: /scopes/i }).first()).toBeVisible({ timeout: 10_000 })
+    await page.getByRole('button', { name: /custom scopes/i }).click()
+    await page.getByPlaceholder(/new scope name/i).fill(scopeName)
+    await page.getByRole('button', { name: /new scope/i }).click()
+    await expect(page.locator('main').getByRole('button', { name: new RegExp(scopeName) }).first()).toBeVisible({ timeout: 15_000 })
+    await page.locator('main').getByRole('button', { name: new RegExp(scopeName) }).first().click()
+    await page.getByPlaceholder(/new root value/i).fill(instValue)
+    await page.getByRole('button', { name: /add instance/i }).click()
+    await expect(page.locator('main').getByText(instValue).first()).toBeVisible({ timeout: 15_000 })
+
+    // Persist check via direct authenticated API read
+    const instsAResp = await request.get(`${apiBase}/scope-instances?appId=${encodeURIComponent(createdApp!.id)}`, { headers: appHdr })
+    expect(instsAResp.status()).toBe(200)
+    expect((await instsAResp.json() as Array<{ value: string }>).some(i => i.value === instValue)).toBe(true)
+
+    // Rapid App A -> App B -> App A switch confirms zero stale scope leak
+    await appSwitcher.selectOption(secondApp!.id)
+    await expect(page.locator('main').getByText(instValue)).toHaveCount(0)
+    const instsBResp = await request.get(`${apiBase}/scope-instances?appId=${encodeURIComponent(secondApp!.id)}`, { headers: appBHdr })
+    expect(instsBResp.status()).toBe(200)
+    expect((await instsBResp.json() as Array<{ value: string }>).some(i => i.value === instValue)).toBe(false)
+    await appSwitcher.selectOption(createdApp!.id)
+    await page.locator('main').getByRole('button', { name: new RegExp(scopeName) }).first().click()
+    await expect(page.locator('main').getByText(instValue).first()).toBeVisible({ timeout: 15_000 })
+
+    // Delete scope instance via UI and verify backend deletion
+    await page.getByRole('button', { name: `Delete ${instValue}` }).click()
+    await expect(page.locator('main').getByText(instValue)).toHaveCount(0, { timeout: 15_000 })
+    const instsAAfter = await request.get(`${apiBase}/scope-instances?appId=${encodeURIComponent(createdApp!.id)}`, { headers: appHdr })
+    expect(instsAAfter.status()).toBe(200)
+    expect((await instsAAfter.json() as Array<{ value: string }>).some(i => i.value === instValue)).toBe(false)
+
     // Create a user, revoke access, and restore access through the UI
     const userDisplayName = `E2E Revoke User ${ts}`
     const userEmail = `e2e-rev-${ts}@ci.test`

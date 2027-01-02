@@ -111,8 +111,21 @@ def test_unselected_existing_ldap_groups_are_paused():
 
 
 def test_selected_group_sync_reconciles_only_selected_members(monkeypatch):
-    provider = SimpleNamespace(config={"groupScope": "selected"}, encrypted_bind_password=None)
-    central = SimpleNamespace(scalar=lambda *_: provider)
+    provider = SimpleNamespace(
+        id="ldap-1",
+        alias="corp-ldap",
+        protocol="LDAP",
+        type="AD / LDAP / LDAPS",
+        status="Active",
+        application_id="primary",
+        is_primary=True,
+        config={"groupScope": "selected"},
+        encrypted_bind_password=None,
+    )
+    central = SimpleNamespace(
+        scalar=lambda *_: provider,
+        scalars=lambda stmt, *_: SimpleNamespace(all=lambda: [] if "identity_provider_id" in str(stmt) else [provider]),
+    )
     db = SimpleNamespace()
     seen = []
 
@@ -139,7 +152,7 @@ def test_selected_group_sync_reconciles_only_selected_members(monkeypatch):
         central, SimpleNamespace(subject="admin"),
     )
     assert response["users"] == 1
-    assert seen == [{"ana"}, {"finance"}, "full"]
+    assert seen == [{"ldap:ldap-1:ana"}, {"finance"}, "full"]
 
 
 def test_group_discovery_endpoint_requires_authentication():
