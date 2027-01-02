@@ -138,11 +138,10 @@ def resolve_entra_provider_alias(
         return "entra_id"
 
     if app_id and linked_ids is not None and not get_settings().single_application_mode:
-        if linked_ids:
-            scoped = [r for r in active_matches if r.id in linked_ids]
-            if not scoped:
-                raise HTTPException(status_code=403, detail="Microsoft Entra provider is not authorized for this application")
-            active_matches = scoped
+        scoped = [r for r in active_matches if r.id in linked_ids]
+        if not scoped:
+            raise HTTPException(status_code=403, detail="Microsoft Entra provider is not authorized for this application")
+        active_matches = scoped
 
     if len(active_matches) > 1:
         raise HTTPException(status_code=409, detail="Ambiguous Microsoft Entra ID provider connections for tenant; administrator reconciliation required")
@@ -171,16 +170,26 @@ def find_correlated_user(
 
     guid_uid = None
     if ad_guid:
+        if not norm_alias and not norm_tenant and not norm_issuer:
+            _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "ad_object_guid lookup without authority", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+            raise HTTPException(status_code=409, detail="Directory authority is required for AD objectGUID correlation")
         guid_q = select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid)
-        if norm_alias:
-            # Never silently match an AD objectGUID belonging to a different directory authority.
-            guid_q = guid_q.where((UserIdentity.provider_alias == norm_alias) | (UserIdentity.provider_alias.is_(None)))
-        if norm_tenant:
-            guid_q = guid_q.where((UserIdentity.tenant_id == norm_tenant) | (UserIdentity.tenant_id.is_(None)))
-        elif norm_issuer:
-            guid_q = guid_q.where((UserIdentity.issuer == norm_issuer) | (UserIdentity.issuer.is_(None)))
+        # Strict equality on every authority column — never match legacy rows with NULL authority fields.
+        guid_q = guid_q.where(UserIdentity.provider_alias == norm_alias) if norm_alias else guid_q.where(UserIdentity.provider_alias.is_(None))
+        guid_q = guid_q.where(UserIdentity.tenant_id == norm_tenant) if norm_tenant else guid_q.where(UserIdentity.tenant_id.is_(None))
+        guid_q = guid_q.where(UserIdentity.issuer == norm_issuer) if norm_issuer else guid_q.where(UserIdentity.issuer.is_(None))
         guid_links = list(db.scalars(guid_q).all())
         guid_uid = _single_user_id(guid_links, db, subject, "ad_object_guid", norm_issuer, norm_alias, norm_tenant)
+        if not guid_uid and not (subject_uid or ext_uid):
+            legacy_q = select(UserIdentity).where(
+                UserIdentity.ad_object_guid == ad_guid,
+                UserIdentity.provider_alias.is_(None),
+                UserIdentity.tenant_id.is_(None),
+                UserIdentity.issuer.is_(None),
+            )
+            if db.scalars(legacy_q).first() is not None:
+                _audit_identity_event(db, subject, "identity:conflict", subject, "Denied", "Ambiguous legacy AD objectGUID without authority binding", issuer=norm_issuer, provider_alias=norm_alias, tenant_id=norm_tenant)
+                raise HTTPException(status_code=409, detail="Ambiguous legacy AD objectGUID without authority binding; administrator reconciliation required")
 
     ext_uid = None
     if norm_ext and norm_alias:
@@ -324,14 +333,9 @@ def link_verified_identity(
 
     if ad_guid:
         guid_q = select(UserIdentity).where(UserIdentity.ad_object_guid == ad_guid)
-        if norm_alias:
-            guid_q = guid_q.where(UserIdentity.provider_alias == norm_alias)
-        else:
-            guid_q = guid_q.where(UserIdentity.provider_alias.is_(None))
-        if norm_tenant:
-            guid_q = guid_q.where(UserIdentity.tenant_id == norm_tenant)
-        else:
-            guid_q = guid_q.where(UserIdentity.tenant_id.is_(None))
+        guid_q = guid_q.where(UserIdentity.provider_alias == norm_alias) if norm_alias else guid_q.where(UserIdentity.provider_alias.is_(None))
+        guid_q = guid_q.where(UserIdentity.tenant_id == norm_tenant) if norm_tenant else guid_q.where(UserIdentity.tenant_id.is_(None))
+        guid_q = guid_q.where(UserIdentity.issuer == norm_issuer) if norm_issuer else guid_q.where(UserIdentity.issuer.is_(None))
         link = db.scalar(guid_q)
         if link:
             if link.user_id != user.id:

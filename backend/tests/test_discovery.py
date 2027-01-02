@@ -290,6 +290,12 @@ def test_endpoints_pagination_over_400_and_url_streaming_security(monkeypatch):
         monkeypatch.setattr("app.services.scope_resolution.socket.getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))])
         big = client.post("/api/v1/endpoints/import-url", json={"appId": "app-a", "url": "https://example.com/openapi.json"})
         assert big.status_code == 413
+
+        # 4. Disabling TLS certificate verification MUST be rejected in production
+        from types import SimpleNamespace
+        monkeypatch.setattr("app.core.config.get_settings", lambda: SimpleNamespace(environment="production"))
+        insecure = client.post("/api/v1/endpoints/import-url", json={"appId": "app-a", "url": "https://example.com/openapi.json", "verifyTls": False})
+        assert insecure.status_code == 422
     finally:
         app.dependency_overrides.clear()
         db.close()

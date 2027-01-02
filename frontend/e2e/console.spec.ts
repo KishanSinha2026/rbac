@@ -100,6 +100,7 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
   })
 
   test('authenticated Keycloak E2E: full RBAC console interactions & DB persistence', async ({ page, request }) => {
+    test.setTimeout(90_000)
     const kcUser = process.env.E2E_KC_USERNAME
     const kcPass = process.env.E2E_KC_PASSWORD
     if (process.env.CI && (!kcUser || !kcPass)) {
@@ -173,30 +174,35 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     const appHdr = { ...authHdr, 'X-Nexyom-App-Id': createdApp!.id }
     const appBHdr = { ...authHdr, 'X-Nexyom-App-Id': secondApp!.id }
 
-    // 3. Verify strict cross-app role isolation & UI rendering
+    // 3. Switch to App A via real header app-switcher UI and create/edit role through the UI
     const roleName = `e2e_role_${ts}`
-    const roleCreate = await request.post(`${apiBase}/records/roles?appId=${encodeURIComponent(createdApp!.id)}`, {
-      headers: appHdr,
-      data: { appId: createdApp!.id, name: roleName, description: 'Created by authenticated E2E', type: 'Custom', status: 'Active' },
-    })
-    expect([200, 201]).toContain(roleCreate.status())
-    const createdRole = await roleCreate.json() as { id: string }
-    const rolePatch = await request.patch(`${apiBase}/records/roles/${createdRole.id}?appId=${encodeURIComponent(createdApp!.id)}`, {
-      headers: appHdr,
-      data: { description: 'Edited by authenticated E2E' },
-    })
-    expect(rolePatch.status()).toBe(200)
+    const appSwitcher = page.locator('header select').first()
+    await appSwitcher.waitFor({ state: 'visible', timeout: 10_000 })
+    await appSwitcher.selectOption(createdApp!.id)
+
+    await page.goto('/roles')
+    await expect(page.getByRole('heading', { name: 'Roles' })).toBeVisible({ timeout: 10_000 })
+    await page.getByRole('button', { name: /create role/i }).first().click()
+    let roleDlg = page.getByRole('dialog').first()
+    await roleDlg.getByPlaceholder('Role name').fill(roleName)
+    await roleDlg.getByPlaceholder(/describe its purpose/i).fill('Created by authenticated E2E')
+    await roleDlg.getByRole('button', { name: /^create$/i }).click()
+    await expect(page.locator('main').getByText(roleName).first()).toBeVisible({ timeout: 15_000 })
+
+    // Edit the role via the UI
+    const roleRow = page.locator('main tr', { hasText: roleName }).first()
+    await roleRow.getByRole('button', { name: /^edit$/i }).click()
+    roleDlg = page.getByRole('dialog').first()
+    await roleDlg.getByPlaceholder(/describe its purpose/i).fill('Edited by authenticated E2E')
+    await roleDlg.getByRole('button', { name: /save changes/i }).click()
+    await expect(roleDlg).toBeHidden({ timeout: 15_000 })
+    await expect(page.locator('main').getByText('Edited by authenticated E2E').first()).toBeVisible({ timeout: 10_000 })
+
+    // Read-only API persistence assertion for cross-app role isolation
     const appBRolesResp = await request.get(`${apiBase}/records/roles?appId=${encodeURIComponent(secondApp!.id)}`, { headers: appBHdr })
     expect(appBRolesResp.status()).toBe(200)
     const appBRoles = await appBRolesResp.json() as Array<{ name: string }>
     expect(appBRoles.some(r => r.name === roleName)).toBe(false)
-
-    // Switch to App A using the real header app-switcher UI (never localStorage manipulation)
-    const appSwitcher = page.locator('header select').first()
-    await appSwitcher.waitFor({ state: 'visible', timeout: 10_000 })
-    await appSwitcher.selectOption(createdApp!.id)
-    await page.goto('/roles')
-    await expect(page.locator('main').getByText(roleName).first()).toBeVisible({ timeout: 10_000 })
 
     // Switch to App B via the real UI selector and confirm App A's role is NOT visible
     await appSwitcher.selectOption(secondApp!.id)
@@ -206,23 +212,26 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     await appSwitcher.selectOption(createdApp!.id)
     await expect(page.locator('main').getByText(roleName).first()).toBeVisible({ timeout: 10_000 })
 
-    // Create a user, revoke access, confirm Paused, then restore access
-    const userEmail = `e2e-rev-${Date.now()}@ci.test`
-    const userCreate = await request.post(`${apiBase}/records/users?appId=${encodeURIComponent(createdApp!.id)}`, {
-      headers: appHdr,
-      data: { appId: createdApp!.id, name: 'E2E Revoke User', description: userEmail, type: 'Human', status: 'Active', detail: `sub-${Date.now()}` },
-    })
-    expect([200, 201]).toContain(userCreate.status())
-    const createdUser = await userCreate.json() as { id: string }
-    const revokeResp = await request.post(`${apiBase}/users/${createdUser.id}/revoke-access?appId=${encodeURIComponent(createdApp!.id)}`, {
-      headers: appHdr,
-      data: { reason: 'e2e-revocation-test' },
-    })
-    expect(revokeResp.status()).toBe(200)
-    const restoreResp = await request.post(`${apiBase}/users/${createdUser.id}/restore-access?appId=${encodeURIComponent(createdApp!.id)}`, {
-      headers: appHdr,
-    })
-    expect(restoreResp.status()).toBe(200)
+    // Create a user, revoke access, and restore access through the UI
+    const userDisplayName = `E2E Revoke User ${ts}`
+    const userEmail = `e2e-rev-${ts}@ci.test`
+    await page.goto('/users')
+    await expect(page.getByRole('heading', { name: 'Users' })).toBeVisible({ timeout: 10_000 })
+    await page.getByRole('button', { name: /invite user/i }).first().click()
+    const userDlg = page.getByRole('dialog').first()
+    await userDlg.getByPlaceholder('Full name').fill(userDisplayName)
+    await userDlg.getByPlaceholder(/describe its purpose/i).fill(userEmail)
+    await userDlg.getByRole('button', { name: /^create$/i }).click()
+    await expect(page.locator('main').getByText(userDisplayName).first()).toBeVisible({ timeout: 15_000 })
+
+    await page.locator('main').getByRole('button', { name: new RegExp(userDisplayName) }).first().click()
+    const detailDlg = page.getByRole('dialog').first()
+    await expect(detailDlg.getByRole('button', { name: /revoke access/i })).toBeVisible({ timeout: 10_000 })
+    await detailDlg.getByRole('button', { name: /revoke access/i }).click()
+    await expect(detailDlg.getByRole('button', { name: /restore access/i })).toBeVisible({ timeout: 10_000 })
+    await detailDlg.getByRole('button', { name: /restore access/i }).click()
+    await expect(detailDlg.getByRole('button', { name: /revoke access/i })).toBeVisible({ timeout: 10_000 })
+    await detailDlg.getByRole('button', { name: /^close$/i }).click()
 
     // 4. Verify real authenticated reads across console pages (strict multi-app header resolution!)
     for (const [route, heading] of [

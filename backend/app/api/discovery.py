@@ -227,11 +227,18 @@ def import_openapi_url(body: OpenAPIUrlImport, central: Session = Depends(get_ce
     if pinned_url.startswith("https://") and host_header:
         extensions["sni_hostname"] = host_header.split(":", 1)[0]
 
+    # Refuse disabling TLS certificate verification in production environments.
+    from app.core.config import get_settings
+    is_prod = str(get_settings().environment).strip().lower() == "production"
+    if is_prod and not body.verifyTls:
+        raise HTTPException(status_code=422, detail="TLS certificate verification cannot be disabled in production")
+    verify_tls = True if is_prod else body.verifyTls
+
     # Stream response and abort immediately if it exceeds _MAX_OPENAPI_BYTES (never buffer unbounded payloads).
     chunks: list[bytes] = []
     total_bytes = 0
     try:
-        with httpx.Client(timeout=10.0, follow_redirects=False, verify=body.verifyTls, trust_env=False) as client:
+        with httpx.Client(timeout=10.0, follow_redirects=False, verify=verify_tls, trust_env=False) as client:
             with client.stream("GET", pinned_url, headers=req_headers, extensions=extensions) as resp:
                 if resp.status_code >= 400:
                     raise HTTPException(status_code=502, detail=f"OpenAPI URL returned HTTP {resp.status_code}")

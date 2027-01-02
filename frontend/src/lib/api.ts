@@ -38,13 +38,14 @@ import { useUI } from '../app/store'
 
 const base = auth.live ? (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1') : '/api'
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const activeAppId = useUI.getState().appId
+async function request<T>(path: string, init?: RequestInit, explicitAppId?: string): Promise<T> {
+  const rawAppId = explicitAppId !== undefined ? explicitAppId : useUI.getState().appId
+  const activeAppId = rawAppId && rawAppId !== 'global' ? rawAppId : ''
   const response = await fetch(`${base}${path}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
-      ...(activeAppId && activeAppId !== 'global' ? { 'X-Nexyom-App-Id': activeAppId } : {}),
+      ...(activeAppId ? { 'X-Nexyom-App-Id': activeAppId } : {}),
       ...(auth.token ? { Authorization: `Bearer ${auth.token}` } : {}),
       ...init?.headers,
     },
@@ -202,7 +203,7 @@ export const api = {
   roleScopeToggles: () => request<{ scopes: { id: string; name: string; type: string; isSystem: boolean }[]; roles: { id: string; name: string; description: string; type: string; status: string; isSystem: boolean; permissionCount: number; enabledScopeIds: string[] }[] }>('/roles/scope-toggles'),
   saveRoleScopes: (roleId: string, scopeIds: string[]) => request<{ updated: boolean; roleId: string; enabledScopeIds: string[] }>(`/roles/${encodeURIComponent(roleId)}/scopes`, { method: 'PUT', body: json({ scopeIds }) }),
   toggleScopeRole: (scopeId: string, roleId: string, enabled: boolean) => request<{ roleId: string; scopeId: string; enabled: boolean; enabledScopeIds: string[] }>(`/scopes/${encodeURIComponent(scopeId)}/roles/${encodeURIComponent(roleId)}/toggle`, { method: 'POST', body: json({ enabled }) }),
-  roleSettingsMatrix: () => request<{
+  roleSettingsMatrix: (appId?: string) => request<{
     application: { id: string; name: string }
     delegatedCatalog: { key: string; label: string; category: string; description: string }[]
     scopes: { id: string; name: string; type: string; scopeTypeId?: string | null; inheritPermissions: boolean; isSystem: boolean; level: number }[]
@@ -220,9 +221,9 @@ export const api = {
       delegatedCapabilities: string[]
       createdAt?: string | null; updatedAt?: string | null
     }[]
-  }>('/roles/settings-matrix'),
-  roleDetail: (roleId: string) => request<RoleDetailData>(`/roles/${encodeURIComponent(roleId)}/detail`),
-  previewRoleImpact: (roleId: string, payload: { scopeAccessMode?: string; scopeIds?: string[]; permissions?: string[] }) =>
+  }>('/roles/settings-matrix', undefined, appId),
+  roleDetail: (roleId: string, appId?: string) => request<RoleDetailData>(`/roles/${encodeURIComponent(roleId)}/detail`, undefined, appId),
+  previewRoleImpact: (roleId: string, payload: { scopeAccessMode?: string; scopeIds?: string[]; permissions?: string[] }, appId?: string) =>
     request<{
       roleId: string; roleName: string
       currentScopeAccessMode: string; proposedScopeAccessMode: string
@@ -230,15 +231,15 @@ export const api = {
       scopesAdded: string[]; scopesRemoved: string[]
       affectedUserCount: number; affectedGroupCount: number; affectedScopeInstanceCount: number
       mutated: boolean
-    }>(`/roles/${encodeURIComponent(roleId)}/impact-preview`, { method: 'POST', body: json(payload) }),
-  saveRoleSettings: (roleId: string, payload: { description?: string; status?: string; scopeAccessMode?: string; scopeIds?: string[]; permissions?: string[]; assignmentSettings?: Record<string, unknown> }) =>
-    request<{ updated: boolean; roleId: string }>(`/roles/${encodeURIComponent(roleId)}/settings`, { method: 'PUT', body: json(payload) }),
-  userDetail: (userId: string, scope = '') => request<UserDetailData>(`/users/${encodeURIComponent(userId)}/detail${scope ? `?scope=${encodeURIComponent(scope)}` : ''}`),
-  groupDetail: (groupId: string, scope = '') => request<GroupDetailData>(`/groups/${encodeURIComponent(groupId)}/detail${scope ? `?scope=${encodeURIComponent(scope)}` : ''}`),
-  effectiveAccess: (principalType: 'user'|'group', principalId: string, scope = '') =>
-    request<{ principalType: string; principalId: string; principalName: string; scope: string; permissions: EffectivePermissionRow[] }>(`/effective-access?principalType=${principalType}&principalId=${encodeURIComponent(principalId)}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`),
-  toggleDelegatedPolicy: (roleId: string, capability: string, enabled: boolean) =>
-    request<{ roleId: string; capability: string; enabled: boolean; policyId: string }>(`/roles/${encodeURIComponent(roleId)}/delegated-policies`, { method: 'POST', body: json({ capability, enabled }) }),
+    }>(`/roles/${encodeURIComponent(roleId)}/impact-preview`, { method: 'POST', body: json(payload) }, appId),
+  saveRoleSettings: (roleId: string, payload: { description?: string; status?: string; scopeAccessMode?: string; scopeIds?: string[]; permissions?: string[]; assignmentSettings?: Record<string, unknown> }, appId?: string) =>
+    request<{ updated: boolean; roleId: string }>(`/roles/${encodeURIComponent(roleId)}/settings`, { method: 'PUT', body: json(payload) }, appId),
+  userDetail: (userId: string, scope = '', appId?: string) => request<UserDetailData>(`/users/${encodeURIComponent(userId)}/detail${scope ? `?scope=${encodeURIComponent(scope)}` : ''}`, undefined, appId),
+  groupDetail: (groupId: string, scope = '', appId?: string) => request<GroupDetailData>(`/groups/${encodeURIComponent(groupId)}/detail${scope ? `?scope=${encodeURIComponent(scope)}` : ''}`, undefined, appId),
+  effectiveAccess: (principalType: 'user'|'group', principalId: string, scope = '', appId?: string) =>
+    request<{ principalType: string; principalId: string; principalName: string; scope: string; permissions: EffectivePermissionRow[] }>(`/effective-access?principalType=${principalType}&principalId=${encodeURIComponent(principalId)}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`, undefined, appId),
+  toggleDelegatedPolicy: (roleId: string, capability: string, enabled: boolean, appId?: string) =>
+    request<{ roleId: string; capability: string; enabled: boolean; policyId: string }>(`/roles/${encodeURIComponent(roleId)}/delegated-policies`, { method: 'POST', body: json({ capability, enabled }) }, appId),
   listAssignments: (opts: { search?: string; status?: string; kind?: string; page?: number; pageSize?: number } = {}) => {
     const params = new URLSearchParams()
     if (opts.search) params.set('search', opts.search)
@@ -255,8 +256,8 @@ export const api = {
   },
   assignUserRole: (payload: { userId: string; roleId: string; scopeInstanceId?: string | null; expiresAt?: string | null }) => request<{ id: string; assigned: boolean }>('/assignments/users', { method: 'POST', body: json(payload) }),
   assignGroupRole: (payload: { groupId: string; roleId: string; scopeInstanceId?: string | null; expiresAt?: string | null }) => request<{ id: string; mapped: boolean }>('/assignments/groups', { method: 'POST', body: json(payload) }),
-  revokeAssignment: (kind: string, id: string) => request<{ revoked: boolean; id: string }>(`/assignments/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
-  deleteAssignment: (kind: string, id: string) => request<{ success: boolean }>(`/assignments/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  revokeAssignment: (kind: string, id: string, appId?: string) => request<{ revoked: boolean; id: string }>(`/assignments/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/revoke`, { method: 'POST' }, appId),
+  deleteAssignment: (kind: string, id: string, appId?: string) => request<{ success: boolean }>(`/assignments/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, { method: 'DELETE' }, appId),
   listGroupMemberships: () => request<{ id: string; userId: string; userName: string; groupId: string; groupName: string; createdAt?: string }[]>('/group-memberships'),
   addGroupMember: (userId: string, groupId: string) => request<{ id: string; added: boolean }>('/group-memberships', { method: 'POST', body: json({ userId, groupId }) }),
   removeGroupMember: (membershipId: string) => request<{ success: boolean }>(`/group-memberships/${encodeURIComponent(membershipId)}`, { method: 'DELETE' }),

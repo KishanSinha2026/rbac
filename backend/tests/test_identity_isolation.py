@@ -393,7 +393,7 @@ def test_9_existing_role_assignments_survive_migrations_postgres(monkeypatch):
             assert conn.execute(text("SELECT count(*) FROM user_roles WHERE id = 'ur-1'")).scalar() == 1
             assert conn.execute(text("SELECT count(*) FROM user_identities WHERE id = 'ui-1'")).scalar() == 1
             assert conn.execute(text("SELECT count(*) FROM application_access_roles WHERE id = 'r-1'")).scalar() == 1
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "tenant_0018"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "tenant_0019"
     finally:
         c_eng.dispose()
         t_eng.dispose()

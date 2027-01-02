@@ -332,6 +332,7 @@ def test_resolve_entra_provider_alias_fails_closed_on_db_error_and_disabled():
 
 
 def test_ad_object_guid_isolated_across_independent_authorities():
+    from sqlalchemy.exc import IntegrityError
     from app.services.identity_correlation import find_correlated_user, link_verified_identity
     db = _db()
     u1 = t.User(subject="ldap:dir-a:u1", name="Dir A User", email="a@corp.test", status="Active", type="Human", external_source="ldap")
@@ -345,3 +346,63 @@ def test_ad_object_guid_isolated_across_independent_authorities():
     assert find_correlated_user(db, subject="ldap:dir-a:u1", ad_guid=shared_guid, provider_alias="ldap:dir-a", external_id="u1").id == u1.id
     assert find_correlated_user(db, subject="ldap:dir-b:u1", ad_guid=shared_guid, provider_alias="ldap:dir-b", external_id="u1").id == u2.id
     assert u1.id != u2.id
+
+    # Lookup without any authority must fail closed (409).
+    with pytest.raises(HTTPException) as no_auth_exc:
+        find_correlated_user(db, subject="anon", ad_guid=shared_guid)
+    assert no_auth_exc.value.status_code == 409
+
+    # Legacy row with NULL authority columns must NOT correlate to an authority-scoped lookup (fails closed 409).
+    legacy_guid = "99999999-2222-3333-4444-555555555555"
+    u_leg = t.User(subject="legacy-u", name="Legacy User", email="leg@corp.test", status="Active", type="Human")
+    db.add(u_leg)
+    db.flush()
+    db.add(t.UserIdentity(user_id=u_leg.id, ad_object_guid=legacy_guid, provider_alias=None, tenant_id=None, issuer=None))
+    db.commit()
+    with pytest.raises(HTTPException) as leg_exc:
+        find_correlated_user(db, subject="ldap:dir-a:leg", ad_guid=legacy_guid, provider_alias="ldap:dir-a")
+    assert leg_exc.value.status_code == 409
+
+    # Partial unique index rejects duplicate (provider_alias=NULL, tenant_id='t-1', ad_object_guid) rows.
+    t_guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    db.add(t.UserIdentity(user_id=u1.id, ad_object_guid=t_guid, provider_alias=None, tenant_id="t-1", issuer=None))
+    db.commit()
+    db.add(t.UserIdentity(user_id=u2.id, ad_object_guid=t_guid, provider_alias=None, tenant_id="t-1", issuer=None))
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
+
+    # Partial unique index rejects duplicate (provider_alias=NULL, tenant_id=NULL, issuer='iss-1', ad_object_guid) rows.
+    i_guid = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee"
+    db.add(t.UserIdentity(user_id=u1.id, ad_object_guid=i_guid, provider_alias=None, tenant_id=None, issuer="https://iss-1.example"))
+    db.commit()
+    db.add(t.UserIdentity(user_id=u2.id, ad_object_guid=i_guid, provider_alias=None, tenant_id=None, issuer="https://iss-2.example"))
+    db.commit()  # Distinct issuers are allowed.
+    db.add(t.UserIdentity(user_id=u2.id, ad_object_guid=i_guid, provider_alias=None, tenant_id=None, issuer="https://iss-1.example"))
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
+
+
+def test_resolve_entra_provider_alias_denies_missing_app_provider_association():
+    from app.services.identity_correlation import resolve_entra_provider_alias
+
+    active_idp = SimpleNamespace(id="idp-active-1", status="Active", type="Microsoft Entra ID", config={"tenantId": "tenant-xyz"})
+
+    class _UnlinkedAppCentral:
+        def __init__(self):
+            self.calls = 0
+
+        def scalars(self, *a, **kw):
+            self.calls += 1
+            # 1st query: IdentityProvider rows; 2nd query: ApplicationIdentityProvider linked IDs (empty = unlinked!).
+            return SimpleNamespace(all=lambda: [active_idp] if self.calls == 1 else [])
+
+    with pytest.raises(HTTPException) as exc:
+        resolve_entra_provider_alias(
+            _UnlinkedAppCentral(),
+            "tenant-xyz",
+            issuer="https://login.microsoftonline.com/tenant-xyz/v2.0",
+            app_id="app-unlinked",
+        )
+    assert exc.value.status_code == 403

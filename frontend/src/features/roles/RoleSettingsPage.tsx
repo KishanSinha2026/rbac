@@ -57,7 +57,7 @@ export function RoleSettingsPage() {
   const [params, setParams] = useSearchParams()
   const initialRoleId = params.get('roleId') || ''
 
-  const matrixQ = useQuery({ queryKey: ['role-settings-matrix', activeAppId], queryFn: api.roleSettingsMatrix, enabled: Boolean(activeAppId) })
+  const matrixQ = useQuery({ queryKey: ['role-settings-matrix', activeAppId], queryFn: () => api.roleSettingsMatrix(activeAppId), enabled: Boolean(activeAppId) })
   const [search, setSearch] = useState('')
   const [typeFilter, setTypeFilter] = useState<'All'|'System'|'Default'|'Custom'>('All')
   const [selectedRoleId, setSelectedRoleId] = useState(initialRoleId)
@@ -101,7 +101,7 @@ export function RoleSettingsPage() {
 
   const detailQ = useQuery({
     queryKey: ['role-detail', activeAppId, selectedRoleId],
-    queryFn: () => api.roleDetail(selectedRoleId),
+    queryFn: () => api.roleDetail(selectedRoleId, activeAppId),
     enabled: Boolean(activeAppId) && !!selectedRoleId,
   })
 
@@ -111,7 +111,7 @@ export function RoleSettingsPage() {
       scopeAccessMode: draftScopeMode,
       scopeIds: draftScopeIds,
       permissions: draftPerms,
-    }),
+    }, activeAppId),
     enabled: Boolean(activeAppId) && confirmSaveOpen && !!selectedRoleId,
   })
 
@@ -147,7 +147,7 @@ export function RoleSettingsPage() {
         scopeIds: draftScopeMode === 'scoped' ? draftScopeIds : (draftScopeMode === 'none' ? [] : draftScopeIds),
         permissions: draftPerms,
         assignmentSettings: draftAssignSettings,
-      })
+      }, targetAppId)
       return { res, targetAppId, targetRoleId }
     },
     onSuccess: ({ targetAppId, targetRoleId }) => {
@@ -165,7 +165,7 @@ export function RoleSettingsPage() {
   const toggleDelegated = useMutation({
     mutationFn: async ({ roleId, capability, enabled }: { roleId: string; capability: string; enabled: boolean }) => {
       const targetAppId = activeAppId
-      const res = await api.toggleDelegatedPolicy(roleId, capability, enabled)
+      const res = await api.toggleDelegatedPolicy(roleId, capability, enabled, targetAppId)
       return { res, targetAppId, roleId }
     },
     onSuccess: ({ res, targetAppId, roleId }) => {
@@ -181,7 +181,7 @@ export function RoleSettingsPage() {
     mutationFn: async ({ kind, id }: { kind: string; id: string }) => {
       const targetAppId = activeAppId
       const targetRoleId = selectedRoleId
-      await api.revokeAssignment(kind, id)
+      await api.revokeAssignment(kind, id, targetAppId)
       return { targetAppId, targetRoleId }
     },
     onSuccess: ({ targetAppId, targetRoleId }) => {
@@ -197,7 +197,7 @@ export function RoleSettingsPage() {
     mutationFn: async ({ kind, id }: { kind: string; id: string }) => {
       const targetAppId = activeAppId
       const targetRoleId = selectedRoleId
-      await api.deleteAssignment(kind, id)
+      await api.deleteAssignment(kind, id, targetAppId)
       return { targetAppId, targetRoleId }
     },
     onSuccess: ({ targetAppId, targetRoleId }) => {

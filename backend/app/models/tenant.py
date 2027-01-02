@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, event
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, event, text
 from sqlalchemy.orm import Mapped, mapped_column, synonym
 from app.core.db import TenantBase
 from app.models.common import DisplayMixin, IdMixin, TimestampMixin, utcnow
@@ -26,6 +26,37 @@ class UserIdentity(IdMixin, TimestampMixin, TenantBase):
         UniqueConstraint("issuer", "subject", name="uq_user_identity_issuer_subject"),
         UniqueConstraint("provider_alias", "tenant_id", "external_id", name="uq_user_identity_provider_tenant_external"),
         UniqueConstraint("provider_alias", "tenant_id", "ad_object_guid", name="uq_user_identity_authority_ad_guid"),
+        Index(
+            "uq_user_identity_provider_ad_guid_notenant",
+            "provider_alias",
+            "ad_object_guid",
+            unique=True,
+            postgresql_where=text("tenant_id IS NULL AND provider_alias IS NOT NULL AND ad_object_guid IS NOT NULL"),
+            sqlite_where=text("tenant_id IS NULL AND provider_alias IS NOT NULL AND ad_object_guid IS NOT NULL"),
+        ),
+        Index(
+            "uq_user_identity_tenant_ad_guid_noprovider",
+            "tenant_id",
+            "ad_object_guid",
+            unique=True,
+            postgresql_where=text("provider_alias IS NULL AND tenant_id IS NOT NULL AND ad_object_guid IS NOT NULL"),
+            sqlite_where=text("provider_alias IS NULL AND tenant_id IS NOT NULL AND ad_object_guid IS NOT NULL"),
+        ),
+        Index(
+            "uq_user_identity_issuer_ad_guid_noauth",
+            "issuer",
+            "ad_object_guid",
+            unique=True,
+            postgresql_where=text("provider_alias IS NULL AND tenant_id IS NULL AND issuer IS NOT NULL AND ad_object_guid IS NOT NULL"),
+            sqlite_where=text("provider_alias IS NULL AND tenant_id IS NULL AND issuer IS NOT NULL AND ad_object_guid IS NOT NULL"),
+        ),
+        Index(
+            "uq_user_identity_legacy_ad_guid_noauth",
+            "ad_object_guid",
+            unique=True,
+            postgresql_where=text("provider_alias IS NULL AND tenant_id IS NULL AND issuer IS NULL AND ad_object_guid IS NOT NULL"),
+            sqlite_where=text("provider_alias IS NULL AND tenant_id IS NULL AND issuer IS NULL AND ad_object_guid IS NOT NULL"),
+        ),
     )
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     issuer: Mapped[str | None] = mapped_column(String(500))

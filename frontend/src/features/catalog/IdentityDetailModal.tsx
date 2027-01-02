@@ -19,7 +19,7 @@ export function UserDetailPanel({ userId, onChanged }: { userId: string; onChang
   const q = useQuery({ queryKey: ['user-detail', activeAppId, userId, scopeFilter], queryFn: () => api.userDetail(userId, scopeFilter), enabled: Boolean(activeAppId && userId) })
 
   const revokeAssign = useMutation({
-    mutationFn: ({ kind, id }: { kind: string; id: string }) => api.revokeAssignment(kind, id),
+    mutationFn: ({ kind, id }: { kind: string; id: string }) => api.revokeAssignment(kind, id, activeAppId),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['user-detail', activeAppId, userId] }); onChanged(); showToast('Assignment revoked') },
     onError: (e: Error) => showToast(e.message),
   })
