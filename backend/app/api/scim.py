@@ -56,10 +56,11 @@ def _require_scim_auth(
             except Exception:
                 continue
             if expected and hmac.compare_digest(presented, expected):
-                claims: dict[str, Any] = {"scope": "scim", "scim_provider_alias": idp.alias}
+                claims: dict[str, Any] = {"scope": "scim", "scim_provider_alias": idp.alias, "scim_provider_id": idp.id}
                 if getattr(idp, "application_id", None):
                     claims["application_id"] = idp.application_id
-                return Principal(subject=f"scim:{idp.alias}", email=None, client_id=idp.alias, platform_admin=not bool(getattr(idp, "application_id", None)), claims=claims)
+                # Never grant platform_admin privileges to SCIM bearer tokens.
+                return Principal(subject=f"scim:{idp.alias}", email=None, client_id=idp.alias, platform_admin=False, claims=claims)
 
     # 2. Fall back to verified platform-admin JWT (never accept arbitrary user ID tokens as SCIM credentials)
     try:
@@ -235,19 +236,32 @@ def list_scim_users(
 
 
 def _resolve_scim_app_id(central: Session, actor: Principal, x_nexyom_app_id: str = "") -> str:
-    """Resolve SCIM target application strictly respecting credential binding (prevents cross-app provisioning)."""
+    """Resolve SCIM target application strictly respecting credential binding and ApplicationIdentityProvider links."""
+    from app.models.central import ApplicationIdentityProvider
     from app.services.tenants import resolve_app_id
     bound_app = str(actor.claims.get("application_id") or "").strip()
+    scim_idp_id = str(actor.claims.get("scim_provider_id") or "").strip()
     requested = x_nexyom_app_id.strip() if isinstance(x_nexyom_app_id, str) else ""
     if bound_app and requested and resolve_app_id(requested, central) != bound_app:
         raise HTTPException(status_code=403, detail="SCIM credential is not authorized for the requested application")
     if bound_app:
         return bound_app
     if requested:
-        return resolve_app_id(requested, central)
-    if not get_settings().single_application_mode:
+        target_app_id = resolve_app_id(requested, central)
+    elif get_settings().single_application_mode:
+        target_app_id = ensure_primary_application(central, actor.subject).id
+    else:
         raise HTTPException(status_code=400, detail="Explicit application identifier is required for SCIM operations in multi-application mode")
-    return ensure_primary_application(central, actor.subject).id
+    if scim_idp_id and not actor.platform_admin:
+        linked = central.scalar(
+            select(ApplicationIdentityProvider.id).where(
+                ApplicationIdentityProvider.application_id == target_app_id,
+                ApplicationIdentityProvider.identity_provider_id == scim_idp_id,
+            )
+        )
+        if not linked:
+            raise HTTPException(status_code=403, detail="SCIM credential is not authorized for the requested application")
+    return target_app_id
 
 
 def _parse_scim_bool(raw: Any, default: bool = True) -> bool:

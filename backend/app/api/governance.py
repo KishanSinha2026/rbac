@@ -88,14 +88,37 @@ def list_scope_instances(app_id: str, scope_id: str, central: Session = Depends(
 
 @router.post("/apps/{app_id}/scopes/{scope_id}/instances", status_code=201)
 def create_scope_instance(app_id: str, scope_id: str, body: ScopeInstanceInput, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    with tenant_db(app_id, central) as db:
-        if not db.get(Scope, scope_id):
+    from sqlalchemy.exc import IntegrityError
+    from app.api.rbac import _is_system_locked, _would_create_cycle
+    from app.core.security import require_tenant_access
+    from app.models.tenant import AuditEvent
+    from app.services.cache import cache
+    from app.services.tenants import resolve_app_id
+
+    resolved = resolve_app_id(app_id, central)
+    require_tenant_access(resolved, actor, central=central)
+    with tenant_db(resolved, central) as db:
+        scope = db.get(Scope, scope_id)
+        if not scope:
             raise HTTPException(status_code=404, detail="Scope not found")
-        if body.parent_id and not db.get(ScopeInstance, body.parent_id):
-            raise HTTPException(status_code=422, detail="Parent scope instance not found")
+        if _is_system_locked(scope):
+            raise HTTPException(status_code=403, detail="System-level scopes cannot be modified")
+        if body.parent_id:
+            parent = db.get(ScopeInstance, body.parent_id)
+            if not parent:
+                raise HTTPException(status_code=422, detail="Parent scope instance not found")
+            if _would_create_cycle(db, ScopeInstance, None, body.parent_id):
+                raise HTTPException(status_code=422, detail="Hierarchy cycle detected")
         if db.scalar(select(ScopeInstance.id).where(ScopeInstance.scope_id == scope_id, ScopeInstance.value == body.value)):
             raise HTTPException(status_code=409, detail="Scope value already exists")
         row = ScopeInstance(scope_id=scope_id, value=body.value, parent_id=body.parent_id)
         db.add(row)
-        db.commit()
-        return {"id": row.id, "value": row.value}
+        try:
+            db.flush()
+            db.add(AuditEvent(actor=actor.subject, action="scope-instance:create", target=row.id, result="Changed", source="Admin API", category="RBAC"))
+            db.commit()
+            cache.invalidate_app(resolved)
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Scope value already exists") from exc
+        return {"id": row.id, "value": row.value, "parentId": row.parent_id}

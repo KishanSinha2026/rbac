@@ -23,11 +23,13 @@ class NexyomEnforcementMiddleware(BaseHTTPMiddleware):
         trust_scope_header: bool = False,
     ):
         super().__init__(app)
+        if not fail_closed:
+            raise ValueError("fail_closed=False is not permitted; NexyomEnforcementMiddleware must fail closed")
         self.rbac_api_url = rbac_api_url.rstrip("/")
         self.app_id = app_id
         self.exempt_paths = exempt_paths
         self.timeout_seconds = timeout_seconds
-        self.fail_closed = fail_closed
+        self.fail_closed = True
         self.scope_resolver = scope_resolver
         self.trust_scope_header = trust_scope_header
 
@@ -54,7 +56,7 @@ class NexyomEnforcementMiddleware(BaseHTTPMiddleware):
             "scope": scope,
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds, follow_redirects=False, trust_env=False) as client:
                 resp = await client.post(
                     f"{self.rbac_api_url}/api/v1/decisions/check-endpoint",
                     headers={"Authorization": auth_header},
@@ -63,13 +65,10 @@ class NexyomEnforcementMiddleware(BaseHTTPMiddleware):
             if resp.status_code == 401:
                 return JSONResponse({"detail": "Unauthorized"}, status_code=401)
             if resp.status_code >= 500:
-                if self.fail_closed:
-                    return JSONResponse({"detail": "Authorization service unavailable"}, status_code=503)
-                return await call_next(request)
+                return JSONResponse({"detail": "Authorization service unavailable"}, status_code=503)
             data = resp.json()
             if data.get("decision") != "ALLOW":
                 return JSONResponse({"detail": data.get("reason") or "Access denied"}, status_code=403)
-        except httpx.HTTPError:
-            if self.fail_closed:
-                return JSONResponse({"detail": "Authorization service unavailable"}, status_code=503)
+        except (httpx.HTTPError, ValueError):
+            return JSONResponse({"detail": "Authorization service unavailable"}, status_code=503)
         return await call_next(request)

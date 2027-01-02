@@ -142,11 +142,27 @@ class APISIXClient:
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise HTTPException(status_code=422, detail="APISIX Admin URL must be a valid HTTP(S) URL")
 
+    def _pinned_target(self, path: str) -> tuple[str, dict, dict]:
+        from app.services.scope_resolution import _validate_and_pin_resolver_url
+        full_url = f"{self.base_url}{path}"
+        try:
+            pinned_url, host_header = _validate_and_pin_resolver_url(full_url, allow_private=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Blocked APISIX Admin URL: {exc}") from exc
+        headers = self._headers()
+        if host_header:
+            headers["Host"] = host_header
+        extensions: dict = {}
+        if pinned_url.startswith("https://") and host_header:
+            extensions["sni_hostname"] = host_header.split(":", 1)[0]
+        return pinned_url, headers, extensions
+
     def test_connection(self) -> dict:
         self._validate_url()
         try:
+            pinned_url, headers, extensions = self._pinned_target("/apisix/admin/routes")
             with httpx.Client(timeout=6, verify=self.verify_tls, follow_redirects=False, trust_env=False) as client:
-                resp = client.get(f"{self.base_url}/apisix/admin/routes", headers=self._headers())
+                resp = client.get(pinned_url, headers=headers, extensions=extensions)
             if resp.status_code == 401:
                 return {"success": False, "message": "APISIX Admin API rejected the X-API-KEY credential"}
             if resp.status_code == 403:
@@ -155,17 +171,21 @@ class APISIXClient:
                 return {"success": False, "message": f"APISIX Admin API returned HTTP {resp.status_code}"}
             routes = _extract_apisix_items(resp.json() if resp.content else {})
             return {"success": True, "message": f"Connected to APISIX Admin API ({len(routes)} routes visible)", "routeCount": len(routes)}
+        except HTTPException as exc:
+            return {"success": False, "message": str(exc.detail)}
         except httpx.HTTPError:
             return {"success": False, "message": "Unable to reach APISIX Admin API"}
 
     def discover_endpoints(self) -> list[dict]:
         """Fetch APISIX routes and services and normalize into RBAC endpoint records."""
         self._validate_url()
+        routes_url, routes_hdrs, routes_ext = self._pinned_target("/apisix/admin/routes")
+        svcs_url, svcs_hdrs, svcs_ext = self._pinned_target("/apisix/admin/services")
         try:
             with httpx.Client(timeout=10, verify=self.verify_tls, follow_redirects=False, trust_env=False) as client:
-                routes_resp = client.get(f"{self.base_url}/apisix/admin/routes", headers=self._headers())
+                routes_resp = client.get(routes_url, headers=routes_hdrs, extensions=routes_ext)
                 routes_resp.raise_for_status()
-                services_resp = client.get(f"{self.base_url}/apisix/admin/services", headers=self._headers())
+                services_resp = client.get(svcs_url, headers=svcs_hdrs, extensions=svcs_ext)
                 services_data = _extract_apisix_items(services_resp.json()) if services_resp.status_code == 200 else []
                 routes_data = _extract_apisix_items(routes_resp.json())
         except httpx.HTTPError as exc:

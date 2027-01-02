@@ -101,7 +101,7 @@ export function ScopesPage() {
 
   const [selectedScopeId, setSelectedScopeId] = useState('')
   const instancesQ = useQuery({
-    queryKey: ['scope-instances', selectedScopeId],
+    queryKey: ['scope-instances', appId, selectedScopeId],
     queryFn: () => api.listScopeInstances(selectedScopeId),
     enabled: !!selectedScopeId,
   })

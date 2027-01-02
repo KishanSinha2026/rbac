@@ -19,6 +19,10 @@ from app.services.vault_client import decrypt_dict
 def _send_webhook(hook: LifecycleWebhook, event_type: str, payload: dict, max_attempts: int = 3) -> tuple[bool, str]:
     try:
         target = validate_http_url(hook.url, "Webhook")
+        from app.core.config import get_settings
+        from app.services.scope_resolution import _validate_and_pin_resolver_url
+        is_prod = str(get_settings().environment).strip().lower() == "production"
+        pinned_url, host_header = _validate_and_pin_resolver_url(target, allow_private=(not is_prod))
     except ValueError as exc:
         return False, str(exc)
 
@@ -33,6 +37,9 @@ def _send_webhook(hook: LifecycleWebhook, event_type: str, payload: dict, max_at
         "X-Nexyom-Event": event_type,
         "User-Agent": "Nexyom-Access-Webhooks/1.0",
     }
+    if host_header:
+        headers["Host"] = host_header
+    extensions = {"sni_hostname": host_header.split(":", 1)[0]} if (pinned_url.startswith("https://") and host_header) else {}
     secret = str(decrypt_dict(hook.encrypted_secret).get("signingSecret") or "")
     if secret:
         sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
@@ -42,7 +49,7 @@ def _send_webhook(hook: LifecycleWebhook, event_type: str, payload: dict, max_at
     for attempt in range(1, max_attempts + 1):
         try:
             with httpx.Client(timeout=4.0, verify=True, follow_redirects=False, trust_env=False) as client:
-                resp = client.post(target, content=body, headers=headers)
+                resp = client.post(pinned_url, content=body, headers=headers, extensions=extensions)
             if 200 <= resp.status_code < 300:
                 return True, f"HTTP {resp.status_code}"
             last_msg = f"HTTP {resp.status_code}"

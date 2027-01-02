@@ -201,20 +201,22 @@ def issue_service_account_token(body: ServiceAccountTokenRequest, request: Reque
             raise HTTPException(status_code=403, detail=f"Audience '{body.audience}' is not permitted for this service account")
         requested_scopes = [s.strip() for s in body.scope.split() if s.strip()]
         allowed_scopes = list(row.oauth_scopes or [])
-        if requested_scopes and allowed_scopes:
-            narrowed = [s for s in requested_scopes if s in allowed_scopes]
-            if len(narrowed) != len(requested_scopes):
+        if requested_scopes:
+            denied = [s for s in requested_scopes if s not in allowed_scopes]
+            if denied:
                 raise HTTPException(status_code=403, detail="Requested scope exceeds service account grant")
+            narrowed = requested_scopes
         else:
-            narrowed = requested_scopes or allowed_scopes
+            narrowed = allowed_scopes
         token, payload = mint_delegated_token(
             subject=row.client_id,
             audience=body.audience,
             scopes=narrowed,
             tenant_key=row.tenant_key,
+            application_id=app_id,
             ttl_seconds=body.ttlSeconds,
             token_type="service-account-token",
-            extra_claims={"service_account": True, "application_id": app_id},
+            extra_claims={"service_account": True},
         )
         row.last_used_at = datetime.now(timezone.utc)
         db.add(AuditEvent(
@@ -252,16 +254,31 @@ def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, ap
         if body.subjectToken:
             if body.subjectToken.count(".") != 2:
                 raise HTTPException(status_code=400, detail="Malformed subject_token")
-            # Check revocation against tenant DB; never silently fall through for nexyom-access tokens.
-            verified_local = verify_delegated_token(body.subjectToken, db=db)
-            if verified_local.get("active"):
+            import jwt as _jwt
+            try:
+                unverified_iss = str((_jwt.decode(body.subjectToken, options={"verify_signature": False}) or {}).get("iss") or "").rstrip("/")
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Malformed subject_token") from exc
+            if unverified_iss == "nexyom-access":
+                # Local Nexyom delegated/exchanged/service-account token: verify HMAC, app boundary, and revocation strictly.
+                verified_local = verify_delegated_token(
+                    body.subjectToken,
+                    db=db,
+                    expected_application_id=app.id,
+                )
+                if not verified_local.get("active"):
+                    reason = str(verified_local.get("reason") or "Invalid subject token")
+                    code = 403 if reason == "Application mismatch" else 401
+                    raise HTTPException(status_code=code, detail=reason)
                 subject = str(verified_local["sub"])
                 tenant_key = verified_local.get("tenant_id") or actor.tenant_id
                 source_scopes = str(verified_local.get("scope") or "").split()
-            elif verified_local.get("reason") in {"Token has been revoked", "Token expired", "Invalid signature"}:
-                raise HTTPException(status_code=401, detail=str(verified_local.get("reason")))
             else:
+                # Externally signed OIDC token: verify directly via configured IdP JWKS/issuer/audience.
                 subject_principal = decode_token(body.subjectToken)
+                subj_app_id = str(subject_principal.claims.get("application_id") or "").strip()
+                if subj_app_id and subj_app_id != app.id:
+                    raise HTTPException(status_code=403, detail="Subject token application mismatch")
                 subject = subject_principal.subject
                 tenant_key = subject_principal.tenant_id or actor.tenant_id
                 source_scopes = str(subject_principal.claims.get("scope") or "").split()
@@ -271,13 +288,13 @@ def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, ap
             source_scopes = str(actor.claims.get("scope") or "").split()
 
         requested_scopes = [s.strip() for s in body.scope.split() if s.strip()]
-        if requested_scopes and source_scopes:
+        if requested_scopes:
             denied = [s for s in requested_scopes if s not in source_scopes]
             if denied:
                 raise HTTPException(status_code=403, detail=f"Cannot widen scopes during token exchange: {', '.join(denied)}")
             narrowed_scopes = requested_scopes
         else:
-            narrowed_scopes = requested_scopes or source_scopes
+            narrowed_scopes = source_scopes
 
         token, payload = mint_delegated_token(
             subject=subject,
@@ -285,6 +302,7 @@ def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, ap
             scopes=narrowed_scopes,
             actor_subject=actor.subject,
             tenant_key=tenant_key,
+            application_id=app.id,
             ttl_seconds=body.ttlSeconds,
             token_type="exchanged-access-token",
         )
@@ -315,7 +333,7 @@ def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, ap
 def oauth_introspect(body: TokenIntrospectRequest, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
-        return verify_delegated_token(body.token, db=db, expected_audience=body.audience)
+        return verify_delegated_token(body.token, db=db, expected_audience=body.audience, expected_application_id=app.id)
 
 
 @router.post("/oauth/revoke")

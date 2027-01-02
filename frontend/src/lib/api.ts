@@ -307,7 +307,10 @@ export const api = {
     const all: Endpoint[] = []
     const seen = new Set<string>()
     let page = 1
-    while (page <= 20) {
+    while (true) {
+      if (page > 200) {
+        throw new Error('Endpoint list exceeded maximum supported pagination depth (100,000 endpoints); use server-side search/filter.')
+      }
       const response = await fetch(`${base}/endpoints?appId=${encodeURIComponent(resolved)}&page=${page}&page_size=${pageSize}`, {
         headers: {
           'Content-Type': 'application/json',

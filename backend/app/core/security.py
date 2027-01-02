@@ -145,7 +145,7 @@ def decode_token(token: str) -> Principal:
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed access token") from exc
 
-    # Accept short-lived Nexyom-issued service-account tokens (verified via HMAC, expiry, audience, app boundary, and revocation).
+    # Accept short-lived Nexyom-issued service-account and exchanged-access tokens (verified via HMAC, expiry, audience, app boundary, and revocation).
     if unverified_issuer == "nexyom-access":
         from app.services.delegated_tokens import verify_delegated_token
         from app.core.db import CentralSession
@@ -158,30 +158,42 @@ def decode_token(token: str) -> Principal:
         try:
             with CentralSession() as central:
                 if not token_app_id and not settings.single_application_mode:
-                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Service account token missing application_id claim")
+                    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Delegated token missing application_id claim")
                 app_id = resolve_app_id(token_app_id, central) if token_app_id else ensure_primary_application(central).id
                 with tenant_db(app_id, central) as db:
-                    verified = verify_delegated_token(token, db=db, expected_audience=settings.keycloak_audience)
+                    verified = verify_delegated_token(
+                        token,
+                        db=db,
+                        expected_audience=settings.keycloak_audience,
+                        expected_application_id=app_id,
+                    )
                     if not verified.get("active"):
-                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=verified.get("reason") or "Invalid service account token")
-                    if verified.get("token_use") != "service-account-token" or verified.get("service_account") is not True:
-                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token is not a valid service account token")
-                    sa = db.scalar(select(ServiceAccount).where(ServiceAccount.client_id == str(verified.get("sub") or "")))
-                    if not sa or sa.status != "Active":
-                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Service account is inactive or removed")
-                    if verified.get("application_id") and str(verified.get("application_id")) != app_id:
-                        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service account token application mismatch")
+                        reason = str(verified.get("reason") or "Invalid delegated token")
+                        code = status.HTTP_403_FORBIDDEN if reason == "Application mismatch" else status.HTTP_401_UNAUTHORIZED
+                        raise HTTPException(status_code=code, detail=reason)
+                    tok_use = verified.get("token_use")
+                    if tok_use == "service-account-token":
+                        if verified.get("service_account") is not True:
+                            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token is not a valid service account token")
+                        sa = db.scalar(select(ServiceAccount).where(ServiceAccount.client_id == str(verified.get("sub") or "")))
+                        if not sa or sa.status != "Active":
+                            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Service account is inactive or removed")
+                    elif tok_use == "exchanged-access-token":
+                        if not verified.get("application_id"):
+                            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Exchanged token missing application_id claim")
+                    else:
+                        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported Nexyom token type")
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid service account token") from exc
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid delegated token") from exc
         claims = {k: v for k, v in verified.items() if k != "active"}
         tenant_id = claims.get("tenant_id")
-        # Service accounts can NEVER automatically become platform administrators.
+        # Neither service-account nor exchanged tokens can ever become platform administrators.
         return Principal(
             subject=str(claims["sub"]),
             email=None,
-            client_id=str(claims["sub"]),
+            client_id=str(claims["sub"]) if claims.get("token_use") == "service-account-token" else str((claims.get("act") or {}).get("sub") or claims["sub"]),
             platform_admin=False,
             claims=claims,
             tenant_id=str(tenant_id) if tenant_id else None,

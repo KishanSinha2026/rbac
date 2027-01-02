@@ -47,16 +47,46 @@ def _issuer_url(raw: str, provider_type: str, allow_local: bool = False) -> str:
     return issuer
 
 
+def _pinned_stream_get(url: str, *, allow_local: bool, timeout: float = 8.0, max_bytes: int = 1_000_000) -> tuple[int, bytes]:
+    """Perform a DNS-pinned, non-redirecting, proxy-free GET with a strict streaming byte cap."""
+    from app.services.scope_resolution import _validate_and_pin_resolver_url
+    try:
+        pinned_url, host_header = _validate_and_pin_resolver_url(url, allow_private=allow_local)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Blocked external endpoint: {exc}") from exc
+    headers = {"Host": host_header} if host_header else {}
+    extensions = {"sni_hostname": host_header.split(":", 1)[0]} if (pinned_url.startswith("https://") and host_header) else {}
+    chunks: list[bytes] = []
+    total = 0
+    with httpx.Client(timeout=timeout, verify=True, follow_redirects=False, trust_env=False) as client:
+        with client.stream("GET", pinned_url, headers=headers, extensions=extensions) as resp:
+            cl = resp.headers.get("content-length")
+            if cl and cl.isdigit() and int(cl) > max_bytes:
+                raise HTTPException(status_code=422, detail="External document exceeds maximum allowed size")
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=422, detail="External document exceeds maximum allowed size")
+                chunks.append(chunk)
+            return resp.status_code, b"".join(chunks)
+
+
 def _discovery(issuer: str, allow_local: bool = False) -> dict:
     try:
-        response = httpx.get(f"{issuer}/.well-known/openid-configuration", timeout=8, follow_redirects=False)
+        status_code, raw_bytes = _pinned_stream_get(
+            f"{issuer}/.well-known/openid-configuration",
+            allow_local=allow_local,
+            timeout=8.0,
+            max_bytes=1_000_000,
+        )
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=422, detail="OIDC discovery is unreachable from the API server") from exc
-    if response.status_code != 200 or len(response.content) > 1_000_000:
+    if status_code != 200:
         raise HTTPException(status_code=422, detail="OIDC discovery did not return a valid document")
     try:
-        metadata = response.json()
-    except ValueError as exc:
+        import json as _json
+        metadata = _json.loads(raw_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=422, detail="OIDC discovery response is not JSON") from exc
     if metadata.get("issuer", "").rstrip("/") != issuer:
         raise HTTPException(status_code=422, detail="OIDC issuer does not match the discovery document")
@@ -139,12 +169,14 @@ def test_oidc_provider(provider_type: str, config: dict) -> dict:
                     raise
         endpoints = _resolve_oidc_endpoints(config, metadata, allow_local=allow_local)
         jwks_uri = endpoints["jwks_uri"]
-        jwks_resp = httpx.get(jwks_uri, timeout=6, follow_redirects=False)
-        if jwks_resp.status_code != 200 or not isinstance(jwks_resp.json().get("keys"), list):
+        import json as _json
+        jwks_status, jwks_bytes = _pinned_stream_get(jwks_uri, allow_local=allow_local, timeout=6.0, max_bytes=1_000_000)
+        jwks_data = _json.loads(jwks_bytes.decode("utf-8")) if jwks_status == 200 else {}
+        if jwks_status != 200 or not isinstance(jwks_data.get("keys"), list):
             return {"success": False, "message": "JWKS endpoint did not return signing keys"}
         return {
             "success": True,
-            "message": f"OIDC {'manual endpoints' if (has_manual and not metadata) else 'discovery'} & JWKS validated ({len(jwks_resp.json()['keys'])} keys found)",
+            "message": f"OIDC {'manual endpoints' if (has_manual and not metadata) else 'discovery'} & JWKS validated ({len(jwks_data['keys'])} keys found)",
             "issuer": issuer or raw_url,
             "authorizationEndpoint": endpoints["authorization_endpoint"],
             "tokenEndpoint": endpoints["token_endpoint"],
@@ -188,12 +220,10 @@ def test_saml_provider(config: dict) -> dict:
     if metadata_url:
         try:
             _https_url(metadata_url, allow_local=allow_local)
-            resp = httpx.get(metadata_url, timeout=8, follow_redirects=False)
-            if resp.status_code != 200:
-                return {"success": False, "message": f"SAML metadata URL returned HTTP {resp.status_code}"}
-            raw_xml = resp.text or ""
-            if len(raw_xml) > 2_000_000:
-                return {"success": False, "message": "SAML metadata XML exceeds maximum allowed size (2 MB)"}
+            status_code, raw_bytes = _pinned_stream_get(metadata_url, allow_local=allow_local, timeout=8.0, max_bytes=2_000_000)
+            if status_code != 200:
+                return {"success": False, "message": f"SAML metadata URL returned HTTP {status_code}"}
+            raw_xml = raw_bytes.decode("utf-8", errors="replace")
             lower_xml = raw_xml.lower()
             if "<!doctype" in lower_xml or "<!entity" in lower_xml:
                 return {"success": False, "message": "SAML metadata XML must not contain DTD or ENTITY declarations"}

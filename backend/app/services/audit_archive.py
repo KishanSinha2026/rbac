@@ -298,8 +298,12 @@ def archive_tenant_audit_events(
             wkey = f"tenant-reset:{app_id}:{day_str}" if force_all else f"tenant:{app_id}:{day_str}"
             existing = db.scalar(select(AuditArchive).where(AuditArchive.window_key == wkey))
             if existing and existing.status == "Archived" and existing.storage_location and Path(existing.storage_location).is_file():
-                skipped_windows += 1
-                continue
+                eligible_count = db.scalar(
+                    select(func.count()).select_from(AuditEvent).where(AuditEvent.time >= win_start, AuditEvent.time < win_end)
+                ) or 0
+                if existing.record_count == eligible_count:
+                    skipped_windows += 1
+                    continue
 
             fname = f"audit-{'reset-' if force_all else ''}{day_str}.jsonl.gz"
             final_path, digest, count, total_bytes, first_ts, last_ts = _write_verified_archive_file(
@@ -395,8 +399,12 @@ def archive_central_audit_logs(central: Session, *, retention_days: int, actor_s
             wkey = f"central:{day_str}"
             existing = central.scalar(select(PlatformAuditArchive).where(PlatformAuditArchive.window_key == wkey))
             if existing and existing.status == "Archived" and existing.storage_location and Path(existing.storage_location).is_file():
-                skipped_windows += 1
-                continue
+                eligible_count = central.scalar(
+                    select(func.count()).select_from(PlatformAuditLog).where(PlatformAuditLog.time >= win_start, PlatformAuditLog.time < win_end)
+                ) or 0
+                if existing.record_count == eligible_count:
+                    skipped_windows += 1
+                    continue
 
             fname = f"platform-audit-{day_str}.jsonl.gz"
             final_path, digest, count, total_bytes, first_ts, last_ts = _write_verified_archive_file(

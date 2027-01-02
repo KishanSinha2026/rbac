@@ -12,9 +12,26 @@ from app.services.identity_brokering import IdentityBroker, _issuer_url
 
 
 def test_entra_discovery_builds_keycloak_oidc_configuration(monkeypatch):
+    import json as _json
     issuer = "https://login.microsoftonline.com/tenant-id/v2.0"
     metadata = {"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys", "userinfo_endpoint": "https://graph.microsoft.com/oidc/userinfo"}
-    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: httpx.Response(200, json=metadata))
+    body = _json.dumps(metadata).encode("utf-8")
+
+    class _FakeResp:
+        status_code = 200
+        headers = {}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def iter_bytes(self): yield body
+
+    class _FakeClient:
+        def __init__(self, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def stream(self, *a, **kw): return _FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    monkeypatch.setattr("app.services.scope_resolution.socket.getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("20.190.159.0", 443))])
     broker = IdentityBroker()
     representation, normalized, callback = broker.prepare("entra", "Entra", "Microsoft Entra ID", {"url": issuer.removesuffix("/v2.0"), "clientId": "client-id", "protocol": "OIDC"}, "secret-value", "Active")
     assert normalized == issuer

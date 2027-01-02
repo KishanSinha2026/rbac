@@ -181,6 +181,7 @@ def test_token_exchange_blocks_revoked_delegated_token(tenant_session):
         subject="alice",
         audience="service:a",
         scopes=["orders:read", "orders:write"],
+        application_id="app-1",
         ttl_seconds=300,
     )
     actor = Principal(subject="svc-1", email=None, client_id="svc-1", platform_admin=False, claims={})
@@ -389,8 +390,9 @@ def test_service_account_token_accepted_by_decode_token(_rf_tenant_db, monkeypat
         subject="svc-test",
         audience=get_settings().keycloak_audience,
         scopes=["decisions:check"],
+        application_id="app-1",
         token_type="service-account-token",
-        extra_claims={"service_account": True, "application_id": "app-1"},
+        extra_claims={"service_account": True},
     )
 
     @contextmanager
@@ -410,3 +412,141 @@ def test_service_account_token_accepted_by_decode_token(_rf_tenant_db, monkeypat
     assert principal.subject == "svc-test"
     assert principal.platform_admin is False
     assert principal.claims.get("service_account") is True
+
+
+def test_h01_to_h07_and_m02_m07_m08_regressions(tenant_session, monkeypatch):
+    from datetime import datetime, timezone
+    import hashlib
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.api import governance, governance_flows, scim
+    from app.middleware.enforcement import NexyomEnforcementMiddleware
+    from app.models.tenant import AuditEvent, LifecycleOutbox, Scope, User
+    from app.services import outbox
+    from app.services.ldap_connector import LDAPConnector
+
+    @contextmanager
+    def fake_tdb(_app_id, _central):
+        yield tenant_session
+
+    monkeypatch.setattr("app.api.governance_flows.tenant_db", fake_tdb)
+    monkeypatch.setattr("app.api.governance_flows.resolve_request_app_id", lambda *a, **kw: "app-1")
+    monkeypatch.setattr("app.api.governance_flows.resolve_target_application", lambda *a, **kw: SimpleNamespace(id="app-1"))
+
+    # H02: service account with empty oauth_scopes cannot request arbitrary scopes
+    sa_empty = ServiceAccount(
+        name="Empty SA",
+        client_id="svc-empty",
+        client_secret_hash=hashlib.sha256(b"pw").hexdigest(),
+        allowed_audiences=["api-a"],
+        oauth_scopes=[],
+        status="Active",
+    )
+    tenant_session.add(sa_empty)
+    tenant_session.commit()
+    with pytest.raises(HTTPException) as h02_exc:
+        governance_flows.issue_service_account_token(
+            governance_flows.ServiceAccountTokenRequest(
+                clientId="svc-empty", clientSecret="pw", appId="app-1", audience="api-a", scope="admin:all"
+            ),
+            central=None,
+        )
+    assert h02_exc.value.status_code == 403
+
+    # H01: token exchange with empty source scopes cannot widen scopes
+    empty_actor = Principal(subject="alice", email=None, client_id="ui", platform_admin=False, claims={})
+    with pytest.raises(HTTPException) as h01_exc:
+        governance_flows.oauth_token_exchange(
+            governance_flows.TokenExchangeRequest(audience="api-a", scope="orders:write"),
+            central=None,
+            actor=empty_actor,
+        )
+    assert h01_exc.value.status_code == 403
+
+    # H03: exchanged token binds application_id, passes decode_token, and fails cross-app introspect/exchange
+    ext_actor = Principal(subject="alice", email=None, client_id="ui", platform_admin=False, claims={"scope": "orders:read"})
+    exchanged = governance_flows.oauth_token_exchange(
+        governance_flows.TokenExchangeRequest(audience=get_settings().keycloak_audience, scope="orders:read"),
+        central=None,
+        actor=ext_actor,
+    )
+    @contextmanager
+    def fake_central():
+        yield None
+    monkeypatch.setattr("app.core.db.CentralSession", fake_central)
+    monkeypatch.setattr("app.services.tenants.resolve_app_id", lambda aid, _c: aid)
+    monkeypatch.setattr("app.services.tenants.tenant_db", fake_tdb)
+    exch_principal = decode_token(exchanged["access_token"])
+    assert exch_principal.subject == "alice"
+    assert exch_principal.platform_admin is False
+    assert exch_principal.claims["application_id"] == "app-1"
+
+    monkeypatch.setattr("app.api.governance_flows.resolve_target_application", lambda *a, **kw: SimpleNamespace(id="app-2"))
+    intro = governance_flows.oauth_introspect(
+        governance_flows.TokenIntrospectRequest(token=exchanged["access_token"]),
+        central=None,
+        actor=ext_actor,
+    )
+    assert intro["active"] is False and intro["reason"] == "Application mismatch"
+    with pytest.raises(HTTPException) as cross_exc:
+        governance_flows.oauth_token_exchange(
+            governance_flows.TokenExchangeRequest(subjectToken=exchanged["access_token"], audience="api-b", scope="orders:read"),
+            central=None,
+            actor=ext_actor,
+        )
+    assert cross_exc.value.status_code == 403
+
+    # H04: externally issued OIDC subject token skips local HMAC check and goes straight to decode_token
+    import base64, json
+    hdr = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode()
+    pld = base64.urlsafe_b64encode(json.dumps({"iss": "https://idp.example.test", "sub": "ext-user", "application_id": "app-1"}).encode()).rstrip(b"=").decode()
+    fake_oidc = f"{hdr}.{pld}.sig"
+    monkeypatch.setattr("app.api.governance_flows.resolve_target_application", lambda *a, **kw: SimpleNamespace(id="app-1"))
+    monkeypatch.setattr(
+        "app.api.governance_flows.decode_token",
+        lambda tok: Principal(subject="ext-user", email=None, client_id="ext-ui", platform_admin=False, claims={"iss": "https://idp.example.test", "scope": "docs:read", "application_id": "app-1"}),
+    )
+    ext_exch = governance_flows.oauth_token_exchange(
+        governance_flows.TokenExchangeRequest(subjectToken=fake_oidc, audience="api-a", scope="docs:read"),
+        central=None,
+        actor=ext_actor,
+    )
+    assert ext_exch["scope"] == "docs:read"
+
+    # H05: legacy middleware refuses fail_closed=False
+    with pytest.raises(ValueError, match="fail_closed=False"):
+        NexyomEnforcementMiddleware(app=object(), rbac_api_url="https://rbac.example.test", fail_closed=False)
+
+    # H07: unbound SCIM credential without ApplicationIdentityProvider link is denied (403)
+    class _NoLinkCentral:
+        def scalar(self, *a, **kw): return None
+    scim_actor = Principal(subject="scim:shared", email=None, client_id="shared", platform_admin=False, claims={"scope": "scim", "scim_provider_alias": "shared", "scim_provider_id": "idp-scim-1"})
+    monkeypatch.setattr("app.services.tenants.resolve_app_id", lambda aid, _c: aid)
+    with pytest.raises(HTTPException) as scim_exc:
+        scim._resolve_scim_app_id(_NoLinkCentral(), scim_actor, x_nexyom_app_id="app-1")
+    assert scim_exc.value.status_code == 403
+
+    # M02: authenticated plaintext LDAP is rejected in production
+    monkeypatch.setattr("app.core.config.get_settings", lambda: SimpleNamespace(environment="production"))
+    conn = LDAPConnector(config={"url": "ldap://ad.corp.test:389", "useSsl": False, "startTls": False, "authMethod": "Simple", "bindDn": "cn=svc", "baseDn": "dc=corp,dc=test"}, bind_password="pw")
+    with pytest.raises(HTTPException) as ldap_exc:
+        conn._validate_config()
+    assert ldap_exc.value.status_code == 422
+
+    # M07: delayed keycloak_logout is skipped if user access was already restored
+    restored_u = User(subject="restored-sub", name="Restored", status="Active", type="Human", access_revoked=False, deleted_in_source=False)
+    tenant_session.add(restored_u)
+    tenant_session.flush()
+    entry = LifecycleOutbox(event_type="user:revoke", target_system="keycloak_logout", target_ref="restored-sub", payload_json={"userId": restored_u.id})
+    ok, msg = outbox._execute_delivery(tenant_session, entry, datetime.now(timezone.utc))
+    assert ok is True and "already restored" in msg.lower()
+
+    # M08: governance.create_scope_instance rejects system-locked scopes (403)
+    sys_scope = Scope(name="Global", type="System", status="Active")
+    tenant_session.add(sys_scope)
+    tenant_session.commit()
+    monkeypatch.setattr("app.api.governance.tenant_db", fake_tdb)
+    monkeypatch.setattr("app.core.security.require_tenant_access", lambda *a, **kw: None)
+    with pytest.raises(HTTPException) as gov_exc:
+        governance.create_scope_instance("app-1", sys_scope.id, governance.ScopeInstanceInput(value="x"), central=None, actor=Principal(subject="admin", email=None, client_id="ui", platform_admin=True, claims={}))
+    assert gov_exc.value.status_code == 403

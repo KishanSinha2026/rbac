@@ -97,6 +97,9 @@ class LDAPConnector:
             raise HTTPException(status_code=422, detail="Unsupported LDAP bind method")
         if self.auth_method != "Anonymous" and (not self.bind_dn or not self.bind_password):
             raise HTTPException(status_code=422, detail="Bind identity and password are required for this LDAP connection")
+        from app.core.config import get_settings
+        if str(get_settings().environment).strip().lower() == "production" and self.auth_method != "Anonymous" and not self.use_ssl and not self.start_tls:
+            raise HTTPException(status_code=422, detail="Authenticated plaintext LDAP connections are not allowed in production; enable LDAPS or StartTLS")
         if self.group_scope not in {"all", "selected"}:
             raise HTTPException(status_code=422, detail="Invalid LDAP group scope")
         if self.group_scope == "selected" and not self.selected_group_dns:

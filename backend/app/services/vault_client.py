@@ -167,15 +167,22 @@ def build_outbound_auth_headers(app_record) -> tuple[dict[str, str], str | None]
         if not token_url or not client_id or not client_secret:
             return {}, "OAuth2 Token URL, Client ID, and Client Secret are required"
         try:
+            from app.services.scope_resolution import _validate_and_pin_resolver_url
+            pinned_url, host_header = _validate_and_pin_resolver_url(token_url, allow_private=True)
+            req_headers = {"Host": host_header} if host_header else {}
+            extensions = {"sni_hostname": host_header.split(":", 1)[0]} if (pinned_url.startswith("https://") and host_header) else {}
             payload = {"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret}
             if scope:
                 payload["scope"] = scope
-            resp = httpx.post(token_url, data=payload, timeout=5.0, follow_redirects=False)
+            with httpx.Client(timeout=5.0, verify=True, follow_redirects=False, trust_env=False) as client:
+                resp = client.post(pinned_url, data=payload, headers=req_headers, extensions=extensions)
             resp.raise_for_status()
             access_token = (resp.json() or {}).get("access_token")
             if not access_token:
                 return {}, "OAuth2 token endpoint did not return access_token"
             return {"Authorization": f"Bearer {access_token}"}, None
+        except ValueError as exc:
+            return {}, f"Invalid OAuth2 token URL: {exc}"
         except Exception:
             return {}, "Unable to obtain OAuth2 client credentials token"
 

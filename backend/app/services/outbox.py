@@ -171,6 +171,20 @@ def recover_abandoned_outbox_jobs(db: Session, *, lease_seconds: int = 300, acto
 def _execute_delivery(db: Session, entry: LifecycleOutbox, now: datetime) -> tuple[bool, str]:
     target = entry.target_system
     if target == "keycloak_logout":
+        # Guard against delayed revocation executing after an administrator already restored user access.
+        from app.models.tenant import User, UserIdentity
+        payload = entry.payload_json or {}
+        user_row = None
+        if payload.get("userId"):
+            user_row = db.get(User, str(payload["userId"]))
+        if user_row is None and entry.target_ref:
+            user_row = db.scalar(select(User).where(User.subject == entry.target_ref))
+            if user_row is None:
+                uid_link = db.scalar(select(UserIdentity.user_id).where(UserIdentity.subject == entry.target_ref))
+                if uid_link:
+                    user_row = db.get(User, uid_link)
+        if user_row is not None and not user_row.access_revoked and user_row.status == "Active" and not user_row.deleted_in_source:
+            return True, "Skipped stale revocation: user access already restored"
         res = KeycloakAdminClient().logout_user_sessions(entry.target_ref)
         return bool(res.get("revoked", res.get("ok", True))), _sanitize_error(res.get("message") or "")
     if target == "keycloak_broker_delete":

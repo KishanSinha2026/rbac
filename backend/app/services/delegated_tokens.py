@@ -38,6 +38,7 @@ def mint_delegated_token(
     scopes: list[str],
     actor_subject: str | None = None,
     tenant_key: str | None = None,
+    application_id: str | None = None,
     ttl_seconds: int = 300,
     token_type: str = "exchanged-access-token",
     extra_claims: dict | None = None,
@@ -58,13 +59,15 @@ def mint_delegated_token(
         "exp": int(exp.timestamp()),
         "token_use": token_type,
     }
+    if application_id:
+        payload["application_id"] = str(application_id)
     if actor_subject and actor_subject != subject:
         payload["act"] = {"sub": actor_subject}
     if tenant_key:
         payload["tenant_id"] = tenant_key
     if extra_claims:
         for k, v in extra_claims.items():
-            if k not in {"iss", "sub", "aud", "jti", "iat", "exp"}:
+            if k not in {"iss", "sub", "aud", "jti", "iat", "exp", "application_id", "token_use"}:
                 payload[k] = v
 
     header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
@@ -75,8 +78,13 @@ def mint_delegated_token(
     return token, payload
 
 
-def verify_delegated_token(token: str, db: Session | None = None, expected_audience: str | None = None) -> dict:
-    """Verify signature, expiration, audience, and revocation status of a Nexyom delegated token."""
+def verify_delegated_token(
+    token: str,
+    db: Session | None = None,
+    expected_audience: str | None = None,
+    expected_application_id: str | None = None,
+) -> dict:
+    """Verify signature, expiration, audience, application binding, and revocation status of a Nexyom delegated token."""
     parts = token.split(".")
     if len(parts) != 3:
         return {"active": False, "reason": "Malformed token"}
@@ -96,6 +104,10 @@ def verify_delegated_token(token: str, db: Session | None = None, expected_audie
         return {"active": False, "reason": "Token expired"}
     if expected_audience and payload.get("aud") != expected_audience:
         return {"active": False, "reason": "Audience mismatch"}
+    if expected_application_id:
+        tok_app = str(payload.get("application_id") or "").strip()
+        if not tok_app or tok_app != str(expected_application_id).strip():
+            return {"active": False, "reason": "Application mismatch"}
     jti = str(payload.get("jti") or "")
     if db is not None and jti:
         revoked = db.scalar(select(RevokedToken.id).where(RevokedToken.jti == jti))

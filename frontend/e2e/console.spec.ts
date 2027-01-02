@@ -100,7 +100,7 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
   })
 
   test('authenticated Keycloak E2E: full RBAC console interactions & DB persistence', async ({ page, request }) => {
-    test.setTimeout(90_000)
+    test.setTimeout(180_000)
     const kcUser = process.env.E2E_KC_USERNAME
     const kcPass = process.env.E2E_KC_PASSWORD
     if (process.env.CI && (!kcUser || !kcPass)) {
@@ -248,40 +248,39 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
       await expect(page.getByRole('heading', { name: heading }).first()).toBeVisible({ timeout: 10_000 })
     }
 
-    // 5. Verify unauthorized access guards
+    // 5. Verify unauthorized access guards unconditionally
     expect((await request.get(`${apiBase}/applications`)).status()).toBe(401)
     const memberUser = process.env.E2E_KC_MEMBER_USERNAME
     const memberPass = process.env.E2E_KC_MEMBER_PASSWORD
-    if (memberUser && memberPass) {
-      const kcUrl = (process.env.E2E_KEYCLOAK_URL || 'http://127.0.0.1:8080').replace(/\/$/, '')
-      const tokResp = await request.post(`${kcUrl}/realms/nexyom/protocol/openid-connect/token`, {
-        form: {
-          grant_type: 'password',
-          client_id: 'nexyom-access-ui',
-          username: memberUser,
-          password: memberPass,
-        },
-      })
-      if (tokResp.status() === 200) {
-        const { access_token: memberToken } = await tokResp.json() as { access_token: string }
-        const denied = await request.post(`${apiBase}/applications`, {
-          headers: { Authorization: `Bearer ${memberToken}` },
-          data: { name: 'Forbidden App', description: 'Should fail', type: 'Internal' },
-        })
-        expect(denied.status()).toBe(403)
-      }
-    }
+    expect(memberUser, 'E2E_KC_MEMBER_USERNAME is required for non-admin denial assertion').toBeTruthy()
+    expect(memberPass, 'E2E_KC_MEMBER_PASSWORD is required for non-admin denial assertion').toBeTruthy()
+    const kcUrl = (process.env.E2E_KEYCLOAK_URL || 'http://127.0.0.1:8080').replace(/\/$/, '')
+    const tokResp = await request.post(`${kcUrl}/realms/nexyom/protocol/openid-connect/token`, {
+      form: {
+        grant_type: 'password',
+        client_id: 'nexyom-access-ui',
+        username: memberUser!,
+        password: memberPass!,
+      },
+    })
+    expect(tokResp.status()).toBe(200)
+    const { access_token: memberToken } = await tokResp.json() as { access_token: string }
+    const denied = await request.post(`${apiBase}/applications`, {
+      headers: { Authorization: `Bearer ${memberToken}` },
+      data: { name: 'Forbidden App', description: 'Should fail', type: 'Internal' },
+    })
+    expect(denied.status()).toBe(403)
 
     // 6. Verify audit log persisted the application registration
     const auditResp = await request.get(`${apiBase}/audit?appId=${encodeURIComponent(createdApp!.id)}`, { headers: appHdr })
     expect(auditResp.status()).toBe(200)
 
-    // 7. Logout clears session and returns to sign-in shell
-    const logoutBtn = page.getByRole('button', { name: /sign out|log out|logout/i }).first()
-    if (await logoutBtn.isVisible().catch(() => false)) {
-      await logoutBtn.click()
-      await expect(page.getByText(/sign in/i).first()).toBeVisible({ timeout: 10_000 })
-    }
+    // 7. Logout via profile menu clears session and returns to sign-in shell unconditionally
+    await page.getByRole('button', { name: 'Profile menu' }).click()
+    const logoutBtn = page.getByRole('button', { name: 'Sign out' })
+    await expect(logoutBtn).toBeVisible({ timeout: 10_000 })
+    await logoutBtn.click()
+    await expect(page.getByRole('button', { name: /keycloak|sign in with/i }).first()).toBeVisible({ timeout: 15_000 })
     expect(pageErrors).toEqual([])
   })
 })

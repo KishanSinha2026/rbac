@@ -36,6 +36,7 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
       ENVIRONMENT: development
       SINGLE_APPLICATION_MODE: "false"
       ALLOW_DYNAMIC_TENANT_PROVISIONING: "true"

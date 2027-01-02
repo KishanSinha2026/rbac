@@ -16,7 +16,7 @@ export function UserDetailPanel({ userId, onChanged }: { userId: string; onChang
   const qc = useQueryClient()
   const [tab, setTab] = useState<UserTab>('overview')
   const [scopeFilter, setScopeFilter] = useState('')
-  const q = useQuery({ queryKey: ['user-detail', activeAppId, userId, scopeFilter], queryFn: () => api.userDetail(userId, scopeFilter), enabled: Boolean(activeAppId && userId) })
+  const q = useQuery({ queryKey: ['user-detail', activeAppId, userId, scopeFilter], queryFn: () => api.userDetail(userId, scopeFilter, activeAppId), enabled: Boolean(activeAppId && userId) })
 
   const revokeAssign = useMutation({
     mutationFn: ({ kind, id }: { kind: string; id: string }) => api.revokeAssignment(kind, id, activeAppId),
@@ -175,7 +175,7 @@ export function GroupDetailPanel({ groupId, onChanged }: { groupId: string; onCh
   const qc = useQueryClient()
   const [tab, setTab] = useState<GroupTab>('overview')
   const [newUserIds, setNewUserIds] = useState<string[]>([])
-  const q = useQuery({ queryKey: ['group-detail', activeAppId, groupId], queryFn: () => api.groupDetail(groupId), enabled: Boolean(activeAppId && groupId) })
+  const q = useQuery({ queryKey: ['group-detail', activeAppId, groupId], queryFn: () => api.groupDetail(groupId, '', activeAppId), enabled: Boolean(activeAppId && groupId) })
 
   const addMember = useMutation({
     mutationFn: async () => {
