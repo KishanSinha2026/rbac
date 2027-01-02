@@ -181,24 +181,39 @@ def _bind_unified_database(app: Application, db: Session) -> ApplicationDatabase
 
 
 def _verify_runtime_db_access(runtime_url: str, runtime_role: str, *, expect_restricted: bool) -> None:
-    """Verify runtime connectivity and confirm audit_events is protected against mutation."""
+    """Verify runtime connectivity and confirm audit_events is strictly append-only."""
     eng = create_engine(runtime_url, pool_pre_ping=True)
     try:
         with eng.connect() as conn:
             conn.execute(text("SELECT 1")).scalar()
             if expect_restricted:
+                can_select = conn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'SELECT')"), {"r": runtime_role}).scalar()
+                can_insert = conn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'INSERT')"), {"r": runtime_role}).scalar()
                 can_update = conn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'UPDATE')"), {"r": runtime_role}).scalar()
                 can_delete = conn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'DELETE')"), {"r": runtime_role}).scalar()
-                if can_update or can_delete:
+                can_truncate = conn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'TRUNCATE')"), {"r": runtime_role}).scalar()
+                can_trigger = conn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'TRIGGER')"), {"r": runtime_role}).scalar()
+                if not (can_select and can_insert):
+                    raise RuntimeError(f"Runtime role '{runtime_role}' lacks required SELECT/INSERT on public.audit_events")
+                if can_update or can_delete or can_truncate or can_trigger:
                     raise RuntimeError(f"Runtime role '{runtime_role}' still has mutable privileges on public.audit_events")
     finally:
         eng.dispose()
 
 
+def _provision_lock_id(app_id: str) -> int:
+    """Deterministic signed 64-bit advisory lock key for an application's provisioning lifecycle."""
+    import hashlib
+    digest = hashlib.sha256(f"nexyom_provision:{app_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
 def provision_pending_database(app_id: str, db: Session) -> dict:
     """Idempotently provision, migrate, grant, and verify a Pending/Failed application database.
 
-    NEVER drops an existing database if migration or retry fails.
+    Holds a PostgreSQL session-level advisory lock for the entire duration (surviving beyond lease
+    timestamps without permitting concurrent double-provisioning) and re-checks row state under
+    FOR UPDATE before committing Ready/Failed. NEVER drops an existing database on failure.
     """
     from pathlib import Path
     import re
@@ -213,41 +228,74 @@ def provision_pending_database(app_id: str, db: Session) -> dict:
     if not settings.postgres_admin_url:
         raise RuntimeError("POSTGRES_ADMIN_URL is required by the privileged provisioner worker")
 
+    lock_key = _provision_lock_id(app_id)
     admin_engine = create_engine(settings.postgres_admin_url, isolation_level="AUTOCOMMIT")
     try:
-        with admin_engine.connect() as conn:
-            exists = conn.execute(text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": name}).scalar()
-            if not exists:
-                conn.execute(text(f'CREATE DATABASE "{name}"'))
+        with admin_engine.connect() as lock_conn:
+            acquired = bool(lock_conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key}).scalar())
+            if not acquired:
+                return {"applicationId": app_id, "databaseName": name, "revision": record.migration_revision, "status": "Locked"}
+            try:
+                # Re-check authoritative status after acquiring lock to avoid clobbering a completed Ready DB.
+                db.expire(record)
+                current = db.scalar(
+                    select(ApplicationDatabase)
+                    .where(ApplicationDatabase.application_id == app_id)
+                    .with_for_update()
+                )
+                if not current:
+                    raise HTTPException(status_code=404, detail="Application database request not found")
+                if current.status == "Ready":
+                    return {"applicationId": app_id, "databaseName": name, "revision": current.migration_revision, "status": "Ready"}
+
+                exists = lock_conn.execute(text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": name}).scalar()
+                if not exists:
+                    lock_conn.execute(text(f'CREATE DATABASE "{name}"'))
+
+                runtime_url = tenant_url(name)
+                migration_url = _tenant_migration_url(name)
+                ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
+                config = Config(str(ini_path))
+                config.set_main_option("sqlalchemy.url", migration_url.replace("%", "%%"))
+                expected_head = resolve_tenant_migration_head(config)
+
+                try:
+                    command.upgrade(config, "head")
+                    mig_user = getattr(settings, "migration_db_user", "") or ""
+                    is_restricted = bool(mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user)
+                    if is_restricted:
+                        _apply_restricted_runtime_grants(migration_url, settings.tenant_database_user)
+                    applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version") or expected_head
+                    _verify_runtime_db_access(runtime_url, settings.tenant_database_user, expect_restricted=is_restricted)
+                except Exception:
+                    # Never drop an existing database on failure; mark Failed only if not already Ready.
+                    db.rollback()
+                    locked_row = db.scalar(
+                        select(ApplicationDatabase)
+                        .where(ApplicationDatabase.application_id == app_id)
+                        .with_for_update()
+                    )
+                    if locked_row and locked_row.status != "Ready":
+                        locked_row.status = "Failed"
+                        db.commit()
+                    raise
+
+                locked_row = db.scalar(
+                    select(ApplicationDatabase)
+                    .where(ApplicationDatabase.application_id == app_id)
+                    .with_for_update()
+                )
+                if locked_row and locked_row.status != "Ready":
+                    locked_row.encrypted_url = encrypt(runtime_url)
+                    locked_row.migration_revision = applied_rev
+                    locked_row.status = "Ready" if applied_rev == expected_head else "Pending"
+                    db.commit()
+                    return {"applicationId": app_id, "databaseName": name, "revision": applied_rev, "status": locked_row.status}
+                return {"applicationId": app_id, "databaseName": name, "revision": applied_rev, "status": locked_row.status if locked_row else "Ready"}
+            finally:
+                lock_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
     finally:
         admin_engine.dispose()
-
-    runtime_url = tenant_url(name)
-    migration_url = _tenant_migration_url(name)
-    ini_path = Path(__file__).resolve().parents[2] / "alembic" / "tenant.ini"
-    config = Config(str(ini_path))
-    config.set_main_option("sqlalchemy.url", migration_url.replace("%", "%%"))
-    expected_head = resolve_tenant_migration_head(config)
-
-    try:
-        command.upgrade(config, "head")
-        mig_user = getattr(settings, "migration_db_user", "") or ""
-        is_restricted = bool(mig_user and settings.tenant_database_user and settings.tenant_database_user != mig_user)
-        if is_restricted:
-            _apply_restricted_runtime_grants(migration_url, settings.tenant_database_user)
-        applied_rev = get_applied_db_revision(migration_url, version_table="alembic_version") or expected_head
-        _verify_runtime_db_access(runtime_url, settings.tenant_database_user, expect_restricted=is_restricted)
-    except Exception:
-        # Never drop an existing database on failure; mark Failed so retries remain safe and non-destructive.
-        record.status = "Failed"
-        db.commit()
-        raise
-
-    record.encrypted_url = encrypt(runtime_url)
-    record.migration_revision = applied_rev
-    record.status = "Ready" if applied_rev == expected_head else "Pending"
-    db.commit()
-    return {"applicationId": app_id, "databaseName": name, "revision": applied_rev, "status": record.status}
 
 
 def provision_database(app: Application, db: Session, *, force_isolated: bool = False) -> ApplicationDatabase:
@@ -394,6 +442,39 @@ def resolve_request_app_id(
     if not fallback_allowed:
         raise HTTPException(status_code=400, detail="Explicit application identifier is required in multi-application mode")
     return ensure_primary_application(central, actor_subject).id
+
+
+def resolve_target_application(
+    request,
+    central: Session,
+    actor,
+    *,
+    explicit_app_id: str | None = None,
+    allow_primary_fallback: bool | None = None,
+) -> Application:
+    """Resolve, authorize, and return the target Application for any app-scoped route.
+
+    - Reads explicit_app_id, X-Nexyom-App-Id header, and appId query parameter.
+    - Rejects missing or conflicting identifiers in multi-application mode (HTTP 400).
+    - Preserves singleton fallback strictly in single_application_mode=True.
+    - Verifies caller tenant access (HTTP 403) before returning the Application (HTTP 404 if missing).
+    """
+    from app.core.security import require_tenant_access
+
+    if central is None:
+        return ensure_primary_application(central, actor.subject)
+    app_id = resolve_request_app_id(
+        request,
+        central,
+        explicit_app_id=explicit_app_id,
+        actor_subject=actor.subject,
+        allow_primary_fallback=allow_primary_fallback,
+    )
+    app = central.get(Application, app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="Application not found")
+    require_tenant_access(app.id, actor, central=central)
+    return app
 
 
 def upgrade_application_database(app: Application, central: Session) -> dict:

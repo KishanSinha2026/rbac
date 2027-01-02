@@ -605,7 +605,7 @@ def test_revoke_user_succeeds_even_when_keycloak_down_and_invalidates_after_comm
 
     monkeypatch.setattr(_rf_tenant_db, "commit", tracked_commit)
     monkeypatch.setattr(provisioning.cache, "invalidate_app", lambda app_id: order.append("invalidate"))
-    monkeypatch.setattr(provisioning, "ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1"))
+    monkeypatch.setattr(provisioning, "resolve_target_application", lambda *args, **kwargs: SimpleNamespace(id="app-1"))
 
     @contextmanager
     def fake_tenant_db(app_id, central):
@@ -650,7 +650,7 @@ def test_revoke_user_retries_keycloak_and_audits_failure(_rf_tenant_db, monkeypa
     def fake_tenant_db(app_id, central):
         yield _rf_tenant_db
 
-    monkeypatch.setattr(provisioning, "ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1"))
+    monkeypatch.setattr(provisioning, "resolve_target_application", lambda *args, **kwargs: SimpleNamespace(id="app-1"))
     monkeypatch.setattr(provisioning, "tenant_db", fake_tenant_db)
     monkeypatch.setattr(provisioning, "get_settings", lambda: SimpleNamespace(is_on_premises=False, keycloak_admin_client_secret="secret"))
     monkeypatch.setattr(provisioning, "KeycloakAdminClient", FailingKC)

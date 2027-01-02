@@ -1078,6 +1078,40 @@ def test_legacy_directory_identities_survive_tenant_migration_isolated():
             assert conn.execute(text("SELECT count(*) FROM user_groups WHERE user_id = 'u-leg-1' AND group_id = 'g-leg-1'")).scalar() == 1
             assert conn.execute(text("SELECT count(*) FROM application_access_roles WHERE id = 'r-leg-1'")).scalar() == 1
             assert conn.execute(text("SELECT count(*) FROM user_roles WHERE user_id = 'u-leg-1' AND role_id = 'r-leg-1'")).scalar() == 1
+
+        # Verify subsequent directory resync and login correlation against migrated legacy records.
+        from datetime import datetime, timezone
+        from sqlalchemy.orm import sessionmaker
+        from app.api.directory import _find_or_create_external_group
+        from app.services.identity_correlation import find_correlated_user
+        TSess = sessionmaker(bind=t_eng, expire_on_commit=False)
+        with TSess() as ts:
+            matched_group = _find_or_create_external_group(
+                ts,
+                external_id="g-ext-1",
+                name="Legacy Eng",
+                description="Resynced legacy group",
+                source_name="ldap",
+                now=datetime.now(timezone.utc),
+            )
+            assert matched_group.id == "g-leg-1"
+            correlated = find_correlated_user(
+                ts,
+                subject=None,
+                provider_alias="ldap",
+                tenant_id="legacy-t",
+                external_id="leg-sub-1",
+            )
+            assert correlated is not None and correlated.id == "u-leg-1"
+            # Different tenant with identical external_id MUST stay isolated.
+            other_tenant = find_correlated_user(
+                ts,
+                subject=None,
+                provider_alias="ldap",
+                tenant_id="other-t",
+                external_id="leg-sub-1",
+            )
+            assert other_tenant is None
     finally:
         t_eng.dispose()
         with admin_eng.connect() as conn:

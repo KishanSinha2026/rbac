@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -34,7 +34,7 @@ from app.models.tenant import (
     UserRole,
 )
 from app.services.catalog import check_application_connection
-from app.services.tenants import ensure_primary_application, tenant_db
+from app.services.tenants import resolve_target_application, tenant_db
 from app.services.vault_client import VaultClient, decrypt_dict, encrypt_dict, generate_access_key
 
 
@@ -135,14 +135,14 @@ def _serialize_app(app: Application) -> dict:
 
 
 @router.get("/application")
-def get_primary_app(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def get_primary_app(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     return _serialize_app(app)
 
 
 @router.put("/application")
-def update_primary_app(body: PrimaryAppUpdate, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def update_primary_app(body: PrimaryAppUpdate, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     app.name = body.name
     app.description = body.description
     app.type = body.type
@@ -160,8 +160,8 @@ def update_primary_app(body: PrimaryAppUpdate, central: Session = Depends(get_ce
 
 
 @router.post("/application/validate")
-def validate_primary_app(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def validate_primary_app(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     result = check_application_connection(app.id, central)
     app.last_validated_at = datetime.now(timezone.utc)
     app.last_validation_status = "Valid" if result["success"] else "Failed"
@@ -183,14 +183,14 @@ def validate_primary_app(central: Session = Depends(get_central_db), actor: Prin
 
 
 @router.get("/application/credentials")
-def get_application_credentials(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def get_application_credentials(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     return _serialize_credentials_summary(app)
 
 
 @router.put("/application/credentials")
-def update_application_credentials(body: ApplicationCredentialsUpdate, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def update_application_credentials(body: ApplicationCredentialsUpdate, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     existing_creds = decrypt_dict(app.encrypted_credentials)
     existing_vault = decrypt_dict(app.encrypted_vault_secret)
 
@@ -238,8 +238,8 @@ def update_application_credentials(body: ApplicationCredentialsUpdate, central: 
 
 
 @router.post("/application/vault/test")
-def test_application_vault(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def test_application_vault(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     vault_secrets = decrypt_dict(app.encrypted_vault_secret)
     result = VaultClient(app.vault_config or {}, vault_secrets).test_connection()
     central.add(PlatformAuditLog(
@@ -254,9 +254,9 @@ def test_application_vault(central: Session = Depends(get_central_db), actor: Pr
 
 
 @router.post("/application/access-key/rotate")
-def rotate_application_access_key(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def rotate_application_access_key(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     """Generate or rotate the application's RBAC access secret key. Plaintext is returned ONCE."""
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     raw_key, prefix, digest = generate_access_key()
     app.access_key_prefix = prefix
     app.access_key_hash = digest
@@ -273,8 +273,8 @@ def rotate_application_access_key(central: Session = Depends(get_central_db), ac
 
 
 @router.delete("/application/access-key")
-def revoke_application_access_key(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def revoke_application_access_key(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     app.access_key_prefix = None
     app.access_key_hash = None
     app.access_key_created_at = None
@@ -324,8 +324,8 @@ def _readiness(app: Application, central: Session, db: Session) -> dict:
 
 
 @router.get("/enforcement")
-def get_enforcement(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def get_enforcement(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     apisix = central.scalar(select(GatewayConnectorConfig).where(GatewayConnectorConfig.connector_type == "apisix"))
     with tenant_db(app.id, central) as db:
         readiness = _readiness(app, central, db)
@@ -340,8 +340,8 @@ def get_enforcement(central: Session = Depends(get_central_db), actor: Principal
 
 
 @router.put("/enforcement")
-def set_enforcement(body: EnforcementUpdate, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def set_enforcement(body: EnforcementUpdate, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     if body.mode == "Enforced" and app.enforcement_mode != "Enforced":
         with tenant_db(app.id, central) as db:
             readiness = _readiness(app, central, db)
@@ -375,10 +375,10 @@ def set_enforcement(body: EnforcementUpdate, central: Session = Depends(get_cent
 
 
 @router.get("/setup/status")
-def setup_status(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def setup_status(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     """Compute live status for the 13-step Enterprise RBAC Configuration Workflow directly from persisted data."""
     settings = get_settings()
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     idps = central.scalars(select(IdentityProvider)).all()
     sec_policy = central.scalar(select(AuthSecurityPolicy).where(AuthSecurityPolicy.key == "default"))
     apisix = central.scalar(select(GatewayConnectorConfig).where(GatewayConnectorConfig.connector_type == "apisix"))

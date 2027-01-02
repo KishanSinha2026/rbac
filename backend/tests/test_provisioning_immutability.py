@@ -147,7 +147,7 @@ def test_immutable_assignment_and_referenced_role_scope_cannot_be_deleted(monkey
 
     admin = Principal(subject="admin-1", email=None, client_id=None, platform_admin=True, claims={})
     monkeypatch.setattr(rbac, "tenant_db", scoped_db)
-    monkeypatch.setattr(rbac, "ensure_primary_application", lambda central, *args: SimpleNamespace(id="primary"))
+    monkeypatch.setattr(rbac, "resolve_target_application", lambda *args, **kwargs: SimpleNamespace(id="primary"))
     monkeypatch.setattr(catalog, "tenant_db", scoped_db)
     monkeypatch.setattr(catalog, "_effective_app_id", lambda app_id, central: "primary")
 

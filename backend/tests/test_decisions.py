@@ -332,7 +332,7 @@ def test_delete_scope_instance_blocked_when_policy_references_it(_rf_tenant_db, 
     def fake_tenant_db(app_id, central):
         yield _rf_tenant_db
 
-    monkeypatch.setattr(rbac, "ensure_primary_application", lambda central, subject=None: SimpleNamespace(id="app-1"))
+    monkeypatch.setattr(rbac, "resolve_target_application", lambda *args, **kwargs: SimpleNamespace(id="app-1"))
     monkeypatch.setattr(rbac, "tenant_db", fake_tenant_db)
     admin = Principal(subject="super-admin", email=None, client_id=None, platform_admin=True, claims={})
 
@@ -397,9 +397,9 @@ def test_http_routes_enforce_org_a_admin_vs_org_b_member(_rf_tenant_db, _rf_cent
 
     monkeypatch.setattr("app.services.tenants.ensure_primary_application", lambda central, subject=None: fake_app)
     monkeypatch.setattr("app.services.tenants.tenant_db", fake_tenant_db)
-    monkeypatch.setattr(rbac, "ensure_primary_application", lambda central, subject=None: fake_app)
+    monkeypatch.setattr(rbac, "resolve_target_application", lambda *args, **kwargs: fake_app)
     monkeypatch.setattr(rbac, "tenant_db", fake_tenant_db)
-    monkeypatch.setattr(provisioning, "ensure_primary_application", lambda central, subject=None: fake_app)
+    monkeypatch.setattr(provisioning, "resolve_target_application", lambda *args, **kwargs: fake_app)
     monkeypatch.setattr(provisioning, "tenant_db", fake_tenant_db)
     monkeypatch.setattr(catalog, "resolve_app_id", lambda app_id, central: fake_app.id)
     monkeypatch.setattr(catalog, "tenant_db", fake_tenant_db)
@@ -853,7 +853,7 @@ def test_group_membership_escalation_and_cross_scope_delegation_blocked(_rg_tena
         yield _rg_tenant_session
 
     actor = Principal(subject="del-mgr", email="mgr@test", client_id=None, platform_admin=False, claims={})
-    with patch("app.api.rbac.ensure_primary_application", return_value=SimpleNamespace(id="app-1")), \
+    with patch("app.api.rbac.resolve_target_application", return_value=SimpleNamespace(id="app-1")), \
          patch("app.api.rbac.tenant_db", side_effect=fake_tdb), \
          patch("app.api.rbac.cache.invalidate_app"):
         # Blocked: adding user to a group carrying higher permissions (projects:delete)
@@ -889,7 +889,7 @@ def test_assignments_server_side_search_filter_pagination(_rg_tenant_session):
         yield _rg_tenant_session
 
     admin = Principal(subject="adm", email=None, client_id=None, platform_admin=True, claims={})
-    with patch("app.api.rbac.ensure_primary_application", return_value=SimpleNamespace(id="app-1")), \
+    with patch("app.api.rbac.resolve_target_application", return_value=SimpleNamespace(id="app-1")), \
          patch("app.api.rbac.tenant_db", side_effect=fake_tdb):
         res_search = rbac.list_assignments(search="alice", status="", kind="", page=1, page_size=10, central=None, actor=admin)
         assert res_search["total"] == 1
@@ -932,7 +932,7 @@ def test_effective_access_explanations_and_user_review_summary(_rg_tenant_sessio
         yield _rg_tenant_session
 
     admin = Principal(subject="adm", email=None, client_id=None, platform_admin=True, claims={})
-    with patch("app.api.rbac.ensure_primary_application", return_value=SimpleNamespace(id="app-1")), \
+    with patch("app.api.rbac.resolve_target_application", return_value=SimpleNamespace(id="app-1")), \
          patch("app.api.rbac.tenant_db", side_effect=fake_tdb):
         detail = rbac.get_user_detail(user.id, scope="prj-a1", central=None, actor=admin)
 

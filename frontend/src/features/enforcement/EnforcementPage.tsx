@@ -9,9 +9,9 @@ import { useUI } from '../../app/store'
 export function EnforcementPage() {
   const { appId, showToast } = useUI()
   const qc = useQueryClient()
-  const targetApp = appId || 'primary'
+  const targetApp = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const [confirmDisable, setConfirmDisable] = useState<'Disabled'|'Shadow'|null>(null)
-  const query = useQuery({ queryKey: ['enforcement', targetApp], queryFn: api.getEnforcement })
+  const query = useQuery({ queryKey: ['enforcement', targetApp], queryFn: api.getEnforcement, enabled: Boolean(targetApp) })
 
   const updateMode = useMutation({
     mutationFn: ({ mode }: { mode: 'Disabled'|'Shadow'|'Enforced' }) => api.setEnforcement(mode, mode !== 'Enforced'),

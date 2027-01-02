@@ -7,7 +7,16 @@ from app.models import central
 
 
 config = context.config
-config.set_main_option("sqlalchemy.url", get_settings().central_database_url.replace("%", "%%"))
+import os
+_explicit_url = (config.get_main_option("sqlalchemy.url") or "").strip()
+if not _explicit_url or _explicit_url.startswith("sqlite:///:memory:") or "@localhost:5432/postgres" in _explicit_url:
+    _settings = get_settings()
+    _fallback_url = (
+        os.environ.get("MIGRATION_DATABASE_URL")
+        or getattr(_settings, "migration_database_url", "")
+        or _settings.central_database_url
+    )
+    config.set_main_option("sqlalchemy.url", _fallback_url.replace("%", "%%"))
 target_metadata = CentralBase.metadata
 
 

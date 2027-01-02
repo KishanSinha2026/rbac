@@ -858,7 +858,7 @@ def test_delegated_admin_anti_escalation_and_external_group_lock(monkeypatch):
         yield db
 
     monkeypatch.setattr(rbac, "tenant_db", scoped_db)
-    monkeypatch.setattr(rbac, "ensure_primary_application", lambda central, *args: SimpleNamespace(id="primary", name="Primary"))
+    monkeypatch.setattr(rbac, "resolve_target_application", lambda *args, **kwargs: SimpleNamespace(id="primary", name="Primary"))
     monkeypatch.setattr(rbac.cache, "invalidate_app", lambda app_id: None)
     monkeypatch.setattr("app.services.tenants.tenant_db", scoped_db)
     monkeypatch.setattr("app.services.tenants.ensure_primary_application", lambda central, *args: SimpleNamespace(id="primary", name="Primary"))

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -37,7 +37,7 @@ from app.services.decisions import _assignment_active, evaluate
 from app.api.schemas import DecisionRequest
 from app.services.lifecycle_webhooks import dispatch_lifecycle_event
 from app.services.provisioning import scope_instance_has_immutable_references
-from app.services.tenants import ensure_primary_application, tenant_db
+from app.services.tenants import resolve_target_application, tenant_db
 
 
 router = APIRouter(tags=["Dynamic RBAC & Hierarchy"])
@@ -328,8 +328,8 @@ def _would_create_cycle(db: Session, model, item_id: str | None, parent_id: str 
 
 
 @router.get("/scope-types")
-def list_scope_types(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_scope_types(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         rows = db.scalars(select(ScopeType).order_by(ScopeType.hierarchy_order.asc(), ScopeType.name.asc())).all()
         depths = _compute_depth_map(rows)
@@ -354,8 +354,8 @@ def list_scope_types(central: Session = Depends(get_central_db), actor: Principa
 
 
 @router.post("/scope-types", status_code=201)
-def create_scope_type(body: ScopeTypeWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def create_scope_type(body: ScopeTypeWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         all_types = db.scalars(select(ScopeType)).all()
         depths = _compute_depth_map(all_types)
@@ -386,8 +386,8 @@ def create_scope_type(body: ScopeTypeWrite, central: Session = Depends(get_centr
 
 
 @router.patch("/scope-types/{type_id}")
-def update_scope_type(type_id: str, body: ScopeTypePatch, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def update_scope_type(type_id: str, body: ScopeTypePatch, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(ScopeType, type_id)
         if not row:
@@ -418,8 +418,8 @@ def update_scope_type(type_id: str, body: ScopeTypePatch, central: Session = Dep
 
 
 @router.delete("/scope-types/{type_id}")
-def delete_scope_type(type_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def delete_scope_type(type_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(ScopeType, type_id)
         if not row:
@@ -433,8 +433,8 @@ def delete_scope_type(type_id: str, central: Session = Depends(get_central_db), 
 
 
 @router.get("/scopes/{scope_id}/instances")
-def list_primary_scope_instances(scope_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_primary_scope_instances(scope_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         scope = db.get(Scope, scope_id)
         if not scope:
@@ -461,8 +461,8 @@ def list_primary_scope_instances(scope_id: str, central: Session = Depends(get_c
 
 
 @router.post("/scopes/{scope_id}/instances", status_code=201)
-def create_primary_scope_instance(scope_id: str, body: ScopeInstanceWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def create_primary_scope_instance(scope_id: str, body: ScopeInstanceWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         scope = db.get(Scope, scope_id)
         if not scope:
@@ -496,8 +496,8 @@ def create_primary_scope_instance(scope_id: str, body: ScopeInstanceWrite, centr
 
 
 @router.get("/scope-instances")
-def list_all_scope_instances(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_all_scope_instances(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         scopes_by_id = {s.id: s for s in db.scalars(select(Scope)).all()}
         rows = db.scalars(select(ScopeInstance).order_by(ScopeInstance.value.asc())).all()
@@ -521,8 +521,8 @@ def list_all_scope_instances(central: Session = Depends(get_central_db), actor: 
 
 
 @router.delete("/scope-instances/{instance_id}")
-def delete_scope_instance(instance_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def delete_scope_instance(instance_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(ScopeInstance, instance_id)
         if not row:
@@ -547,8 +547,8 @@ def delete_scope_instance(instance_id: str, central: Session = Depends(get_centr
 
 
 @router.get("/resource-scope-actions")
-def list_resource_scope_actions(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_resource_scope_actions(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         links = db.scalars(select(ResourceAction)).all()
         scopes = db.scalars(select(Scope)).all()
@@ -577,8 +577,8 @@ def list_resource_scope_actions(central: Session = Depends(get_central_db), acto
 
 
 @router.put("/resource-scope-actions")
-def set_resource_scope_actions(body: ResourceScopeToggleWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def set_resource_scope_actions(body: ResourceScopeToggleWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         if not db.get(ResourceAction, body.resourceActionId):
             raise HTTPException(status_code=404, detail="Resource-action pair not found")
@@ -609,10 +609,10 @@ def list_assignments(
     kind: str = Query(default=""),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=0, ge=0, le=500),
-    central: Session = Depends(get_central_db),
+    request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     now = datetime.now(timezone.utc)
     q_search = search.strip().lower()
     q_status = status.strip().lower()
@@ -762,8 +762,8 @@ def list_assignments(
 
 
 @router.post("/assignments/users", status_code=201)
-def create_user_assignment(body: ScopedUserAssignmentWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("roles:assign"))):
-    app = ensure_primary_application(central, actor.subject)
+def create_user_assignment(body: ScopedUserAssignmentWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("roles:assign"))):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         user, role = db.get(User, body.userId), db.get(Role, body.roleId)
         if not user or not role:
@@ -805,8 +805,8 @@ def create_user_assignment(body: ScopedUserAssignmentWrite, central: Session = D
 
 
 @router.post("/assignments/groups", status_code=201)
-def create_group_assignment(body: ScopedGroupAssignmentWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("roles:assign"))):
-    app = ensure_primary_application(central, actor.subject)
+def create_group_assignment(body: ScopedGroupAssignmentWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("roles:assign"))):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         group, role = db.get(Group, body.groupId), db.get(Role, body.roleId)
         if not group or not role:
@@ -845,7 +845,7 @@ def create_group_assignment(body: ScopedGroupAssignmentWrite, central: Session =
 
 
 @router.post("/assignments/{kind}/{assignment_id}/revoke")
-def revoke_assignment(kind: str, assignment_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("roles:assign"))):
+def revoke_assignment(kind: str, assignment_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("roles:assign"))):
     models = {
         "user-global": UserRole,
         "user-scoped": RoleScopeAssignment,
@@ -855,7 +855,7 @@ def revoke_assignment(kind: str, assignment_id: str, central: Session = Depends(
     model = models.get(kind)
     if not model:
         raise HTTPException(status_code=404, detail="Unknown assignment type")
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(model, assignment_id)
         if not row:
@@ -880,7 +880,7 @@ def revoke_assignment(kind: str, assignment_id: str, central: Session = Depends(
 
 
 @router.delete("/assignments/{kind}/{assignment_id}")
-def delete_assignment(kind: str, assignment_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("roles:assign"))):
+def delete_assignment(kind: str, assignment_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("roles:assign"))):
     models = {
         "user-global": UserRole,
         "user-scoped": RoleScopeAssignment,
@@ -890,7 +890,7 @@ def delete_assignment(kind: str, assignment_id: str, central: Session = Depends(
     model = models.get(kind)
     if not model:
         raise HTTPException(status_code=404, detail="Unknown assignment type")
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(model, assignment_id)
         if not row:
@@ -927,8 +927,8 @@ def delete_assignment(kind: str, assignment_id: str, central: Session = Depends(
 
 
 @router.get("/group-memberships")
-def list_group_memberships(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_group_memberships(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         rows = db.scalars(select(UserGroup)).all()
         users = {u.id: u.name for u in db.scalars(select(User)).all()}
@@ -947,8 +947,8 @@ def list_group_memberships(central: Session = Depends(get_central_db), actor: Pr
 
 
 @router.post("/group-memberships", status_code=201)
-def add_group_membership(body: GroupMembershipWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("members:manage"))):
-    app = ensure_primary_application(central, actor.subject)
+def add_group_membership(body: GroupMembershipWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("members:manage"))):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         user, group = db.get(User, body.userId), db.get(Group, body.groupId)
         if not user or not group:
@@ -981,8 +981,8 @@ def add_group_membership(body: GroupMembershipWrite, central: Session = Depends(
 
 
 @router.delete("/group-memberships/{membership_id}")
-def remove_group_membership(membership_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("members:manage"))):
-    app = ensure_primary_application(central, actor.subject)
+def remove_group_membership(membership_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("members:manage"))):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(UserGroup, membership_id)
         if not row:
@@ -1010,8 +1010,8 @@ def remove_group_membership(membership_id: str, central: Session = Depends(get_c
 
 
 @router.get("/scopes/{scope_id}/policies")
-def list_scope_policies(scope_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_scope_policies(scope_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         scope = db.get(Scope, scope_id)
         if not scope:
@@ -1054,8 +1054,8 @@ def list_scope_policies(scope_id: str, central: Session = Depends(get_central_db
 
 
 @router.post("/scopes/{scope_id}/policies", status_code=201)
-def create_scope_policy(scope_id: str, body: ScopePolicyWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("policies:manage"))):
-    app = ensure_primary_application(central, actor.subject)
+def create_scope_policy(scope_id: str, body: ScopePolicyWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("policies:manage"))):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         scope = db.get(Scope, scope_id)
         if not scope:
@@ -1115,8 +1115,8 @@ def create_scope_policy(scope_id: str, body: ScopePolicyWrite, central: Session 
 
 
 @router.delete("/scopes/{scope_id}/policies/{policy_id}")
-def delete_scope_policy(scope_id: str, policy_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("policies:manage"))):
-    app = ensure_primary_application(central, actor.subject)
+def delete_scope_policy(scope_id: str, policy_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_capability("policies:manage"))):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(Policy, policy_id)
         if not row:
@@ -1147,8 +1147,8 @@ def delete_scope_policy(scope_id: str, policy_id: str, central: Session = Depend
 
 
 @router.get("/roles/scope-toggles")
-def list_role_scope_toggles(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_role_scope_toggles(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         scopes = db.scalars(select(Scope).order_by(Scope.name.asc())).all()
         roles = db.scalars(select(Role).order_by(Role.name.asc())).all()
@@ -1181,8 +1181,8 @@ def list_role_scope_toggles(central: Session = Depends(get_central_db), actor: P
 
 
 @router.put("/roles/{role_id}/scopes")
-def save_role_scopes(role_id: str, body: RoleScopesWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def save_role_scopes(role_id: str, body: RoleScopesWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
         if not role:
@@ -1210,8 +1210,8 @@ def save_role_scopes(role_id: str, body: RoleScopesWrite, central: Session = Dep
 
 
 @router.post("/scopes/{scope_id}/roles/{role_id}/toggle")
-def toggle_scope_role(scope_id: str, role_id: str, body: ScopeRoleToggleWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def toggle_scope_role(scope_id: str, role_id: str, body: ScopeRoleToggleWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         scope = db.get(Scope, scope_id)
         role = db.get(Role, role_id)
@@ -1283,9 +1283,9 @@ def _extract_delegated_capability(pol: Policy) -> str | None:
 
 
 @router.get("/roles/settings-matrix")
-def role_settings_matrix(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def role_settings_matrix(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     """Return role configuration metadata where administrative capabilities are STRICTLY decoupled from scope hierarchy depth."""
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     now = datetime.now(timezone.utc)
     with tenant_db(app.id, central) as db:
         scope_types = db.scalars(select(ScopeType)).all()
@@ -1509,8 +1509,8 @@ def _compute_effective_permissions(db: Session, user: User | None = None, group:
 
 
 @router.get("/roles/{role_id}/detail")
-def get_role_detail(role_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def get_role_detail(role_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     now = datetime.now(timezone.utc)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
@@ -1707,10 +1707,10 @@ def get_role_detail(role_id: str, central: Session = Depends(get_central_db), ac
 def update_role_settings(
     role_id: str,
     body: RoleSettingsUpdate,
-    central: Session = Depends(get_central_db),
+    request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_capability("roles:create", "roles:custom_create")),
 ):
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
         if not role:
@@ -1778,8 +1778,8 @@ def update_role_settings(
 
 
 @router.get("/users/{user_id}/detail")
-def get_user_detail(user_id: str, scope: str = Query(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def get_user_detail(user_id: str, scope: str = Query(default=""), request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     now = datetime.now(timezone.utc)
     with tenant_db(app.id, central) as db:
         user = db.get(User, user_id)
@@ -1879,8 +1879,8 @@ def get_user_detail(user_id: str, scope: str = Query(default=""), central: Sessi
 
 
 @router.get("/groups/{group_id}/detail")
-def get_group_detail(group_id: str, scope: str = Query(default=""), central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def get_group_detail(group_id: str, scope: str = Query(default=""), request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     now = datetime.now(timezone.utc)
     with tenant_db(app.id, central) as db:
         group = db.get(Group, group_id)
@@ -1964,10 +1964,10 @@ def get_effective_access(
     principalType: str = Query(pattern="^(user|group)$"),
     principalId: str = Query(min_length=1),
     scope: str = Query(default=""),
-    central: Session = Depends(get_central_db),
+    request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         if principalType == "user":
             user = db.get(User, principalId)
@@ -1984,11 +1984,11 @@ def get_effective_access(
 def preview_role_impact(
     role_id: str,
     body: RoleSettingsUpdate,
-    central: Session = Depends(get_central_db),
+    request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
     """Read-only impact preview showing affected users, groups, scopes, and permission diffs (no DB mutations)."""
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     now = datetime.now(timezone.utc)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
@@ -2045,8 +2045,8 @@ def preview_role_impact(
 
 
 @router.get("/roles/{role_id}/delegated-policies")
-def list_role_delegated_policies(role_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_role_delegated_policies(role_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
         if not role:
@@ -2073,14 +2073,14 @@ def list_role_delegated_policies(role_id: str, central: Session = Depends(get_ce
 def toggle_role_delegated_policy(
     role_id: str,
     body: DelegatedPolicyToggleWrite,
-    central: Session = Depends(get_central_db),
+    request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
     """Map/unmap delegated admin policies (invite/add users, manage groups/members, create/assign custom roles) to any derived role."""
     cap = _DELEGATED_KEY_SET.get(body.capability)
     if not cap:
         raise HTTPException(status_code=422, detail=f"Unknown delegated capability: {body.capability}")
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
         if not role:

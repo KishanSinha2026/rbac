@@ -109,7 +109,7 @@ def credentials_client(monkeypatch):
         access_key_prefix=None, access_key_hash=None, access_key_created_at=None,
     )
     database = SimpleNamespace(add=lambda _: None, commit=lambda: None)
-    monkeypatch.setattr(application_api, "ensure_primary_application", lambda *_: record)
+    monkeypatch.setattr(application_api, "resolve_target_application", lambda *args, **kwargs: record)
     app.dependency_overrides[get_central_db] = lambda: database
     app.dependency_overrides[require_admin] = lambda: Principal(
         subject="admin", email=None, client_id=None, platform_admin=True, claims={}

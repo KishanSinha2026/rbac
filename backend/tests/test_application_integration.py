@@ -112,7 +112,7 @@ def test_directory_sync_cannot_reactivate_deactivated_provisioned_user():
 
 def test_self_provisioning_ignores_unverified_request_groups(monkeypatch):
     app = _app()
-    monkeypatch.setattr(provisioning_api, "ensure_primary_application", lambda *_: app)
+    monkeypatch.setattr(provisioning_api, "resolve_target_application", lambda *args, **kwargs: app)
     @contextmanager
     def session(*_):
         yield object()
@@ -123,7 +123,7 @@ def test_self_provisioning_ignores_unverified_request_groups(monkeypatch):
                       claims={"iss": "https://issuer.example.test", "application_id": "app-1"})
     provisioning_api.provision_on_login(provisioning_api.LoginProvisionRequest(
         email="forged@example.test", groups=["Admins"], identityProviderAlias="forged", attributes={"role": "admin"},
-    ), object(), actor)
+    ), central=object(), actor=actor)
     assert captured["subject"] == "verified-sub"
     assert captured["email"] == "verified@example.test"
     assert captured["groups"] == []
@@ -134,18 +134,18 @@ def test_authentication_secret_not_returned_and_kit_contains_no_secret(monkeypat
     app = _app()
     audit = []
     central = SimpleNamespace(add=audit.append, commit=lambda: None)
-    monkeypatch.setattr(application_integration, "ensure_primary_application", lambda *_: app)
+    monkeypatch.setattr(application_integration, "resolve_target_application", lambda *args, **kwargs: app)
     monkeypatch.setattr(application_integration, "encrypt", lambda secret: "encrypted:" + secret)
     body = application_integration.AuthenticationWrite(
         clientId="app-client", clientType="confidential", clientSecret="unique-secret-value",
         redirectUri="https://app.example.test/login", jwtIssuer="https://sso.example.test/realms/team",
         jwtAudience="nexyom-access-api", jwksUrl="https://sso.example.test/certs",
     )
-    result = application_integration.save_authentication(body, central, _admin())
+    result = application_integration.save_authentication(body, central=central, actor=_admin())
     assert result["hasClientSecret"] is True
     assert "unique-secret-value" not in str(result)
     app.authorization_config = {"rbacApiUrl": "https://rbac.example.test/api/v1"}
-    kit = application_integration.integration_kit(central, _admin())
+    kit = application_integration.integration_kit(central=central, actor=_admin())
     assert "unique-secret-value" not in str(kit)
     assert "localhost" not in str(kit)
     compile(kit["files"]["fastapi_rbac.py"], "fastapi_rbac.py", "exec")
@@ -154,14 +154,14 @@ def test_authentication_secret_not_returned_and_kit_contains_no_secret(monkeypat
 def test_new_enforcement_cannot_bypass_missing_runtime_checks(monkeypatch):
     app = _app()
     central = SimpleNamespace(add=lambda *_: None, commit=lambda: None)
-    monkeypatch.setattr(application, "ensure_primary_application", lambda *_: app)
+    monkeypatch.setattr(application, "resolve_target_application", lambda *args, **kwargs: app)
     @contextmanager
     def session(*_):
         yield object()
     monkeypatch.setattr(application, "tenant_db", session)
     monkeypatch.setattr(application, "_readiness", lambda *_: {"ready": False, "checks": [{"label": "SSO runtime validation", "passed": False}]})
     with pytest.raises(HTTPException) as error:
-        application.set_enforcement(application.EnforcementUpdate(mode="Enforced", confirm=True), central, _admin())
+        application.set_enforcement(application.EnforcementUpdate(mode="Enforced", confirm=True), central=central, actor=_admin())
     assert error.value.status_code == 422
     assert app.enforcement_mode == "Disabled"
 
@@ -182,7 +182,7 @@ def test_runtime_probe_checks_real_allow_deny_and_cross_scope(monkeypatch):
     app.config["backendBaseUrl"] = "https://app.example.test"
     app.auth_config = {"clientId": "app-client"}
     central = SimpleNamespace(add=lambda *_: None, commit=lambda: None)
-    monkeypatch.setattr(application_integration, "ensure_primary_application", lambda *_: app)
+    monkeypatch.setattr(application_integration, "resolve_target_application", lambda *args, **kwargs: app)
     db = _db()
     @contextmanager
     def tenant_session(*_):
@@ -205,7 +205,7 @@ def test_runtime_probe_checks_real_allow_deny_and_cross_scope(monkeypatch):
 
     result = application_integration.validate_runtime_request(
         application_integration.RuntimeProbe(checkId="cross_scope", bearerToken="short-lived-user-token", path="/allowed", deniedPath="/forbidden"),
-        central, _admin(),
+        central=central, actor=_admin(),
     )
     assert result["status"] == "Passed"
     assert seen == ["https://app.example.test/allowed", "https://app.example.test/forbidden"]
@@ -215,7 +215,7 @@ def test_runtime_probe_checks_real_allow_deny_and_cross_scope(monkeypatch):
     monkeypatch.setattr(application_integration.httpx, "Client", lambda **kwargs: real_client(transport=no_rbac_transport, **kwargs))
     denied = application_integration.validate_runtime_request(
         application_integration.RuntimeProbe(checkId="unauthorized", bearerToken="short-lived-user-token", path="/forbidden"),
-        central, _admin(),
+        central=central, actor=_admin(),
     )
     assert denied["status"] == "Failed"
     assert "no new RBAC decision" in denied["reason"]

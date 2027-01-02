@@ -137,27 +137,44 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     expect(token.length).toBeGreaterThan(20)
     const authHdr = { Authorization: `Bearer ${token}` }
 
-    // 2. Register a real application via UI and verify persistence in PostgreSQL via authenticated API
-    const uniqueAppName = `E2E-App-${Date.now()}`
+    // 2. Register TWO independent applications via UI and verify isolated PostgreSQL DBs + config preservation
+    const ts = Date.now()
+    const uniqueAppName = `E2E-App-A-${ts}`
+    const secondAppName = `E2E-App-B-${ts}`
     await page.goto('/applications')
     await expect(page.getByRole('heading', { name: /applications/i })).toBeVisible({ timeout: 10_000 })
     await page.getByRole('button', { name: /register application/i }).first().click()
-    const dlg = page.getByRole('dialog').first()
+    let dlg = page.getByRole('dialog').first()
     await dlg.locator('input').first().fill(uniqueAppName)
+    await dlg.getByLabel('Environment').selectOption('Staging')
+    await dlg.getByLabel('Framework').selectOption('Express.js')
     await dlg.getByRole('button', { name: /register|create|save/i }).last().click()
-    await expect(page.getByText(uniqueAppName).first()).toBeVisible({ timeout: 25_000 })
+    await expect(page.locator('main').getByText(uniqueAppName).first()).toBeVisible({ timeout: 30_000 })
+
+    await page.getByRole('button', { name: /register application/i }).first().click()
+    dlg = page.getByRole('dialog').first()
+    await dlg.locator('input').first().fill(secondAppName)
+    await dlg.getByRole('button', { name: /register|create|save/i }).last().click()
+    await expect(page.locator('main').getByText(secondAppName).first()).toBeVisible({ timeout: 30_000 })
 
     const appsResp = await request.get(`${apiBase}/applications`, { headers: authHdr })
     expect(appsResp.status()).toBe(200)
-    const appsList = await appsResp.json() as Array<{ id: string; name: string; database?: { status: string } }>
+    const appsList = await appsResp.json() as Array<{ id: string; name: string; config?: { environment?: string; backendFramework?: string }; database?: { name: string; status: string } }>
     const createdApp = appsList.find(a => a.name === uniqueAppName)
+    const secondApp = appsList.find(a => a.name === secondAppName)
     expect(createdApp).toBeTruthy()
+    expect(secondApp).toBeTruthy()
     expect(createdApp?.database?.status).toBe('Ready')
+    expect(secondApp?.database?.status).toBe('Ready')
+    expect(createdApp?.database?.name).not.toBe(secondApp?.database?.name)
+    // Verify environment & framework were NOT discarded when optional backend URL was empty.
+    expect(createdApp?.config?.environment).toBe('Staging')
+    expect(createdApp?.config?.backendFramework).toBe('Express.js')
     const appHdr = { ...authHdr, 'X-Nexyom-App-Id': createdApp!.id }
+    const appBHdr = { ...authHdr, 'X-Nexyom-App-Id': secondApp!.id }
 
-    // 3. Switch UI workspace to the new app, then create & edit a real role and verify persistence via API + UI
-    await page.evaluate((id) => localStorage.setItem('nexyom-app-id', id), createdApp!.id)
-    const roleName = `e2e_role_${Date.now()}`
+    // 3. Verify strict cross-app role isolation & UI rendering
+    const roleName = `e2e_role_${ts}`
     const roleCreate = await request.post(`${apiBase}/records/roles?appId=${encodeURIComponent(createdApp!.id)}`, {
       headers: appHdr,
       data: { appId: createdApp!.id, name: roleName, description: 'Created by authenticated E2E', type: 'Custom', status: 'Active' },
@@ -169,8 +186,15 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
       data: { description: 'Edited by authenticated E2E' },
     })
     expect(rolePatch.status()).toBe(200)
+    const appBRolesResp = await request.get(`${apiBase}/records/roles?appId=${encodeURIComponent(secondApp!.id)}`, { headers: appBHdr })
+    expect(appBRolesResp.status()).toBe(200)
+    const appBRoles = await appBRolesResp.json() as Array<{ name: string }>
+    expect(appBRoles.some(r => r.name === roleName)).toBe(false)
+
+    // Switch to App A via UI context and verify role displays in UI
+    await page.evaluate((id) => localStorage.setItem('nexyom-app-id', id), createdApp!.id)
     await page.goto('/roles')
-    await expect(page.getByText(roleName).first()).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('main').getByText(roleName).first()).toBeVisible({ timeout: 10_000 })
 
     // Create a user, revoke access, confirm Paused, then restore access
     const userEmail = `e2e-rev-${Date.now()}@ci.test`
@@ -190,8 +214,10 @@ test.describe('Nexyom Access live console & Keycloak OIDC E2E', () => {
     })
     expect(restoreResp.status()).toBe(200)
 
-    // 4. Verify real authenticated reads across console pages
+    // 4. Verify real authenticated reads across console pages (strict multi-app header resolution!)
     for (const [route, heading] of [
+      ['/application', /application/i],
+      ['/enforcement', /enforcement/i],
       ['/permissions', /permissions/i],
       ['/scopes', /scopes/i],
       ['/api-discovery', /discovery|api/i],

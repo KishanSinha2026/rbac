@@ -6,9 +6,10 @@ import { Badge, Button, Dialog, EmptyState, ErrorState, Field, Loading, PageHead
 import { useUI } from '../../app/store'
 
 export function AuthzDiscoveryPage() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
   const qc = useQueryClient()
-  const runsQ = useQuery({ queryKey: ['authz-discovery-runs'], queryFn: api.authzDiscoveryRuns })
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
+  const runsQ = useQuery({ queryKey: ['authz-discovery-runs', activeAppId], queryFn: api.authzDiscoveryRuns, enabled: Boolean(activeAppId) })
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [clientFilter, setClientFilter] = useState('')
   const [overwrite, setOverwrite] = useState(false)

@@ -13,7 +13,7 @@ from app.services.keycloak import KeycloakAdminClient
 from app.services.lifecycle_webhooks import dispatch_lifecycle_event
 from app.services.provisioning import provision_user_on_login
 from app.services.identity_correlation import normalize_ad_guid
-from app.services.tenants import ensure_primary_application, tenant_db
+from app.services.tenants import resolve_target_application, tenant_db
 
 
 router = APIRouter(tags=["User Provisioning"])
@@ -71,8 +71,8 @@ def _serialize_rule(rule: ProvisioningRule, db: Session) -> dict:
 
 
 @router.get("/identity/provisioning-rules")
-def list_provisioning_rules(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_provisioning_rules(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         rows = db.scalars(
             select(ProvisioningRule).order_by(ProvisioningRule.is_default.asc(), ProvisioningRule.priority.asc(), ProvisioningRule.name.asc())
@@ -81,8 +81,8 @@ def list_provisioning_rules(central: Session = Depends(get_central_db), actor: P
 
 
 @router.post("/identity/provisioning-rules", status_code=201)
-def create_provisioning_rule(body: ProvisioningRuleWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def create_provisioning_rule(body: ProvisioningRuleWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         clean_role_id = (body.roleId or "").strip() or None
         if clean_role_id:
@@ -124,8 +124,8 @@ def create_provisioning_rule(body: ProvisioningRuleWrite, central: Session = Dep
 
 
 @router.patch("/identity/provisioning-rules/{rule_id}")
-def update_provisioning_rule(rule_id: str, body: ProvisioningRuleWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def update_provisioning_rule(rule_id: str, body: ProvisioningRuleWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         rule = db.get(ProvisioningRule, rule_id)
         if not rule:
@@ -164,8 +164,8 @@ def update_provisioning_rule(rule_id: str, body: ProvisioningRuleWrite, central:
 
 
 @router.delete("/identity/provisioning-rules/{rule_id}")
-def delete_provisioning_rule(rule_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def delete_provisioning_rule(rule_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         rule = db.get(ProvisioningRule, rule_id)
         if not rule:
@@ -177,15 +177,14 @@ def delete_provisioning_rule(rule_id: str, central: Session = Depends(get_centra
 
 
 @router.post("/identity/provision")
-def provision_on_login(body: LoginProvisionRequest | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
+def provision_on_login(body: LoginProvisionRequest | None = None, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     """Execute idempotent first-time provisioning on successful login.
 
     Regular users can only provision themselves using their verified JWT claims.
     Platform admins / service accounts may pass an explicit subject for directory/onboarding hooks.
     """
     opts = body or LoginProvisionRequest()
-    app = ensure_primary_application(central)
-    require_tenant_access(app.id, actor, central=central)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     if opts.subject and opts.subject != actor.subject:
         if not actor.platform_admin and actor.claims.get("service_account") is not True:
             raise HTTPException(status_code=403, detail="Cannot provision another user")
@@ -251,20 +250,7 @@ def revoke_user_access(
     """
     from app.services.outbox import enqueue_outbox_operation, enqueue_webhook_outbox_events, process_pending_outbox
 
-    if central is None:
-        app = ensure_primary_application(central, actor.subject)
-        app_id = app.id
-    else:
-        from app.services.tenants import resolve_request_app_id
-        from app.core.security import require_tenant_access
-        app_id = resolve_request_app_id(
-            request,
-            central,
-            explicit_app_id=appId,
-            actor_subject=actor.subject,
-            allow_primary_fallback=get_settings().single_application_mode,
-        )
-        require_tenant_access(app_id, actor, central=central)
+    app_id = resolve_target_application(request, central, actor, explicit_app_id=appId).id
 
     settings = get_settings()
     do_kc = bool(not settings.is_on_premises and settings.keycloak_admin_client_secret)
@@ -372,20 +358,7 @@ def restore_user_access(
 ):
     from app.services.outbox import enqueue_webhook_outbox_events, process_pending_outbox
 
-    if central is None:
-        app = ensure_primary_application(central, actor.subject)
-        app_id = app.id
-    else:
-        from app.services.tenants import resolve_request_app_id
-        from app.core.security import require_tenant_access
-        app_id = resolve_request_app_id(
-            request,
-            central,
-            explicit_app_id=appId,
-            actor_subject=actor.subject,
-            allow_primary_fallback=get_settings().single_application_mode,
-        )
-        require_tenant_access(app_id, actor, central=central)
+    app_id = resolve_target_application(request, central, actor, explicit_app_id=appId).id
 
     with tenant_db(app_id, central) as db:
         user = db.get(User, user_id)

@@ -9,7 +9,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
@@ -23,7 +23,7 @@ from app.models.tenant import AuthorizationDecision, RoleScopeAssignment, UserId
 from app.services.catalog import check_application_connection
 from app.services.identity_correlation import find_correlated_user, normalize_ad_guid
 from app.services.keycloak import KeycloakAdminClient
-from app.services.tenants import ensure_primary_application, tenant_db
+from app.services.tenants import resolve_target_application, tenant_db
 
 
 router = APIRouter(prefix="/application", tags=["Application integration"])
@@ -155,8 +155,8 @@ def authentication_providers(central: Session = Depends(get_central_db), actor: 
 
 
 @router.get("/authentication")
-def get_authentication(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def get_authentication(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     settings = get_settings()
     frontend = str((app.config or {}).get("url") or "").rstrip("/")
     defaults = {"providerId": "local-keycloak", "issuerUrl": settings.issuer,
@@ -169,8 +169,8 @@ def get_authentication(central: Session = Depends(get_central_db), actor: Princi
 
 
 @router.put("/authentication")
-def save_authentication(body: AuthenticationWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def save_authentication(body: AuthenticationWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     if body.providerId != "local-keycloak":
         provider = central.get(IdentityProvider, body.providerId)
         if not provider or provider.status != "Active":
@@ -199,8 +199,8 @@ def save_authentication(body: AuthenticationWrite, central: Session = Depends(ge
 
 
 @router.get("/authorization")
-def get_authorization(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def get_authorization(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     raw = dict(app.authorization_config or {})
     has_resolver_token = bool(raw.pop("encryptedResolverToken", None))
     raw.pop("resolverAuthToken", None)
@@ -211,10 +211,10 @@ def get_authorization(central: Session = Depends(get_central_db), actor: Princip
 
 
 @router.put("/authorization")
-def save_authorization(body: AuthorizationWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def save_authorization(body: AuthorizationWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     from app.services.scope_resolution import validate_resolver_url
 
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     if not body.failClosed:
         raise HTTPException(status_code=422, detail="Application authorization must fail closed")
     if body.trustedScopeSource == "verified-token-claim" and not body.scopeClaim:
@@ -241,13 +241,13 @@ def save_authorization(body: AuthorizationWrite, central: Session = Depends(get_
 
 
 @router.get("/validation")
-def get_validation(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    return validation_summary(ensure_primary_application(central, actor.subject))
+def get_validation(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    return validation_summary(resolve_target_application(request, central, actor, explicit_app_id=appId))
 
 
 @router.post("/validation/run/{check_id}")
-def run_validation(check_id: Literal["backend", "idp", "oidc_metadata", "oidc_client"], central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def run_validation(check_id: Literal["backend", "idp", "oidc_metadata", "oidc_client"], request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     auth = app.auth_config or {}
     if check_id == "backend":
         result = check_application_connection(app.id, central)
@@ -303,8 +303,8 @@ def run_validation(check_id: Literal["backend", "idp", "oidc_metadata", "oidc_cl
 
 
 @router.post("/validation/token")
-def validate_app_token(central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
-    app = ensure_primary_application(central)
+def validate_app_token(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     require_tenant_access(app.id, actor, central=central)
     auth = app.auth_config or {}
     audiences = actor.claims.get("aud") or []
@@ -331,8 +331,8 @@ def validate_app_token(central: Session = Depends(get_central_db), actor: Princi
 
 
 @router.post("/validation/runtime")
-def validate_runtime_request(body: RuntimeProbe, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def validate_runtime_request(body: RuntimeProbe, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     base = str((app.config or {}).get("backendBaseUrl") or "").rstrip("/")
     if not base or not body.path:
         raise HTTPException(status_code=422, detail="Saved backend URL and protected test path are required")
@@ -376,8 +376,8 @@ def validate_runtime_request(body: RuntimeProbe, central: Session = Depends(get_
 
 
 @router.get("/integration-kit")
-def integration_kit(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def integration_kit(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     auth = app.auth_config or {}
     authorization = app.authorization_config or {}
     framework = str((app.config or {}).get("backendFramework") or "").strip()
@@ -666,9 +666,9 @@ def require_permission(resource: str, action: str, scope_from_server=lambda requ
 
 
 @router.post("/integration-kit/generate")
-def generate_integration_kit(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def generate_integration_kit(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     kit = integration_kit(central, actor)
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     _record(app, "kit", True, f"Generated {len(kit['files'])} integration files for {kit['framework']}", central, actor.subject)
     return kit
 
@@ -703,12 +703,12 @@ def _add_tree_to_zip(zf: zipfile.ZipFile, base_dir: Path, arc_prefix: str, allow
 def download_integration_kit_zip(
     mode: Literal["all", "gateway", "direct"] = "all",
     ui: bool = False,
-    central: Session = Depends(get_central_db),
+    request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
     """Bundle integration kit files + RBAC backend API (and optional Console UI) into a clean secret-free ZIP."""
     kit = integration_kit(central, actor)
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     gateway_files = {"apisix.gateway.example.yaml", "nexyom.env.example", "INTEGRATION.md"}
     direct_files = {k for k in kit["files"].keys() if k != "apisix.gateway.example.yaml"}
     selected = (

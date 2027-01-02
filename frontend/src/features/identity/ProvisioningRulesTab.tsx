@@ -7,11 +7,12 @@ import { Badge, Button, Dialog, EmptyState, Field, Loading } from '../../compone
 import { useUI } from '../../app/store'
 
 export function ProvisioningRulesTab() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
   const qc = useQueryClient()
-  const rulesQ = useQuery({ queryKey: ['provisioning-rules'], queryFn: api.listProvisioningRules })
-  const rolesQ = useQuery({ queryKey: ['records', 'roles'], queryFn: () => api.list('roles') })
-  const instancesQ = useQuery({ queryKey: ['all-scope-instances'], queryFn: api.listAllScopeInstances })
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
+  const rulesQ = useQuery({ queryKey: ['provisioning-rules', activeAppId], queryFn: api.listProvisioningRules, enabled: Boolean(activeAppId) })
+  const rolesQ = useQuery({ queryKey: ['records', 'roles', activeAppId], queryFn: () => api.list('roles', activeAppId), enabled: Boolean(activeAppId) })
+  const instancesQ = useQuery({ queryKey: ['all-scope-instances', activeAppId], queryFn: api.listAllScopeInstances, enabled: Boolean(activeAppId) })
   const providersQ = useQuery({ queryKey: ['identity-providers-v2'], queryFn: api.listIdentityProviders })
 
   const [open, setOpen] = useState(false)

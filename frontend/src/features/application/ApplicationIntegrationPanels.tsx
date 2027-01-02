@@ -7,10 +7,11 @@ import { Badge, Button, ErrorState, Field, Loading } from '../../components/ui'
 import { useUI } from '../../app/store'
 
 export function AuthenticationPanel() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const qc = useQueryClient()
-  const configQ = useQuery({ queryKey: ['application-authentication'], queryFn: api.getApplicationAuthentication })
-  const providersQ = useQuery({ queryKey: ['application-authentication-providers'], queryFn: api.authenticationProviders })
+  const configQ = useQuery({ queryKey: ['application-authentication', activeAppId], queryFn: api.getApplicationAuthentication, enabled: Boolean(activeAppId) })
+  const providersQ = useQuery({ queryKey: ['application-authentication-providers', activeAppId], queryFn: api.authenticationProviders, enabled: Boolean(activeAppId) })
   const [config, setConfig] = useState<ApplicationAuthentication | null>(null)
   const [clientSecret, setClientSecret] = useState('')
   useEffect(() => { if (configQ.data) setConfig(configQ.data) }, [configQ.data])
@@ -54,10 +55,11 @@ export function AuthenticationPanel() {
 }
 
 export function AuthorizationPanel({ app }: { app: PrimaryApplication }) {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const qc = useQueryClient()
-  const configQ = useQuery({ queryKey: ['application-authorization'], queryFn: api.getApplicationAuthorization })
-  const enforcementQ = useQuery({ queryKey: ['enforcement'], queryFn: api.getEnforcement })
+  const configQ = useQuery({ queryKey: ['application-authorization', activeAppId], queryFn: api.getApplicationAuthorization, enabled: Boolean(activeAppId) })
+  const enforcementQ = useQuery({ queryKey: ['enforcement', activeAppId], queryFn: api.getEnforcement, enabled: Boolean(activeAppId) })
   const [config, setConfig] = useState<ApplicationAuthorization | null>(null)
   useEffect(() => { if (configQ.data) setConfig(configQ.data) }, [configQ.data])
   const save = useMutation({
@@ -174,9 +176,10 @@ export function IntegrationKitPanel() {
 }
 
 export function IntegrationValidationPanel() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const qc = useQueryClient()
-  const query = useQuery({ queryKey: ['application-validation'], queryFn: api.getIntegrationValidation })
+  const query = useQuery({ queryKey: ['application-validation', activeAppId], queryFn: api.getIntegrationValidation, enabled: Boolean(activeAppId) })
   const [probeKind, setProbeKind] = useState<'authorized'|'unauthorized'|'cross_scope'|'revocation'>('authorized')
   const [probeToken, setProbeToken] = useState('')
   const [probePath, setProbePath] = useState('')

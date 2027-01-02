@@ -1,13 +1,13 @@
 from datetime import datetime, timedelta, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 from app.api.schemas import SettingsWrite
 from app.core.audit import redact_sensitive
 from app.core.config import get_settings
 from app.core.db import get_central_db
-from app.core.security import Principal, require_admin
+from app.core.security import Principal, require_admin, require_tenant_access
 from app.models.central import Application, PlatformAuditLog, PlatformSetting
 from app.models.tenant import (
     AuditEvent,
@@ -21,7 +21,7 @@ from app.models.tenant import (
     User,
 )
 from app.services.cache import cache
-from app.services.tenants import ensure_primary_application, resolve_app_id, tenant_db
+from app.services.tenants import resolve_request_app_id, resolve_target_application, tenant_db
 
 
 router = APIRouter(tags=["Operations"])
@@ -30,6 +30,7 @@ router = APIRouter(tags=["Operations"])
 @router.get("/audit")
 def audit_logs(
     response: Response,
+    request: Request = None,
     appId: str | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=200),
@@ -42,9 +43,12 @@ def audit_logs(
     actor: Principal = Depends(require_admin),
 ):
     settings = get_settings()
-    use_app = (appId and appId != "global") or settings.single_application_mode
+    hdr_app = request.headers.get("X-Nexyom-App-Id") if request is not None else None
+    has_app = (appId and appId not in {"global", "default", "primary"}) or (hdr_app and hdr_app.strip() not in {"", "global", "default", "primary"})
+    use_app = bool(has_app) or settings.single_application_mode
     if use_app:
-        resolved = resolve_app_id(appId, central)
+        resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+        require_tenant_access(resolved, actor, central=central)
         application = central.get(Application, resolved)
         app_name = application.name if application else settings.default_app_name
         with tenant_db(resolved, central) as db:
@@ -150,13 +154,16 @@ def audit_logs(
 
 
 @router.get("/metrics")
-def metrics(appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def metrics(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     points = []
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     settings = get_settings()
-    if not settings.single_application_mode and (not appId or appId == "global"):
+    hdr_app = request.headers.get("X-Nexyom-App-Id") if request is not None else None
+    has_app = (appId and appId not in {"global", "default", "primary"}) or (hdr_app and hdr_app.strip() not in {"", "global", "default", "primary"})
+    if not settings.single_application_mode and not has_app:
         return [{"label": (now - timedelta(hours=20 - i * 4)).strftime("%H:%M"), "allow": 0, "deny": 0} for i in range(6)]
-    resolved = resolve_app_id(appId, central)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     with tenant_db(resolved, central) as db:
         for i in range(6):
             start = now - timedelta(hours=20 - i * 4)
@@ -168,8 +175,8 @@ def metrics(appId: str | None = None, central: Session = Depends(get_central_db)
 
 
 @router.get("/metrics/summary")
-def metrics_summary(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def metrics_summary(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         total_decisions = db.scalar(select(func.count()).select_from(AuthorizationDecision)) or 0
         allow_count = db.scalar(select(func.count()).select_from(AuthorizationDecision).where(AuthorizationDecision.decision == "ALLOW")) or 0
@@ -203,8 +210,8 @@ def metrics_summary(central: Session = Depends(get_central_db), actor: Principal
 
 
 @router.get("/sync-history")
-def unified_sync_history(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def unified_sync_history(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     entries: list[dict] = []
     with tenant_db(app.id, central) as db:
         for r in db.scalars(select(SyncRun).order_by(SyncRun.created_at.desc()).limit(25)).all():
@@ -270,6 +277,7 @@ def _csv_safe(value: object) -> str:
 
 @router.get("/audit/export")
 def export_audit_logs(
+    request: Request = None,
     appId: str | None = None,
     result: str | None = None,
     category: str | None = None,
@@ -284,7 +292,8 @@ def export_audit_logs(
     import csv
     import io
 
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     application = central.get(Application, resolved)
     app_name = application.name if application else get_settings().default_app_name
     rows_out: list[list[str]] = []
@@ -341,6 +350,7 @@ def export_audit_logs(
 
 @router.get("/audit/access-review/export")
 def export_access_review(
+    request: Request = None,
     appId: str | None = None,
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
@@ -351,7 +361,8 @@ def export_access_review(
     from app.models.tenant import Group, GroupRoleMapping, GroupRoleScopeAssignment, RoleScopeAssignment, ScopeInstance, UserRole
     from app.services.decisions import _assignment_active
 
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     application = central.get(Application, resolved)
     app_name = application.name if application else get_settings().default_app_name
     now = datetime.now(timezone.utc)
@@ -392,13 +403,21 @@ def export_access_review(
 
 @router.get("/audit/retention/status")
 def get_audit_retention_status(
+    request: Request = None,
     appId: str | None = None,
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
     from app.services.audit_archive import MIN_RETENTION_DAYS, effective_retention_days
 
-    app_row = central.get(Application, resolve_app_id(appId, central)) if (appId and appId != "global") else None
+    hdr_app = request.headers.get("X-Nexyom-App-Id") if request is not None else None
+    has_app = (appId and appId not in {"global", "default", "primary"}) or (hdr_app and hdr_app.strip() not in {"", "global", "default", "primary"})
+    if has_app:
+        resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+        require_tenant_access(resolved, actor, central=central)
+        app_row = central.get(Application, resolved)
+    else:
+        app_row = None
     status_row = central.scalar(select(PlatformSetting).where(PlatformSetting.key == "audit_retention_status"))
     status_val = dict(status_row.value) if (status_row and isinstance(status_row.value, dict)) else {}
     return {
@@ -414,6 +433,7 @@ def get_audit_retention_status(
 
 @router.post("/audit/retention/run")
 def run_audit_retention_archive(
+    request: Request = None,
     appId: str | None = None,
     retentionDays: int = Query(365, ge=1),
     includeCentral: bool = False,
@@ -429,7 +449,8 @@ def run_audit_retention_archive(
         record_retention_status,
     )
 
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     app_row = central.get(Application, resolved)
     min_days = max(MIN_RETENTION_DAYS, effective_retention_days(central, app_row))
     if retentionDays < min_days:
@@ -451,6 +472,7 @@ def run_audit_retention_archive(
 
 @router.get("/audit/archives")
 def list_audit_archives(
+    request: Request = None,
     appId: str | None = None,
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
@@ -459,7 +481,8 @@ def list_audit_archives(
     from pathlib import Path
     from app.models.tenant import AuditArchive
 
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     with tenant_db(resolved, central) as db:
         rows = db.scalars(select(AuditArchive).order_by(AuditArchive.created_at.desc())).all()
         out = []
@@ -491,6 +514,7 @@ def list_audit_archives(
 @router.get("/audit/archives/{archive_id}/download")
 def download_audit_archive(
     archive_id: str,
+    request: Request = None,
     appId: str | None = None,
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
@@ -499,7 +523,8 @@ def download_audit_archive(
     from app.models.tenant import AuditArchive
     from app.services.audit_archive import verify_archive_file
 
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     with tenant_db(resolved, central) as db:
         row = db.get(AuditArchive, archive_id)
         if not row or not row.storage_location:
@@ -528,14 +553,15 @@ def download_audit_archive(
 
 @router.get("/lifecycle/outbox")
 def list_lifecycle_outbox(
+    request: Request = None,
     appId: str | None = None,
     status: str | None = None,
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
     from app.models.tenant import LifecycleOutbox
-    from app.services.tenants import resolve_app_id
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     with tenant_db(resolved, central) as db:
         stmt = select(LifecycleOutbox).order_by(LifecycleOutbox.created_at.desc()).limit(200)
         if status:
@@ -562,27 +588,29 @@ def list_lifecycle_outbox(
 
 @router.get("/lifecycle/outbox/summary")
 def get_lifecycle_outbox_summary(
+    request: Request = None,
     appId: str | None = None,
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
     from app.services.outbox import outbox_status_counts
-    from app.services.tenants import resolve_app_id
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     with tenant_db(resolved, central) as db:
         return outbox_status_counts(db)
 
 
 @router.post("/lifecycle/outbox/process")
 def process_lifecycle_outbox(
+    request: Request = None,
     appId: str | None = None,
     includeFailed: bool = False,
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
     from app.services.outbox import process_pending_outbox
-    from app.services.tenants import resolve_app_id
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     with tenant_db(resolved, central) as db:
         return process_pending_outbox(db, include_failed=includeFailed, actor_subject=actor.subject)
 
@@ -590,13 +618,14 @@ def process_lifecycle_outbox(
 @router.post("/lifecycle/outbox/{entry_id}/retry")
 def retry_lifecycle_outbox_entry(
     entry_id: str,
+    request: Request = None,
     appId: str | None = None,
     central: Session = Depends(get_central_db),
     actor: Principal = Depends(require_admin),
 ):
     from app.services.outbox import retry_outbox_entry
-    from app.services.tenants import resolve_app_id
-    resolved = resolve_app_id(appId, central, require_explicit=not get_settings().single_application_mode)
+    resolved = resolve_request_app_id(request, central, explicit_app_id=appId, actor_subject=actor.subject)
+    require_tenant_access(resolved, actor, central=central)
     with tenant_db(resolved, central) as db:
         entry = retry_outbox_entry(db, entry_id, actor_subject=actor.subject)
         if not entry:

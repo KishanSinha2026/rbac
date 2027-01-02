@@ -16,14 +16,15 @@ interface Props {
 }
 
 export function ScopeSettingsPanel({ scope, instances, roles }: Props) {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const qc = useQueryClient()
   const [tab, setTab] = useState<ScopeTab>('permissions')
 
-  const assignmentsQ = useQuery({ queryKey: ['assignments'], queryFn: () => api.listAssignments() })
-  const rsaQ = useQuery({ queryKey: ['resource-scope-actions'], queryFn: api.resourceScopeActions })
-  const roleTogglesQ = useQuery({ queryKey: ['role-scope-toggles'], queryFn: api.roleScopeToggles })
-  const policiesQ = useQuery({ queryKey: ['scope-policies', scope.id], queryFn: () => api.listScopePolicies(scope.id) })
+  const assignmentsQ = useQuery({ queryKey: ['assignments', activeAppId], queryFn: () => api.listAssignments(), enabled: Boolean(activeAppId) })
+  const rsaQ = useQuery({ queryKey: ['resource-scope-actions', activeAppId], queryFn: api.resourceScopeActions, enabled: Boolean(activeAppId) })
+  const roleTogglesQ = useQuery({ queryKey: ['role-scope-toggles', activeAppId], queryFn: api.roleScopeToggles, enabled: Boolean(activeAppId) })
+  const policiesQ = useQuery({ queryKey: ['scope-policies', activeAppId, scope.id], queryFn: () => api.listScopePolicies(scope.id), enabled: Boolean(activeAppId) })
 
   const instanceIds = new Set(instances.map(i => i.id))
   const isSystemLocked = ['system', 'built-in'].includes(String(scope.type || '').toLowerCase())

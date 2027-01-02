@@ -7,9 +7,10 @@ import { Badge, Button, Dialog, Field } from '../../components/ui'
 import { useUI } from '../../app/store'
 
 export function ApplicationCredentialsPanel() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const qc = useQueryClient()
-  const credsQ = useQuery({ queryKey: ['application-credentials'], queryFn: api.getApplicationCredentials })
+  const credsQ = useQuery({ queryKey: ['application-credentials', activeAppId], queryFn: api.getApplicationCredentials, enabled: Boolean(activeAppId) })
 
   const [authMethod, setAuthMethod] = useState<ApplicationCredentials['authMethod']>('None')
   const [headerName, setHeaderName] = useState('X-API-Key')

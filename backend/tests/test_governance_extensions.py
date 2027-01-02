@@ -189,7 +189,7 @@ def test_token_exchange_blocks_revoked_delegated_token(tenant_session):
     def fake_tenant_db(_app_id, _central):
         yield tenant_session
 
-    with patch("app.api.governance_flows.ensure_primary_application", return_value=SimpleNamespace(id="app-1")), \
+    with patch("app.api.governance_flows.resolve_target_application", return_value=SimpleNamespace(id="app-1")), \
          patch("app.api.governance_flows.tenant_db", side_effect=fake_tenant_db):
         # Active token narrows scopes cleanly
         exchanged = oauth_token_exchange(

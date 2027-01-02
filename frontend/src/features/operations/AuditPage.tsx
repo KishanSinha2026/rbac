@@ -8,7 +8,7 @@ import { HelpTip } from '../../components/HelpTip'
 
 export function AuditPage() {
   const { appId, showToast } = useUI()
-  const activeAppId = appId || 'primary'
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const [search, setSearch] = useState('')
   const [result, setResult] = useState('')
   const [category, setCategory] = useState('')
@@ -26,16 +26,19 @@ export function AuditPage() {
         result: result || undefined,
         category: category || undefined,
       }),
+    enabled: Boolean(activeAppId),
   })
 
   const retentionQuery = useQuery({
     queryKey: ['audit-retention-status', activeAppId],
     queryFn: () => api.auditRetentionStatus(activeAppId),
+    enabled: Boolean(activeAppId),
   })
 
   const archivesQuery = useQuery({
     queryKey: ['audit-archives', activeAppId],
     queryFn: () => api.listAuditArchives(activeAppId),
+    enabled: Boolean(activeAppId),
   })
 
   const items = query.data?.items || []

@@ -265,7 +265,7 @@ def test_role_impact_preview_is_read_only(tenant_session):
         yield tenant_session
 
     admin = Principal(subject="adm", email=None, client_id=None, platform_admin=True, claims={})
-    with patch("app.api.rbac.ensure_primary_application", return_value=SimpleNamespace(id="app-1")), \
+    with patch("app.api.rbac.resolve_target_application", return_value=SimpleNamespace(id="app-1")), \
          patch("app.api.rbac.tenant_db", side_effect=fake_tdb):
         preview = rbac.preview_role_impact(
             role.id,
@@ -936,7 +936,8 @@ def test_audit_retention_archive_and_complete_export_over_100_records(_er_centra
         yield _er_tenant_db
 
     monkeypatch.setattr(operations, "tenant_db", fake__er_tenant_db)
-    monkeypatch.setattr(operations, "resolve_app_id", lambda aid, c, **kw: app_rec.id)
+    monkeypatch.setattr(operations, "resolve_request_app_id", lambda *a, **kw: app_rec.id)
+    monkeypatch.setattr(operations, "require_tenant_access", lambda *a, **kw: None)
 
     admin = Principal(subject="admin", email="admin@test", client_id="ui", platform_admin=True, claims={})
     export_resp = operations.export_audit_logs(appId=app_rec.id, central=_er_central_db, actor=admin)

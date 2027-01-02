@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import secrets
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -26,7 +26,7 @@ from app.services.cache import cache
 from app.services.delegated_tokens import mint_delegated_token, verify_delegated_token
 from app.core.url_validation import validate_http_url
 from app.services.lifecycle_webhooks import _send_webhook, dispatch_lifecycle_event
-from app.services.tenants import ensure_primary_application, tenant_db
+from app.services.tenants import resolve_target_application, tenant_db, resolve_request_app_id
 from app.services.vault_client import encrypt_dict
 
 
@@ -113,16 +113,16 @@ def _serialize_sa(row: ServiceAccount) -> dict:
 
 
 @router.get("/service-accounts")
-def list_service_accounts(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_service_accounts(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         rows = db.scalars(select(ServiceAccount).order_by(ServiceAccount.created_at.desc())).all()
         return [_serialize_sa(r) for r in rows]
 
 
 @router.post("/service-accounts", status_code=201)
-def create_service_account(body: ServiceAccountWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def create_service_account(body: ServiceAccountWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     raw_secret, prefix, digest = _generate_client_secret()
     client_id = f"sa-{secrets.token_hex(8)}"
     with tenant_db(app.id, central) as db:
@@ -157,8 +157,8 @@ def create_service_account(body: ServiceAccountWrite, central: Session = Depends
 
 
 @router.post("/service-accounts/{sa_id}/rotate-secret")
-def rotate_service_account_secret(sa_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def rotate_service_account_secret(sa_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     raw_secret, prefix, digest = _generate_client_secret()
     with tenant_db(app.id, central) as db:
         row = db.get(ServiceAccount, sa_id)
@@ -172,8 +172,8 @@ def rotate_service_account_secret(sa_id: str, central: Session = Depends(get_cen
 
 
 @router.delete("/service-accounts/{sa_id}")
-def delete_service_account(sa_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def delete_service_account(sa_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(ServiceAccount, sa_id)
         if not row:
@@ -186,10 +186,10 @@ def delete_service_account(sa_id: str, central: Session = Depends(get_central_db
 
 
 @router.post("/service-accounts/token")
-def issue_service_account_token(body: ServiceAccountTokenRequest, central: Session = Depends(get_central_db)):
+def issue_service_account_token(body: ServiceAccountTokenRequest, request: Request = None, central: Session = Depends(get_central_db)):
     """Client-credentials endpoint returning a short-lived signed token narrowed to allowed app/audiences/scopes."""
     from app.services.tenants import resolve_app_id
-    app_id = resolve_app_id(body.appId, central) if body.appId else ensure_primary_application(central).id
+    app_id = resolve_request_app_id(request, central, explicit_app_id=body.appId)
     with tenant_db(app_id, central) as db:
         row = db.scalar(select(ServiceAccount).where(ServiceAccount.client_id == body.clientId))
         if not row or row.status != "Active" or not row.client_secret_hash:
@@ -242,12 +242,12 @@ def issue_service_account_token(body: ServiceAccountTokenRequest, central: Sessi
 # --- OAuth Token Exchange (RFC 8693), Introspection & Revocation ---
 
 @router.post("/oauth/token-exchange")
-def oauth_token_exchange(body: TokenExchangeRequest, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
+def oauth_token_exchange(body: TokenExchangeRequest, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
     """RFC 8693 token exchange narrowing a verified subject token to a target audience and subset of scopes."""
     if body.grantType != "urn:ietf:params:oauth:grant-type:token-exchange":
         raise HTTPException(status_code=400, detail="Unsupported grant_type; expected urn:ietf:params:oauth:grant-type:token-exchange")
 
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         if body.subjectToken:
             if body.subjectToken.count(".") != 2:
@@ -312,15 +312,15 @@ def oauth_token_exchange(body: TokenExchangeRequest, central: Session = Depends(
 
 
 @router.post("/oauth/introspect")
-def oauth_introspect(body: TokenIntrospectRequest, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
-    app = ensure_primary_application(central, actor.subject)
+def oauth_introspect(body: TokenIntrospectRequest, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(current_principal)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         return verify_delegated_token(body.token, db=db, expected_audience=body.audience)
 
 
 @router.post("/oauth/revoke")
-def oauth_revoke(body: TokenRevokeRequest, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def oauth_revoke(body: TokenRevokeRequest, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         if not db.scalar(select(RevokedToken.id).where(RevokedToken.jti == body.jti)):
             db.add(RevokedToken(jti=body.jti, subject=body.subject, reason=body.reason, revoked_by=actor.subject))
@@ -342,8 +342,8 @@ def oauth_revoke(body: TokenRevokeRequest, central: Session = Depends(get_centra
 
 
 @router.get("/oauth/revoked")
-def list_revoked_tokens(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_revoked_tokens(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         rows = db.scalars(select(RevokedToken).order_by(RevokedToken.created_at.desc()).limit(100)).all()
         return [
@@ -355,8 +355,8 @@ def list_revoked_tokens(central: Session = Depends(get_central_db), actor: Princ
 # --- Role <-> Policy Many-to-Many ---
 
 @router.get("/roles/{role_id}/policies")
-def list_role_policies(role_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_role_policies(role_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
         if not role:
@@ -380,8 +380,8 @@ def list_role_policies(role_id: str, central: Session = Depends(get_central_db),
 
 
 @router.post("/roles/{role_id}/policies", status_code=201)
-def attach_role_policy(role_id: str, body: RolePolicyAttach, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def attach_role_policy(role_id: str, body: RolePolicyAttach, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
         policy = db.get(Policy, body.policyId)
@@ -404,8 +404,8 @@ def attach_role_policy(role_id: str, body: RolePolicyAttach, central: Session = 
 
 
 @router.delete("/roles/{role_id}/policies/{policy_id}")
-def detach_role_policy(role_id: str, policy_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def detach_role_policy(role_id: str, policy_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         role = db.get(Role, role_id)
         policy = db.get(Policy, policy_id)
@@ -443,19 +443,19 @@ def _serialize_webhook(row: LifecycleWebhook) -> dict:
 
 
 @router.get("/lifecycle/webhooks")
-def list_webhooks(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def list_webhooks(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         return [_serialize_webhook(r) for r in db.scalars(select(LifecycleWebhook).order_by(LifecycleWebhook.created_at.desc())).all()]
 
 
 @router.post("/lifecycle/webhooks", status_code=201)
-def create_webhook(body: WebhookWrite, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def create_webhook(body: WebhookWrite, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     try:
         url = validate_http_url(body.url, "Webhook")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = LifecycleWebhook(
             name=body.name.strip(),
@@ -472,8 +472,8 @@ def create_webhook(body: WebhookWrite, central: Session = Depends(get_central_db
 
 
 @router.post("/lifecycle/webhooks/{hook_id}/test")
-def test_webhook(hook_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def test_webhook(hook_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(LifecycleWebhook, hook_id)
         if not row:
@@ -487,8 +487,8 @@ def test_webhook(hook_id: str, central: Session = Depends(get_central_db), actor
 
 
 @router.delete("/lifecycle/webhooks/{hook_id}")
-def delete_webhook(hook_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def delete_webhook(hook_id: str, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         row = db.get(LifecycleWebhook, hook_id)
         if not row:

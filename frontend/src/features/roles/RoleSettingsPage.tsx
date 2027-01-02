@@ -51,12 +51,13 @@ const SCOPE_MODE_META: Record<'global'|'scoped'|'none', { label: string; tone: '
 }
 
 export function RoleSettingsPage() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const qc = useQueryClient()
   const [params, setParams] = useSearchParams()
   const initialRoleId = params.get('roleId') || ''
 
-  const matrixQ = useQuery({ queryKey: ['role-settings-matrix'], queryFn: api.roleSettingsMatrix })
+  const matrixQ = useQuery({ queryKey: ['role-settings-matrix', activeAppId], queryFn: api.roleSettingsMatrix, enabled: Boolean(activeAppId) })
   const [search, setSearch] = useState('')
   const [typeFilter, setTypeFilter] = useState<'All'|'System'|'Default'|'Custom'>('All')
   const [selectedRoleId, setSelectedRoleId] = useState(initialRoleId)

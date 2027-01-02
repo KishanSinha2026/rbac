@@ -122,12 +122,22 @@ export function AppLayout() {
   }, [location.pathname])
 
   const appsQ = useQuery({ queryKey: ['applications'], queryFn: api.listApplications, enabled: auth.live })
-  const appInfo = useQuery({ queryKey: ['primary-application'], queryFn: api.getApplication, enabled: auth.live })
-  const endpoints = useQuery({ queryKey: ['endpoints', appId], queryFn: () => api.endpoints(appId || 'primary'), enabled: auth.live })
-  const unmapped = endpoints.data?.filter(item => item.status === 'Unmapped').length || 0
   const allApps = appsQ.data || []
+  const hasRealApp = Boolean(appId && appId !== 'primary' && appId !== 'global' && (!auth.live || allApps.some(a => a.id === appId)))
+  useEffect(() => {
+    if (!auth.live || !appsQ.isSuccess || allApps.length === 0) return
+    if (!appId || appId === 'primary' || appId === 'global' || !allApps.some(a => a.id === appId)) {
+      const preferred = allApps.find(a => a.isPrimary) || allApps[0]
+      if (preferred && preferred.id !== appId) {
+        setApp(preferred.id)
+      }
+    }
+  }, [auth.live, appsQ.isSuccess, allApps, appId, setApp])
+  const appInfo = useQuery({ queryKey: ['primary-application', appId], queryFn: api.getApplication, enabled: auth.live && hasRealApp })
+  const endpoints = useQuery({ queryKey: ['endpoints', appId], queryFn: () => api.endpoints(appId), enabled: auth.live && hasRealApp })
+  const unmapped = endpoints.data?.filter(item => item.status === 'Unmapped').length || 0
   const selectedApp = allApps.find(a => a.id === appId || (appId === 'primary' && a.isPrimary))
-  const appName = selectedApp?.name || appInfo.data?.name || 'Primary Application'
+  const appName = selectedApp?.name || appInfo.data?.name || (allApps.length === 0 && auth.live ? 'No application' : 'Primary Application')
   const enfMode = selectedApp?.enforcementMode || appInfo.data?.enforcementMode || 'Disabled'
   const deployMode = appInfo.data?.deploymentMode || 'local'
   const current = allItems.find(item => item.path === location.pathname)

@@ -3,13 +3,28 @@ import { useQuery } from '@tanstack/react-query'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { Activity, ArrowRight, CheckCircle2, FileClock, ListChecks, Shield, ShieldCheck, Users } from 'lucide-react'
 import { api } from '../../lib/api'
+import { useUI } from '../../app/store'
 import { Badge, EmptyState, ErrorState, Loading, PageHeading, statusTone } from '../../components/ui'
 
 export function OverviewPage() {
-  const summary = useQuery({ queryKey: ['metrics-summary'], queryFn: api.metricsSummary })
-  const setup = useQuery({ queryKey: ['setup-status'], queryFn: api.getSetupStatus })
-  const metrics = useQuery({ queryKey: ['metrics', 'primary'], queryFn: () => api.metrics('primary') })
-  const audit = useQuery({ queryKey: ['audit', 'primary'], queryFn: () => api.audit('primary') })
+  const { appId } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
+  const enabled = Boolean(activeAppId)
+  const summary = useQuery({ queryKey: ['metrics-summary', activeAppId], queryFn: api.metricsSummary, enabled })
+  const setup = useQuery({ queryKey: ['setup-status', activeAppId], queryFn: api.getSetupStatus, enabled })
+  const metrics = useQuery({ queryKey: ['metrics', activeAppId], queryFn: () => api.metrics(activeAppId), enabled })
+  const audit = useQuery({ queryKey: ['audit', activeAppId], queryFn: () => api.audit(activeAppId), enabled })
+
+  if (!enabled) {
+    return (
+      <EmptyState
+        icon={Shield}
+        title="No application selected"
+        description="Register or select an application workspace to view authorization metrics, setup progress, and audit activity."
+        action={<Link to="/applications" className="inline-flex h-9 items-center gap-2 rounded-md bg-blue-600 px-3.5 text-sm font-semibold text-white hover:bg-blue-700">Open Applications</Link>}
+      />
+    )
+  }
 
   if (summary.isLoading || setup.isLoading || metrics.isLoading || audit.isLoading) return <Loading />
   if (summary.isError || setup.isError || metrics.isError || audit.isError) {

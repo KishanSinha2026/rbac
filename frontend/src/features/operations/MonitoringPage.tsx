@@ -2,12 +2,15 @@ import { useQuery } from '@tanstack/react-query'
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { Activity, CheckCircle2, Gauge, History, ShieldX } from 'lucide-react'
 import { api } from '../../lib/api'
+import { useUI } from '../../app/store'
 import { Badge, EmptyState, ErrorState, Loading, PageHeading } from '../../components/ui'
 
 export function MonitoringPage() {
-  const query = useQuery({ queryKey: ['metrics', 'primary'], queryFn: () => api.metrics('primary') })
-  const summaryQ = useQuery({ queryKey: ['metrics-summary'], queryFn: api.metricsSummary })
-  const syncQ = useQuery({ queryKey: ['sync-history'], queryFn: api.syncHistory })
+  const { appId } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
+  const query = useQuery({ queryKey: ['metrics', activeAppId], queryFn: () => api.metrics(activeAppId), enabled: Boolean(activeAppId) })
+  const summaryQ = useQuery({ queryKey: ['metrics-summary', activeAppId], queryFn: api.metricsSummary, enabled: Boolean(activeAppId) })
+  const syncQ = useQuery({ queryKey: ['sync-history', activeAppId], queryFn: api.syncHistory, enabled: Boolean(activeAppId) })
 
   if (query.isLoading || summaryQ.isLoading) return <Loading />
   if (query.isError) return <ErrorState message={query.error.message} retry={() => query.refetch()} />

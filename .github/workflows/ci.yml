@@ -10,102 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  backend-tests:
+  ci:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: nexyom
-          POSTGRES_PASSWORD: ci_test_password_only
-          POSTGRES_DB: nexyom_platform
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U nexyom -d nexyom_platform"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-    defaults:
-      run:
-        working-directory: backend
-    env:
-      ENVIRONMENT: development
-      SINGLE_APPLICATION_MODE: "false"
-      ALLOW_DYNAMIC_TENANT_PROVISIONING: "true"
-      CENTRAL_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
-      POSTGRES_ADMIN_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/postgres
-      TENANT_DATABASE_HOST: 127.0.0.1
-      TENANT_DATABASE_PORT: "5432"
-      TENANT_DATABASE_USER: nexyom
-      TENANT_DATABASE_PASSWORD: ci_test_password_only
-      REDIS_URL: redis://127.0.0.1:6379/0
-      FERNET_KEY: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
-      NEXYOM_INTEGRATION: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install backend dependencies
-        run: pip install -e ".[test]"
-      - name: Run central Alembic migrations
-        run: alembic -c alembic.ini upgrade head
-      - name: Run unit, security regression, and PostgreSQL integration tests
-        run: pytest tests -q --tb=short
-      - name: Run basic secret scan on source files
-        working-directory: .
-        run: |
-          ! grep -rnE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16}" backend/app frontend/src
-
-  frontend-checks:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Install frontend dependencies
-        run: npm ci --no-audit --no-fund
-      - name: TypeScript type check
-        run: npx tsc --noEmit
-      - name: Frontend unit tests
-        run: npm test --if-present
-      - name: Production build
-        run: npm run build
-      - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
-      - name: Run Playwright console smoke tests
-        env:
-          E2E_BASE_URL: http://127.0.0.1:3000
-        run: |
-          docker build -t nexyom-web-ci .
-          docker run -d --name nexyom-web-ci --rm -p 127.0.0.1:3000:80 nexyom-web-ci
-          trap "docker stop nexyom-web-ci || true" EXIT
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:3000 >/dev/null; then break; fi
-            sleep 1
-          done
-          npx playwright test e2e/console.spec.ts --grep "renders Nexyom-branded sign-in shell"
-
-  e2e-authenticated:
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
-    needs: [backend-tests, frontend-checks]
     services:
       postgres:
         image: postgres:16-alpine
@@ -131,17 +37,8 @@ jobs:
           --health-retries 10
     env:
       ENVIRONMENT: development
-      RBAC: local
       SINGLE_APPLICATION_MODE: "false"
       ALLOW_DYNAMIC_TENANT_PROVISIONING: "true"
-      CENTRAL_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
-      MIGRATION_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
-      POSTGRES_ADMIN_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/postgres
-      TENANT_DATABASE_HOST: 127.0.0.1
-      TENANT_DATABASE_PORT: "5432"
-      TENANT_DATABASE_USER: nexyom
-      TENANT_DATABASE_PASSWORD: ci_test_password_only
-      REDIS_URL: redis://127.0.0.1:6379/0
       FERNET_KEY: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
       CORS_ORIGINS: http://127.0.0.1:3000
       KEYCLOAK_URL: http://127.0.0.1:8080
@@ -163,7 +60,54 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Start isolated Keycloak 26 with realm, client & test users
+
+      # ── Stage 1: Backend ───────────────────────────────────────────────────
+      - name: "[Backend] Install dependencies"
+        working-directory: backend
+        run: pip install -e ".[test]"
+
+      - name: "[Backend] Run central Alembic migrations"
+        working-directory: backend
+        env:
+          CENTRAL_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
+        run: alembic -c alembic.ini upgrade head
+
+      - name: "[Backend] Run full regression, security, migration & performance suite"
+        working-directory: backend
+        env:
+          CENTRAL_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_platform
+          POSTGRES_ADMIN_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/postgres
+          TENANT_DATABASE_HOST: 127.0.0.1
+          TENANT_DATABASE_PORT: "5432"
+          TENANT_DATABASE_USER: nexyom
+          TENANT_DATABASE_PASSWORD: ci_test_password_only
+          REDIS_URL: redis://127.0.0.1:6379/0
+          NEXYOM_INTEGRATION: "1"
+        run: pytest tests -q --tb=short
+
+      - name: "[Backend] Secret scan on source files"
+        run: |
+          ! grep -rnE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16}" backend/app frontend/src
+
+      # ── Stage 2: Frontend ──────────────────────────────────────────────────
+      - name: "[Frontend] Install dependencies"
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: "[Frontend] TypeScript type check"
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: "[Frontend] Unit tests"
+        working-directory: frontend
+        run: npm test --if-present
+
+      - name: "[Frontend] Production build"
+        working-directory: frontend
+        run: npm run build
+
+      # ── Stage 3: Authenticated E2E ─────────────────────────────────────────
+      - name: "[E2E] Start isolated Keycloak 26 with realm, client & test users"
         run: |
           docker run -d --name kc-e2e -p 127.0.0.1:8080:8080 \
             -e KC_BOOTSTRAP_ADMIN_USERNAME=kcadmin \
@@ -190,24 +134,64 @@ jobs:
           docker exec kc-e2e /opt/keycloak/bin/kcadm.sh add-roles -r nexyom --uusername e2e-admin --rolename nexyom-platform-admin
           docker exec kc-e2e /opt/keycloak/bin/kcadm.sh create users -r nexyom -s username=e2e-member -s firstName=E2E -s lastName=Member -s email=e2e-member@ci.test -s emailVerified=true -s enabled=true -s 'requiredActions=[]'
           docker exec kc-e2e /opt/keycloak/bin/kcadm.sh set-password -r nexyom --username e2e-member --new-password "$E2E_KC_MEMBER_PASSWORD"
-          # Sanity-check that e2e-admin is fully set up (no Keycloak 26 VERIFY_PROFILE block) without printing any token.
-          python3 -c 'import os,urllib.request,urllib.parse,json; data=urllib.parse.urlencode({"grant_type":"password","client_id":"nexyom-access-ui","username":os.environ["E2E_KC_USERNAME"],"password":os.environ["E2E_KC_PASSWORD"]}).encode(); resp=json.load(urllib.request.urlopen("http://127.0.0.1:8080/realms/nexyom/protocol/openid-connect/token", data=data)); import base64; claims=json.loads(base64.urlsafe_b64decode(resp["access_token"].split(".")[1]+"==")); aud=claims.get("aud"); auds=[aud] if isinstance(aud,str) else (aud or []); roles=(claims.get("realm_access") or {}).get("roles") or []; assert "nexyom-access-api" in auds, f"Missing aud: {auds}"; assert "nexyom-platform-admin" in roles, f"Missing role: {roles}"; print("Keycloak e2e-admin token sanity check OK")'
-      - name: Start isolated provisioner worker and restricted API server
+          python3 - <<'PY'
+          import base64, json, os, urllib.parse, urllib.request
+          data = urllib.parse.urlencode({
+              "grant_type": "password",
+              "client_id": "nexyom-access-ui",
+              "username": os.environ["E2E_KC_USERNAME"],
+              "password": os.environ["E2E_KC_PASSWORD"],
+          }).encode()
+          resp = json.load(urllib.request.urlopen("http://127.0.0.1:8080/realms/nexyom/protocol/openid-connect/token", data=data))
+          claims = json.loads(base64.urlsafe_b64decode(resp["access_token"].split(".")[1] + "=="))
+          aud = claims.get("aud")
+          auds = [aud] if isinstance(aud, str) else (aud or [])
+          roles = (claims.get("realm_access") or {}).get("roles") or []
+          assert "nexyom-access-api" in auds, f"Missing aud: {auds}"
+          assert "nexyom-platform-admin" in roles, f"Missing role: {roles}"
+          print("Keycloak e2e-admin token sanity check OK")
+          PY
+
+      - name: "[E2E] Start isolated provisioner worker and restricted API server"
         working-directory: backend
+        env:
+          RBAC: local
+          CENTRAL_DATABASE_URL: postgresql+psycopg://nexyom_app_runtime:ci_runtime_pw_only@127.0.0.1:5432/nexyom_e2e_platform
+          MIGRATION_DATABASE_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/nexyom_e2e_platform
+          MIGRATION_DB_USER: nexyom
+          MIGRATION_DB_PASSWORD: ci_test_password_only
+          POSTGRES_ADMIN_URL: postgresql+psycopg://nexyom:ci_test_password_only@127.0.0.1:5432/postgres
+          TENANT_DATABASE_HOST: 127.0.0.1
+          TENANT_DATABASE_PORT: "5432"
+          TENANT_DATABASE_USER: nexyom_app_runtime
+          TENANT_DATABASE_PASSWORD: ci_runtime_pw_only
+          REDIS_URL: redis://127.0.0.1:6379/1
         run: |
-          pip install -e .
+          python3 - <<'PY'
+          import psycopg
+          conn = psycopg.connect("postgresql://nexyom:ci_test_password_only@127.0.0.1:5432/postgres", autocommit=True)
+          cur = conn.cursor()
+          cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", ("nexyom_e2e_platform",))
+          if not cur.fetchone():
+              cur.execute("CREATE DATABASE nexyom_e2e_platform")
+          cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", ("nexyom_app_runtime",))
+          if not cur.fetchone():
+              cur.execute("CREATE ROLE nexyom_app_runtime LOGIN PASSWORD 'ci_runtime_pw_only' NOSUPERUSER NOCREATEDB NOCREATEROLE")
+          cur.execute("GRANT CONNECT ON DATABASE nexyom_e2e_platform TO nexyom_app_runtime")
+          conn.close()
+          PY
           python scripts/provision_worker.py --once
-          python scripts/provision_worker.py --interval 0.5 &
-          env -u MIGRATION_DATABASE_URL -u MIGRATION_DB_USER -u MIGRATION_DB_PASSWORD -u POSTGRES_ADMIN_URL \
-            uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+          python scripts/provision_worker.py --interval 0.5 > /tmp/provisioner.log 2>&1 &
+          MIGRATION_DATABASE_URL="" MIGRATION_DB_USER="" MIGRATION_DB_PASSWORD="" POSTGRES_ADMIN_URL="" \
+            uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/api.log 2>&1 &
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8000/health/live >/dev/null; then break; fi
             sleep 1
           done
-      - name: Build frontend Nginx image & run full authenticated Playwright E2E suite
+
+      - name: "[E2E] Build frontend Nginx image & run authenticated Playwright suite"
         working-directory: frontend
         run: |
-          npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
           docker build \
             --build-arg VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1 \
@@ -216,10 +200,25 @@ jobs:
             --build-arg VITE_KEYCLOAK_CLIENT_ID=nexyom-access-ui \
             -t nexyom-web-e2e .
           docker run -d --name nexyom-web-e2e --rm -p 127.0.0.1:3000:80 nexyom-web-e2e
-          trap "docker stop nexyom-web-e2e kc-e2e || true" EXIT
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:3000 >/dev/null; then break; fi
             sleep 1
           done
           E2E_BASE_URL=http://127.0.0.1:3000 E2E_API_URL=http://127.0.0.1:8000/api/v1 E2E_KEYCLOAK_URL=http://127.0.0.1:8080 \
             npx playwright test e2e/console.spec.ts --grep "renders Nexyom-branded|live API blocks unauthenticated|live Keycloak OIDC discovery|authenticated Keycloak E2E"
+
+      - name: "[E2E] Cleanup temporary containers"
+        if: always()
+        run: docker stop nexyom-web-e2e kc-e2e 2>/dev/null || true
+
+      - name: "[E2E] Upload Playwright failure diagnostics"
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-failure-diagnostics
+          path: |
+            frontend/test-results/
+            /tmp/provisioner.log
+            /tmp/api.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -31,14 +31,14 @@ const MIDDLEWARE_PUSH_SNIPPET = `# 2. Minimal auth + RBAC middleware in your bac
 # from Application Configuration -> Integration Kit -> Download ZIP.`
 
 export function DiscoveryPage() {
-  const { showToast } = useUI()
+  const { appId: storeAppId, showToast } = useUI()
   const qc = useQueryClient()
-  const appId = 'primary'
+  const appId = storeAppId && storeAppId !== 'global' && storeAppId !== 'primary' ? storeAppId : ''
   const [tab, setTab] = useState<Tab>('endpoints')
-  const query = useQuery({ queryKey: ['endpoints', appId], queryFn: () => api.endpoints(appId) })
-  const resources = useQuery({ queryKey: ['records', 'resources'], queryFn: () => api.list('resources') })
-  const apisixQ = useQuery({ queryKey: ['apisix-config'], queryFn: api.apisixConfig })
-  const historyQ = useQuery({ queryKey: ['discovery-history'], queryFn: api.discoveryHistory })
+  const query = useQuery({ queryKey: ['endpoints', appId], queryFn: () => api.endpoints(appId), enabled: Boolean(appId) })
+  const resources = useQuery({ queryKey: ['records', 'resources', appId], queryFn: () => api.list('resources', appId), enabled: Boolean(appId) })
+  const apisixQ = useQuery({ queryKey: ['apisix-config', appId], queryFn: api.apisixConfig, enabled: Boolean(appId) })
+  const historyQ = useQuery({ queryKey: ['discovery-history', appId], queryFn: api.discoveryHistory, enabled: Boolean(appId) })
 
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('Mappable endpoints')

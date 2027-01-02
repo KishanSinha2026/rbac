@@ -11,13 +11,14 @@ import { AuthenticationPanel, AuthorizationPanel, IntegrationKitPanel, Integrati
 type Tab = 'general'|'authentication'|'authorization'|'credentials'|'kit'|'validation'
 
 export function ApplicationPage() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
   const qc = useQueryClient()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const [tab, setTab] = useState<Tab>('general')
-  const query = useQuery({ queryKey: ['primary-application'], queryFn: api.getApplication })
-  const authQ = useQuery({ queryKey: ['application-authentication'], queryFn: api.getApplicationAuthentication })
-  const authorizationQ = useQuery({ queryKey: ['application-authorization'], queryFn: api.getApplicationAuthorization })
-  const validationQ = useQuery({ queryKey: ['application-validation'], queryFn: api.getIntegrationValidation })
+  const query = useQuery({ queryKey: ['primary-application', activeAppId], queryFn: api.getApplication, enabled: Boolean(activeAppId) })
+  const authQ = useQuery({ queryKey: ['application-authentication', activeAppId], queryFn: api.getApplicationAuthentication, enabled: Boolean(activeAppId) })
+  const authorizationQ = useQuery({ queryKey: ['application-authorization', activeAppId], queryFn: api.getApplicationAuthorization, enabled: Boolean(activeAppId) })
+  const validationQ = useQuery({ queryKey: ['application-validation', activeAppId], queryFn: api.getIntegrationValidation, enabled: Boolean(activeAppId) })
 
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')

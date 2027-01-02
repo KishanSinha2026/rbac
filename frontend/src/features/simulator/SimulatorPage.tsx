@@ -8,9 +8,10 @@ import { SearchableSelect } from '../../components/SearchableSelect'
 import { useUI } from '../../app/store'
 
 export function SimulatorPage() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const [mode, setMode] = useState<'resource'|'endpoint'>('resource')
-  const [input, setInput] = useState<SimulatorInput>({ principal: '', application: 'primary', resource: '', action: '', scope: '', context: '' })
+  const [input, setInput] = useState<SimulatorInput>({ principal: '', application: activeAppId, resource: '', action: '', scope: '', context: '' })
   const [method, setMethod] = useState('GET')
   const [path, setPath] = useState('/v1/orders')
 
@@ -25,9 +26,13 @@ export function SimulatorPage() {
   function submit(event: FormEvent) {
     event.preventDefault()
     if (!ready) return
+    if (!activeAppId) {
+      showToast('Select an application workspace first')
+      return
+    }
     try {
       if (input.context) JSON.parse(input.context)
-      if (mode === 'resource') simulateRes.mutate({ ...input, appId: 'primary' })
+      if (mode === 'resource') simulateRes.mutate({ ...input, appId: activeAppId, application: activeAppId })
       else simulateEp.mutate({ principal: input.principal, method, path, scope: input.scope, context: input.context })
     } catch {
       showToast('Context must be valid JSON')

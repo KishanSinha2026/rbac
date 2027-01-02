@@ -71,12 +71,13 @@ function inferProtocol(typeName: string): ProviderProtocol {
 }
 
 export function IdentityPage() {
-  const { showToast } = useUI()
+  const { appId, showToast } = useUI()
   const qc = useQueryClient()
+  const activeAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const [tab, setTab] = useState<Tab>('providers')
   const modeQ = useQuery({ queryKey: ['identity-mode'], queryFn: api.identityMode })
   const providersQ = useQuery({ queryKey: ['identity-providers-v2'], queryFn: api.listIdentityProviders })
-  const syncHistoryQ = useQuery({ queryKey: ['directory-sync-history'], queryFn: () => api.directorySyncHistory() })
+  const syncHistoryQ = useQuery({ queryKey: ['directory-sync-history', activeAppId], queryFn: () => api.directorySyncHistory(activeAppId || undefined), enabled: Boolean(activeAppId) })
 
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<IdentityProviderRecord | null>(null)
@@ -190,12 +191,15 @@ export function IdentityPage() {
   })
 
   const runSync = useMutation({
-    mutationFn: () => api.syncDirectory('primary', { source: syncSource, incremental, reconcileDeleted }),
+    mutationFn: () => {
+      if (!activeAppId) throw new Error('Select an application workspace first')
+      return api.syncDirectory(activeAppId, { source: syncSource, incremental, reconcileDeleted })
+    },
     onSuccess: res => {
-      qc.invalidateQueries({ queryKey: ['directory-sync-history'] })
-      qc.invalidateQueries({ queryKey: ['setup-status'] })
-      qc.invalidateQueries({ queryKey: ['records', 'users'] })
-      qc.invalidateQueries({ queryKey: ['records', 'groups'] })
+      qc.invalidateQueries({ queryKey: ['directory-sync-history', activeAppId] })
+      qc.invalidateQueries({ queryKey: ['setup-status', activeAppId] })
+      qc.invalidateQueries({ queryKey: ['records', 'users', activeAppId] })
+      qc.invalidateQueries({ queryKey: ['records', 'groups', activeAppId] })
       showToast(`Sync completed: ${res.users ?? 0} users, ${res.groups ?? 0} groups, ${res.disabled ?? 0} disabled`)
     },
     onError: (err: Error) => showToast(err.message),

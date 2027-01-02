@@ -527,19 +527,37 @@ def test_isolated_dynamic_provisioning_queue_and_restricted_grants(monkeypatch):
                 still_exists = conn.execute(text("SELECT 1 FROM pg_database WHERE datname = :n"), {"n": r1.database_name}).scalar()
                 assert still_exists == 1
 
-            # 4. If nexyom_app_runtime exists, verify it cannot mutate audit_events.
-            if has_rt:
+            # 4. ALWAYS verify restricted runtime role grants (never silently skip!).
+            rt_role = "nexyom_app_runtime" if has_rt else f"nexyom_rt_test_{uuid4().hex[:8]}"
+            created_rt_role = not bool(has_rt)
+            if created_rt_role:
                 with admin_eng.connect() as conn:
-                    d1_eng = create_engine(make_url(c_url).set(database=r1.database_name).render_as_string(hide_password=False))
+                    conn.execute(text(f'CREATE ROLE "{rt_role}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE'))
+            try:
+                d1_eng = create_engine(make_url(c_url).set(database=r1.database_name).render_as_string(hide_password=False))
+                try:
+                    tenants._apply_restricted_runtime_grants(d1_eng.url.render_as_string(hide_password=False), rt_role)
+                    with d1_eng.connect() as dconn:
+                        assert dconn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'SELECT')"), {"r": rt_role}).scalar() is True
+                        assert dconn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'INSERT')"), {"r": rt_role}).scalar() is True
+                        assert dconn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'UPDATE')"), {"r": rt_role}).scalar() is False
+                        assert dconn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'DELETE')"), {"r": rt_role}).scalar() is False
+                        assert dconn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'TRUNCATE')"), {"r": rt_role}).scalar() is False
+                        assert dconn.execute(text("SELECT has_table_privilege(:r, 'public.audit_events', 'TRIGGER')"), {"r": rt_role}).scalar() is False
+                finally:
+                    d1_eng.dispose()
+            finally:
+                if created_rt_role:
+                    d1_cleanup = create_engine(make_url(c_url).set(database=r1.database_name).render_as_string(hide_password=False), isolation_level="AUTOCOMMIT")
                     try:
-                        tenants._apply_restricted_runtime_grants(d1_eng.url.render_as_string(hide_password=False), "nexyom_app_runtime")
-                        with d1_eng.connect() as dconn:
-                            assert dconn.execute(text("SELECT has_table_privilege('nexyom_app_runtime', 'public.audit_events', 'UPDATE')")).scalar() is False
-                            assert dconn.execute(text("SELECT has_table_privilege('nexyom_app_runtime', 'public.audit_events', 'DELETE')")).scalar() is False
+                        with d1_cleanup.connect() as dconn:
+                            dconn.execute(text(f'DROP OWNED BY "{rt_role}" CASCADE'))
                     finally:
-                        d1_eng.dispose()
+                        d1_cleanup.dispose()
+                    with admin_eng.connect() as conn:
+                        conn.execute(text(f'DROP ROLE IF EXISTS "{rt_role}"'))
 
-            # 5. Worker atomic claiming, cooldown backoff on Failed, and stale lease recovery.
+            # 5. Worker atomic claiming, cooldown backoff on Failed, stale lease recovery & advisory lock contention.
             import importlib.util
             from datetime import datetime, timedelta, timezone
             spec = importlib.util.spec_from_file_location("provision_worker", base_dir / "scripts" / "provision_worker.py")
@@ -563,6 +581,17 @@ def test_isolated_dynamic_provisioning_queue_and_restricted_grants(monkeypatch):
             rec2.updated_at = datetime.now(timezone.utc) - timedelta(seconds=400)
             cs.commit()
             assert pw.claim_pending_apps(cs, retry_cooldown_seconds=30) == [a2.id]
+            # Advisory lock prevents concurrent provisioning even when lease timestamp appears expired.
+            lock_key = tenants._provision_lock_id(a2.id)
+            with admin_eng.connect() as holder:
+                assert holder.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key}).scalar() is True
+                try:
+                    contended = tenants.provision_pending_database(a2.id, cs)
+                    assert contended["status"] == "Locked"
+                    cs.refresh(rec2)
+                    assert rec2.status == "Provisioning"
+                finally:
+                    holder.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
     finally:
         if old_c_env is None:
             os.environ.pop("CENTRAL_DATABASE_URL", None)

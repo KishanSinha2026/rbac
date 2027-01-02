@@ -31,17 +31,15 @@ export function ApplicationsPage() {
         description: description.trim(),
         type: 'Internal',
         isolatedDatabase,
-        config: backendBaseUrl.trim()
-          ? {
-              url: '',
-              clientId: '',
-              environment,
-              backendBaseUrl: backendBaseUrl.trim(),
-              backendFramework,
-              integrationMethod,
-              healthCheckEndpoint: '/health/live',
-            }
-          : undefined,
+        config: {
+          url: '',
+          clientId: '',
+          environment,
+          backendBaseUrl: backendBaseUrl.trim(),
+          backendFramework,
+          integrationMethod,
+          healthCheckEndpoint: '/health/live',
+        },
       }),
     onSuccess: created => {
       qc.invalidateQueries({ queryKey: ['applications'] })
@@ -52,7 +50,12 @@ export function ApplicationsPage() {
       setBackendBaseUrl('')
       setApp(created.id)
       qc.invalidateQueries()
-      showToast(`Registered '${created.name}' with ${created.database?.isolated ? 'isolated PostgreSQL DB' : 'shared DB'}`)
+      const dbStatus = created.database?.status || 'Pending'
+      if (dbStatus === 'Ready') {
+        showToast(`Registered '${created.name}' (${created.database?.isolated ? 'isolated PostgreSQL DB Ready' : 'shared DB Ready'})`)
+      } else {
+        showToast(`Registered '${created.name}' · database status: ${dbStatus}`)
+      }
     },
     onError: (err: Error) => showToast(err.message),
   })

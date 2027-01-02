@@ -54,13 +54,23 @@ from app.services.tenants import (
 router = APIRouter(prefix="/applications", tags=["Multi-Application Control Plane"])
 
 
+class ApplicationDraftConfig(BaseModel):
+    url: str = ""
+    clientId: str = Field(default="", max_length=180)
+    environment: Literal["Production", "Staging", "Development"] = "Development"
+    backendBaseUrl: str = ""
+    backendFramework: str = Field(default="FastAPI", min_length=2, max_length=80)
+    integrationMethod: Literal["Middleware", "Gateway"] = "Middleware"
+    healthCheckEndpoint: str = "/health/live"
+
+
 class ApplicationCreate(BaseModel):
     name: str = Field(min_length=2, max_length=180)
     slug: str | None = Field(default=None, max_length=100)
     description: str = Field(default="", max_length=4000)
     type: str = Field(default="Internal", max_length=80)
     isolatedDatabase: bool = True
-    config: ApplicationIntegrationConfig | None = None
+    config: ApplicationDraftConfig | None = None
 
 
 class ApplicationUpdate(BaseModel):
@@ -282,6 +292,10 @@ def create_application(body: ApplicationCreate, central: Session = Depends(get_c
         "integrationMethod": "Middleware",
         "healthCheckEndpoint": "/health/live",
     }
+    if cfg.get("backendBaseUrl"):
+        ApplicationIntegrationConfig.model_validate({**cfg, "backendBaseUrl": cfg["backendBaseUrl"]})
+    cfg["backendBaseUrl"] = str(cfg.get("backendBaseUrl") or "").strip().rstrip("/")
+    cfg["url"] = str(cfg.get("url") or "").strip().rstrip("/")
     app = Application(
         name=body.name.strip(),
         slug=slug,
@@ -308,7 +322,7 @@ def create_application(body: ApplicationCreate, central: Session = Depends(get_c
         central.commit()
         if provisioned.status == "Pending":
             import time
-            for _ in range(60):
+            for _ in range(120):
                 central.expire(provisioned)
                 current = central.get(ApplicationDatabase, provisioned.id)
                 if current and current.status == "Failed":
@@ -320,8 +334,10 @@ def create_application(body: ApplicationCreate, central: Session = Depends(get_c
         central.rollback()
         raise
     except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception("Failed to provision application database for app=%s: %s", app.id, exc)
         central.rollback()
-        raise HTTPException(status_code=503, detail=f"Failed to provision application database: {exc}") from exc
+        raise HTTPException(status_code=503, detail="Failed to provision application database. Check server logs for details.") from exc
     return _serialize_app_summary(app, central)
 
 
@@ -353,6 +369,7 @@ def get_application(app_id: str, central: Session = Depends(get_central_db), act
 @router.put("/{app_id}")
 def update_application(app_id: str, body: ApplicationUpdate, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     resolved = resolve_app_id(app_id, central)
+    require_tenant_access(resolved, actor, central=central)
     app = central.get(Application, resolved)
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -375,6 +392,7 @@ def update_application(app_id: str, body: ApplicationUpdate, central: Session = 
 @router.post("/{app_id}/validate")
 def validate_application(app_id: str, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     resolved = resolve_app_id(app_id, central)
+    require_tenant_access(resolved, actor, central=central)
     app = central.get(Application, resolved)
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")

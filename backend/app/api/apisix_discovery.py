@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -11,7 +11,7 @@ from app.models.central import GatewayConnectorConfig, PlatformAuditLog
 from app.models.tenant import AuditEvent, DiscoverySyncRun, ResourceEndpoint
 from app.services.apisix import APISIXClient, normalize_path, reconcile_discovered_endpoints
 from app.services.cache import cache
-from app.services.tenants import ensure_primary_application, tenant_db
+from app.services.tenants import resolve_target_application, tenant_db
 
 
 router = APIRouter(prefix="/discovery", tags=["Hybrid Resource Discovery"])
@@ -95,12 +95,12 @@ def test_apisix(central: Session = Depends(get_central_db), actor: Principal = D
 
 
 @router.post("/apisix/sync")
-def sync_apisix(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+def sync_apisix(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
     enabled, base_url, api_key, verify_tls, _ = _load_apisix(central)
     if not base_url:
         raise HTTPException(status_code=422, detail="Configure APISIX Admin URL first (APISIX is optional)")
     discovered = APISIXClient(base_url, api_key, verify_tls).discover_endpoints()
-    app = ensure_primary_application(central, actor.subject)
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         summary = reconcile_discovered_endpoints(db, "apisix", discovered, actor.subject, mark_missing_deprecated=True)
     cache.invalidate_app(app.id)
@@ -108,8 +108,8 @@ def sync_apisix(central: Session = Depends(get_central_db), actor: Principal = D
 
 
 @router.post("/bulk-import")
-def bulk_import_endpoints(body: BulkEndpointImport, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def bulk_import_endpoints(body: BulkEndpointImport, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     normalized = [
         {
             "method": item.method,
@@ -126,8 +126,8 @@ def bulk_import_endpoints(body: BulkEndpointImport, central: Session = Depends(g
 
 
 @router.get("/history")
-def discovery_history(central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def discovery_history(request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         runs = db.scalars(select(DiscoverySyncRun).order_by(DiscoverySyncRun.created_at.desc()).limit(50)).all()
         return [
@@ -149,8 +149,8 @@ def discovery_history(central: Session = Depends(get_central_db), actor: Princip
 
 
 @router.post("/reconcile")
-def reconcile_endpoints(body: ReconcileAction, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
-    app = ensure_primary_application(central, actor.subject)
+def reconcile_endpoints(body: ReconcileAction, request: Request = None, appId: str | None = None, central: Session = Depends(get_central_db), actor: Principal = Depends(require_admin)):
+    app = resolve_target_application(request, central, actor, explicit_app_id=appId)
     with tenant_db(app.id, central) as db:
         stmt = select(ResourceEndpoint).where(ResourceEndpoint.sync_status == "Deprecated")
         if body.endpointIds:

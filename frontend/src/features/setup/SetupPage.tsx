@@ -17,12 +17,13 @@ const stepLinks: Record<number, { label: string; to: string }> = {
 export function SetupPage() {
   const { appId, showToast } = useUI()
   const qc = useQueryClient()
-  const targetAppId = appId || 'primary'
+  const targetAppId = appId && appId !== 'global' && appId !== 'primary' ? appId : ''
   const [selectedStep, setSelectedStep] = useState<number | null>(null)
 
   const onboardingQ = useQuery({
     queryKey: ['onboarding', targetAppId],
     queryFn: () => api.getOnboarding(targetAppId),
+    enabled: Boolean(targetAppId),
   })
 
   const saveState = useMutation({

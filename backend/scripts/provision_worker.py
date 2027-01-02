@@ -129,13 +129,16 @@ def process_once(SessionLocal=None, *, retry_cooldown_seconds: int = FAILED_RETR
             with SessionLocal() as db:
                 try:
                     res = provision_pending_database(app_id, db)
+                    if res.get("status") == "Locked":
+                        log.info("Skipping app=%s (advisory lock held by another worker)", app_id)
+                        continue
                     log.info("Provisioned app=%s db=%s rev=%s status=%s", app_id, res["databaseName"], res["revision"], res["status"])
                     processed += 1
                 except Exception as exc:
                     db.rollback()
                     log.exception("Provisioning failed for app=%s: %s", app_id, exc)
-                    rec = db.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == app_id))
-                    if rec:
+                    rec = db.scalar(select(ApplicationDatabase).where(ApplicationDatabase.application_id == app_id).with_for_update())
+                    if rec and rec.status != "Ready":
                         rec.status = "Failed"
                         rec.updated_at = datetime.now(timezone.utc)
                         db.commit()
